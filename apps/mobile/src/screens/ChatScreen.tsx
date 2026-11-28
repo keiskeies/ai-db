@@ -261,7 +261,7 @@ export function ChatScreen({
         {!messages.length && !live ? (
           <View style={styles.chatEmpty}>
             <View style={styles.agentAvatarLarge}><Sparkles size={22} color={colors.agent} /></View>
-            <Text style={styles.emptyTitle}>AI 数据库搭档</Text>
+            <Text style={styles.emptyTitle}>AI 助手</Text>
             <Text style={styles.emptyHint}>用自然语言查询、建表、排查。工具调用、审批与记忆在桌面与移动端同步。</Text>
             {mergedSuggestions.length ? (
               <View style={styles.suggestList}>

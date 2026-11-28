@@ -2139,7 +2139,7 @@ export function AgentPanel() {
           className="mode-select"
         />
         <span>·</span>
-        <span>{sessionTitle(sessionMeta?.title) ?? t('emptyAgentTitle')}</span>
+        <span>{sessionTitle(sessionMeta?.title) ?? tr("AI 助手")}</span>
       </div>
 
       {/* 首页与 Agent 已经解耦：两边库不一致时必须说清楚，否则用户会以为
@@ -2172,7 +2172,7 @@ export function AgentPanel() {
             {!messages.length && !live ? (
               <div className="agent-empty">
                 <div className="hero"><Sparkles size={22} /></div>
-                <h3>{t('emptyAgentTitle')}</h3>
+                <h3>{tr("AI 助手")}</h3>
                 <p>{t('emptyAgentHint')}</p>
                 {suggestions.length && !isHomeTab ? (
                   <div className="suggest-block" data-testid="agent-suggestions">

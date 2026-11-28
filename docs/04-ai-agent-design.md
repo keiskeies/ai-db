@@ -400,7 +400,7 @@ type ToolResult = {
 ### 7.3 写入（提取）
 - 触发：每轮 `done` 后异步；用户显式"记住…"；Agent 调用 `memory_write`。
 - 云模型：一次轻量提取调用（JSON 输出：`{kind,title,content,tags,importance,scope}`，最多 3 条），仅发送对话摘要，不发送完整数据行。
-- Local Reasoner：规则提取（用户偏好句式、表结构变化、结论句），保守写入。
+- 离线演示模型：规则提取（用户偏好句式、表结构变化、结论句），保守写入。
 - 条件：只写"未来仍有用"的信息；不写一次性结果集/临时数字；不写凭据。
 - 去重：同 scope+kind 下用 token Jaccard ≥ 0.75 视为重复 → 合并（内容更新、importance 取大、`updated_at` 刷新）。
 - 敏感：检测密码/密钥样式 → 拒绝写入并提示。
@@ -466,7 +466,7 @@ pinned → +0.3 且不衰减
 
 > 兼容兜底：部分自定义/开源模型不会走结构化 `tool_calls`，而是把 Anthropic 风格的 `<function_calls><invoke name=…><parameter name=…>` 当正文吐出来。运行时会识别这种片段（含缺失闭合标签的情况），把能识别的调用捞回来执行，并从正文里删掉；已流式输出的文本用 `text_replace` 事件更正。代码块里的示例不参与解析。
 | Ollama | OpenAI 兼容 (`/v1/chat/completions`)，模型列表读原生 `/api/tags` | SSE | 同 OpenAI Compatible |
-| Local Reasoner | 进程内确定性规划器 | 模拟逐字 | 直接产生 tool_calls |
+| 离线演示模型 | 进程内确定性规划器 | 模拟逐字 | 直接产生 tool_calls |
 
 - 统一接口：`stream(req): AsyncIterable<AgentEvent>`；事件：`text_delta | thinking_delta | tool_call | usage | stop(reason)`。
 - 用量与缓存归一化：各家 `usage` 字段名不同，provider 必须统一成 `tokensIn / tokensOut / cacheHitTokens / cacheMissTokens`：
@@ -494,7 +494,7 @@ pinned → +0.3 且不衰减
 
 档位值的下发按协议分流：OpenAI 兼容写 `reasoning_effort: <value>`，Anthropic 把 `<value>` 当 `thinking.budget_tokens`（数字，同时把 `max_tokens` 抬到 budget+1024 并固定 `temperature=1`）。值为空或档位为 `off` 时不下发任何推理参数，交回服务商默认。图片以 `<uuid>.<ext>` 附件存于 `~/.aidb/attachments/`，消息用 `blocks[].type='image'` 引用，多轮回放时重新读取为 `image_url` / `source.base64`。
 
-### 9.1 Local Reasoner（离线演示与兜底）
+### 9.1 离线演示模型（兜底）
 
 基于意图规则 + schema 事实的确定性规划器，不依赖任何模型权重或网络。
 
@@ -550,7 +550,7 @@ pinned → +0.3 且不衰减
 
 ### 10.1 猜你想问与追问建议
 
-冷启动的最大障碍是"不知道该问什么"。两处入口都由 `packages/core/src/agent/suggest.ts` 的**纯本地规则**驱动：不查数据、不调模型、零 token 成本，离线 Local Reasoner 与云端 provider 表现一致。
+冷启动的最大障碍是"不知道该问什么"。两处入口都由 `packages/core/src/agent/suggest.ts` 的**纯本地规则**驱动：不查数据、不调模型、零 token 成本，离线 离线演示模型 与云端 provider 表现一致。
 
 | 入口 | 触发 | 数据来源 |
 |---|---|---|
@@ -565,7 +565,7 @@ pinned → +0.3 且不衰减
 - 每条带 `reason`（为什么推荐）作为 chip 的 tooltip；按 kind 轮转取数，`maxPerKind=2`，默认 `limit=6`，避免六条全是同一种。
 - 业务上下文（P1）会同时收窄与改写措辞：被禁用的表不出现，配置了别名的表用别名。
 
-建议文案里的表名**逐字保留**（不做别名替换），因为 Local Reasoner 要靠表名把问题解析到具体的表。
+建议文案里的表名**逐字保留**（不做别名替换），因为 离线演示模型 要靠表名把问题解析到具体的表。
 
 ## 11. 安全与防护
 

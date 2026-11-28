@@ -354,7 +354,7 @@ test('anthropic listing uses x-api-key and rejects missing credentials', async (
 test('model listing validates the endpoint and the local provider', async () => {
   await assert.rejects(() => listProviderModels({ kind: 'openai', baseUrl: 'ftp://x/models' }), /合法的 http\/https/);
   await assert.rejects(() => listProviderModels({ kind: 'openai', baseUrl: '' }), /合法的 http\/https/);
-  await assert.rejects(() => listProviderModels({ kind: 'local', baseUrl: '' }), /内置离线推理/);
+  await assert.rejects(() => listProviderModels({ kind: 'local', baseUrl: '' }), /离线演示模型/);
   const notFound = (async () => jsonResponse({ error: { message: 'no route' } }, 404)) as unknown as typeof fetch;
   await assert.rejects(() => listProviderModels({ kind: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k' }, { fetchImpl: notFound }), /返回 404/);
 });

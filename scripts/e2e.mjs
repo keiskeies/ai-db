@@ -3193,7 +3193,7 @@ check('CSV 导入恢复被删的行', (await page.locator('.ctx-grid tr', { hasT
 
 // ---------------- C4 按库准确率评测 ----------------
 // 断言只钉住「与模型无关」的部分：题集读写、体检漂移、审计/会话边界、报告自洽性。
-// 通过率具体多少由当前模型决定（e2e 跑离线 Local Reasoner），所以只断言口径自洽，不断言分数。
+// 通过率具体多少由当前模型决定（e2e 跑离线演示模型），所以只断言口径自洽，不断言分数。
 const benchDb = decodeURIComponent(ctxDb);
 const benchScopeQuery = `connectionId=${demo.id}${benchDb ? `&database=${ctxDb}` : ''}`;
 const benchBody = { connectionId: demo.id, ...(benchDb ? { database: benchDb } : {}) };

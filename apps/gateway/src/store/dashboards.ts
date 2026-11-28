@@ -167,7 +167,7 @@ export class DashboardsRepo {
 
   /**
    * 整批替换草稿卡片：只删 pinned = 0 的行，用户固定的卡片不受影响。
-   * 生成器因此永远无法「重设」掉用户攒下的看板。
+   * 生成器因此永远无法「重设」掉用户攒下的仪表板。
    */
   setDraftCards(connectionId: string, database: string | undefined, cards: DashboardCardInput[]): DashboardCard[] {
     const scope = this.scopeKey(connectionId, database);

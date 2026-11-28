@@ -16,7 +16,7 @@
 | D8 | 编辑器 | **CodeMirror 6** | Monaco | 体积小、启动快、移动 Web 兼容、方言扩展易定制。 |
 | D9 | 状态管理 | **Zustand + 自研 SSE 事件总线** | Redux | 轻量，store 切片清晰，配合流式事件简单。 |
 | D10 | 样式 | **原生 CSS + Design Tokens（CSS 变量）** | Tailwind | 精细控制桌面密度与主题切换；移动端单独 RN StyleSheet，共享 token 数值常量。 |
-| D11 | AI Provider | **Anthropic Messages、OpenAI Chat Completions（兼容）+ 内置 Local Reasoner** | 单一云厂商 | 用户可接 Ollama/DeepSeek/Qwen；无 Key 也能演示与可用。 |
+| D11 | AI Provider | **Anthropic Messages、OpenAI Chat Completions（兼容）+ 内置 离线演示模型** | 单一云厂商 | 用户可接 Ollama/DeepSeek/Qwen；无 Key 也能演示与可用。 |
 | D12 | 密钥 | 桌面内嵌 Bridge 使用用户数据目录中的受保护主密钥；独立 Bridge 用 `AIDB_SECRET` / `AIDB_SECRET_FILE`；移动端 SecureStore | 明文配置 | 避免凭据泄露。 |
 | D13 | 测试 | `node:test`（core/网关）+ Playwright（桌面 Web 形态）+ `tsc --noEmit` + Expo Web 冒烟 | 仅手工 | 可在 CI 与本地无头环境复现。 |
 
@@ -195,6 +195,6 @@ Electron 打包配置集中在 `apps/desktop/electron-builder.yml`；Bridge 以 
 | Node 内置 SQLite 标记 experimental / Electron Node 版本过低 | 桌面无法启动 Bridge | 桌面锁定 Electron 45（Node 24.22）；已在真实打包产物验证；必要时切 better-sqlite3 |
 | Electron 体积大 | 分发 | 文档说明；后续评估 Tauri sidecar |
 | 移动端连数据库网络受限 | 核心价值受限 | Bridge 远程模式 + 只读体验库；企业内网部署 |
-| 无 API Key | Agent 无法真实推理 | Local Reasoner 覆盖演示/基础查询；引导配置 |
+| 无 API Key | Agent 无法真实推理 | 离线演示模型 覆盖演示/基础查询；引导配置 |
 | 大库 schema 超上下文 | 成本/质量 | 相关表检索 + 摘要压缩 + 手动 @ 选择 |
 | 破坏性操作误执行 | 数据事故 | 审批 + 备份 + 事务 + 审计（默认 ask） |

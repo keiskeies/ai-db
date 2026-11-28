@@ -1326,7 +1326,7 @@ export class AgentHost {
         // 能力目录是常量开销（12 条约 1.4k token），本地推理器用不到，跳过。
         if (!restrictedDevice && settings.agent.provider !== 'local') extra.push(capabilityPromptBlock());
         if (settings.agent.provider === 'local') {
-          extra.push('## Runtime\nYou are running with the offline Local Reasoner. Keep to clear, rule-parsable instructions; if a request is ambiguous, explain what you can do.');
+          extra.push('## Runtime\nYou are running with the built-in offline demo model. Keep to clear, rule-parsable instructions; if a request is ambiguous, explain what you can do.');
         }
         return `${base}\n${extra.join('\n\n')}`;
       },

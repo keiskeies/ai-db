@@ -253,7 +253,7 @@ export async function listProviderModels(
   const timeoutMs = opts.timeoutMs ?? 8000;
   const apiKey = (input.apiKey ?? '').trim();
 
-  if (input.kind === 'local') throw new ProviderError('内置离线推理没有远程模型列表', { code: 'LOCAL_PROVIDER' });
+  if (input.kind === 'local') throw new ProviderError('离线演示模型没有远程模型列表', { code: 'LOCAL_PROVIDER' });
 
   if (input.kind === 'anthropic') {
     const base = requireUrl(input.baseUrl, 'Anthropic 接入地址');

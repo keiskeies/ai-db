@@ -19,7 +19,7 @@
 
 | 层 | 工具 | 覆盖 |
 |---|---|---|
-| 单元 | `node:test` + `tsx` | SQL 分类器、只读校验、DDL 生成、记忆打分/去重、Provider 流解析、Local Reasoner 意图 |
+| 单元 | `node:test` + `tsx` | SQL 分类器、只读校验、DDL 生成、记忆打分/去重、Provider 流解析、离线演示模型 意图 |
 | 集成 | `node:test` + 临时 SQLite + HTTP | 连接 CRUD、查询/分页、行编辑、导入、Agent 会话/SSE/审批/记忆、审计、配对 |
 | E2E | Playwright（Chromium，桌面 Web 形态） | 启动 → demo 连接 → 浏览表 → 查询 → Agent 建表/查询/记忆 → 审批流 → 移动端 Web 渲染 |
 | 类型 | `tsc --noEmit`（各 workspace） | 全量 |
@@ -29,7 +29,7 @@
 ### 2.1 必须自动化的验收场景
 1. `POST /query` 对 demo SQLite 执行 SELECT 返回正确列与行。
 2. 只读连接拒绝 UPDATE（HTTP 400/403 + 明确错误码）。
-3. Agent（Local Reasoner）"有哪些表" → 调用 `list_connections` + `inspect_schema`，SSE 事件序列完整（start→tool_call→tool_result→text_delta→done）。
+3. Agent（离线演示模型）"有哪些表" → 调用 `list_connections` + `inspect_schema`，SSE 事件序列完整（start→tool_call→tool_result→text_delta→done）。
 4. Agent "创建表 partner_trials" → 产生审批（ask 模式）→ 同意 → 表存在 → 审计有记录。
 5. 记忆写入后，新会话检索命中（API 层）。
 6. 数据网格更新一行 → 数据库值变化；删除还原。
@@ -68,7 +68,7 @@ npm --workspace apps/mobile run start
 | Electron 安装/打包体积大、下载慢 | 镜像源；打包验证可选；Web 形态保证可运行 |
 | 无真实 MySQL/PG 实例 | 以 SQLite demo 覆盖核心；驱动用接口单测 + 连接失败路径测试；文档注明 |
 | Expo 原生构建需 SDK/Xcode | 提供 EAS 配置与类型检查；用 Expo Web 冒烟验证 UI |
-| 模型 Key 缺失 | Local Reasoner 全链路验收；Provider 解析单测 |
+| 模型 Key 缺失 | 离线演示模型 全链路验收；Provider 解析单测 |
 | 时间盒 | 优先级：M1→M2→M3→M4 必须；M5/M6 保证代码与配置完整；M7 报告真实记录 |
 
 ## 6. 定义完成（DoD）

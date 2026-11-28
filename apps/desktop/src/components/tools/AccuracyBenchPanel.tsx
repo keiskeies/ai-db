@@ -382,9 +382,9 @@ export function AccuracyBenchPanel(props: { connectionId: string; database?: str
           <Upload size={11} /> {tr(" 导入 JSON ")}</button>
         <input
           ref={fileRef}
+          className="file-input"
           type="file"
           accept="application/json,.json"
-          style={{ display: 'none' }}
           data-testid="bench-file"
           onChange={(e) => {
             const file = e.target.files?.[0];

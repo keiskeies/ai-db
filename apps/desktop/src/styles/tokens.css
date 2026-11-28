@@ -45,6 +45,8 @@
   --glow-accent: rgba(69, 200, 195, 0.18);
   --glow-violet: rgba(69, 200, 195, 0.12);
   --shadow-pop: 0 24px 64px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  /* 卡片级投影：比弹层轻，浮起但不抢焦点 */
+  --shadow-card: 0 6px 20px rgba(0, 0, 0, 0.28);
   --font-ui: 'Inter', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   --radius-sm: 4px;
@@ -97,5 +99,6 @@
   --glow-accent: rgba(10, 115, 112, 0.14);
   --glow-violet: rgba(10, 115, 112, 0.1);
   --shadow-pop: 0 24px 64px rgba(15, 20, 20, 0.18), 0 0 0 1px rgba(15, 20, 20, 0.05);
+  --shadow-card: 0 6px 20px rgba(15, 20, 20, 0.10);
   color-scheme: light;
 }

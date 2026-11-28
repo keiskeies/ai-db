@@ -260,7 +260,6 @@
   "始终允许": "Always Allow",
   "权限模式": "Permission Mode",
   "全自动仍会按审批策略拦截破坏性操作。": "Fully automatic mode still blocks destructive operations according to approval policies.",
-  "AI 数据库搭档": "AI Database Partner",
   "用自然语言查询、建表、排查。工具调用、审批与记忆在桌面与移动端同步。": "Query, create tables, and troubleshoot in natural language. Tool calls, approvals, and memories sync across desktop and mobile.",
   "最近会话": "Recent Sessions",
   "图片 · 移除": "Image · Remove",
@@ -352,5 +351,6 @@
   "左右滑动查看全部列 · 点行看详情": "Swipe sideways for all columns · tap a row for details",
   "模式 · @ 引用表 · 图片随消息发送": " mode · @ references a table · images send with the message",
   "当前库的数据库工具": "Database tools for the current connection",
-  "需要数据源或参数？打开命令工作流": "Need a data source or parameters? Open command workflows"
+  "需要数据源或参数？打开命令工作流": "Need a data source or parameters? Open command workflows",
+  "离线演示模型没有远程模型列表": "The offline demo model has no remote model list."
 }

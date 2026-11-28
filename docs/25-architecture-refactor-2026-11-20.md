@@ -210,7 +210,7 @@ gateway 单测（导出/导入相关）+ typecheck。
 
 ### 方案
 
-按屏幕拆 `apps/mobile/src/screens/`（连接首页、查询、Agent、仪表盘、设置等，以现有 App.tsx 内的视图切换为准），共享组件进 `src/components/`，状态与副作用抽 `src/hooks/`。App.tsx 只留导航壳与全局 Provider（目标 < 300 行）。
+按屏幕拆 `apps/mobile/src/screens/`（连接首页、查询、Agent、仪表板、设置等，以现有 App.tsx 内的视图切换为准），共享组件进 `src/components/`，状态与副作用抽 `src/hooks/`。App.tsx 只留导航壳与全局 Provider（目标 < 300 行）。
 
 ### 约束
 

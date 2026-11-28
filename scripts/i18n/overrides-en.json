@@ -394,7 +394,7 @@
   "界面语言": "Interface language",
   "切换语言后会重新加载界面": "Switching language reloads the interface",
   "数据处理": "Data processing",
-  "AI 助手": "AI assistant",
+  "AI 助手": "AI Assistant",
   "AI 草稿": "AI draft",
   "AI 预览": "AI preview",
   "AI 数据库搭档": "Your AI database partner",
@@ -819,5 +819,9 @@
   "选错列：{0} 在当前库里不存在。": "Wrong column: {0} does not exist in this database.",
   "结果与期望指纹不一致，口径或过滤条件需要核对。": "The result does not match the expected fingerprint; check the metric definition or the filters.",
   "模型没有给出可执行的查询，也没有正面回答。": "The model ran no executable query and did not answer directly.",
-  "题目设了期望结果，但这回合没拿到可比对的结果集。": "The question expects a result set, but this run produced nothing comparable."
+  "题目设了期望结果，但这回合没拿到可比对的结果集。": "The question expects a result set, but this run produced nothing comparable.",
+  "显示 AI 助手": "Show AI Assistant",
+  "隐藏 AI 助手": "Hide AI Assistant",
+  "挑几个钉到仪表板上——比让 AI 猜你的口径更准。": "Pick a few to pin to the dashboard: it beats letting AI guess your metrics.",
+  "离线演示模型没有远程模型列表": "The offline demo model has no remote model list."
 }

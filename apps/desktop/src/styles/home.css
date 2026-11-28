@@ -285,7 +285,7 @@
 
 .home-ask-input::placeholder {
   color: var(--text-muted);
-  font-family: var(--font-body);
+  font-family: var(--font-ui);
 }
 
 .home-ask-send {

@@ -163,3 +163,24 @@ test('commercial governance policies exist without invented contacts or guarante
     assert.ok(privacy.toLowerCase().includes(boundary.toLowerCase()), `privacy policy lacks ${boundary} boundary`);
   }
 });
+
+test('glossary and terminology checker agree on every term', () => {
+  const glossary = read('docs/29-glossary.md');
+  const checker = read('scripts/verify-terms.mjs');
+  const rules = [...checker.matchAll(/\{ term: '([^']+)', forbidden: \[([^\]]*)\] \}/g)].map((match) => ({
+    term: match[1],
+    forbidden: [...match[2].matchAll(/'([^']+)'/g)].map((entry) => entry[1]),
+  }));
+  assert.ok(rules.length >= 6, 'terminology checker lost a rule');
+  for (const rule of rules) {
+    assert.ok(glossary.includes(`| ${rule.term} |`), `glossary omits the canonical term ${rule.term}`);
+    for (const bad of rule.forbidden) {
+      assert.ok(glossary.includes(bad), `glossary omits the forbidden term ${bad} (rule ${rule.term})`);
+    }
+  }
+  const scripts = json('package.json').scripts;
+  assert.equal(scripts['verify:terms'], 'node scripts/verify-terms.mjs');
+  for (const gate of ['verify', 'verify:ci']) {
+    assert.ok(scripts[gate].includes('npm run verify:terms &&'), `${gate} must run the terminology gate`);
+  }
+});

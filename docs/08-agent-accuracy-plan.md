@@ -916,7 +916,7 @@ Prompt 会把它们渲染为独立的 `Anti-patterns (hard constraints)` 段。
 
 P2 落地时把「让模型输出 `<followups>` 标签、Bridge 再容错解析」换成 Bridge 侧确定性生成：`apps/gateway/src/agentHost.ts:349` 的 `followUps()` 依据本轮工具调用、结果集与业务上下文直接产出建议，与 provider 无关。全仓库已无该标签字样（`grep -rn "followups>" apps packages scripts` 返回空），容错解析分支随之删除。
 
-所以这一项的状态是**「不存在」而非「已验证」**：三种 provider 的格式遵循度无从谈起，因为格式不再由模型决定。附带收益是建议内容可复现，离线（Local Reasoner）与在线走同一条路径，也少了一处会静默失效的解析分支。
+所以这一项的状态是**「不存在」而非「已验证」**：三种 provider 的格式遵循度无从谈起，因为格式不再由模型决定。附带收益是建议内容可复现，离线（离线演示模型）与在线走同一条路径，也少了一处会静默失效的解析分支。
 
 #### 2. PNG 导出在 Electron 形态 → 测出真实缺陷，已修复
 

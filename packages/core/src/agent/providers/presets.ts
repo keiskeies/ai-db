@@ -24,7 +24,7 @@ export interface ProviderPreset {
 export const PROVIDER_PRESETS: ProviderPreset[] = [
   {
     id: 'local',
-    label: '内置离线推理',
+    label: '离线演示模型',
     kind: 'local',
     group: '本地 / 自建',
     baseUrl: '',

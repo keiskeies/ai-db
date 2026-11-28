@@ -898,7 +898,7 @@ export function DashboardView({ tab }: { tab: DashboardTab }) {
             </button>
           }
         >
-          <p className="dash-meta" style={{ margin: '0 0 8px' }}>{tr("挑几个钉到看板上——比让 AI 猜你的口径更准。")}</p>
+          <p className="dash-meta" style={{ margin: '0 0 8px' }}>{tr("挑几个钉到仪表板上——比让 AI 猜你的口径更准。")}</p>
           {favoritesLoading ? (
             <div className="dash-empty">
               <Spinner /> {tr(" 正在读取收藏的查询… ")}</div>
