@@ -235,6 +235,71 @@
   color: var(--text-primary);
 }
 
+/* 次级动作：文字链，视觉权重让位给下方主输入框（A1） */
+.home-link {
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.home-link:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* ---------------- 单一主入口 ---------------- */
+.home-ask {
+  flex: 0 0 auto;
+}
+
+.home-ask-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-panel);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-card);
+}
+
+.home-ask-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.home-ask-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.home-ask-input::placeholder {
+  color: var(--text-muted);
+  font-family: var(--font-body);
+}
+
+.home-ask-send {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.home-ask-send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* ---------------- 三栏工作区 ---------------- */
 .home-grid {
   display: grid;

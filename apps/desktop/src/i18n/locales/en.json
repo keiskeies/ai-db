@@ -303,6 +303,8 @@
   " 表格 ": "Table",
   " 计划 · ": "Plan ·",
   " 让 AI 体检这个库 ": "Let AI review this database",
+  " 问这个库一个问题，或直接粘贴 SQL…": "Ask this database a question, or paste SQL…",
+  " 发送": "Send",
   " 让 AI 帮我建 ": "Let AI help me build it",
   " 让 AI 建表 ": "Let AI create the table",
   " 让 AI 深入体检 ": "Let AI inspect in depth",

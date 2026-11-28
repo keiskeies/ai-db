@@ -1312,6 +1312,13 @@ export function AgentPanel() {
   const schemas = useApp((s) => activeConnectionId ? s.schemas[activeConnectionId] : undefined);
   const agentMode = useApp((s) => s.agentMode);
   const agentDatabase = useApp((s) => s.agentDatabase);
+  // A1：首页（中心是 welcome 页签，或没有有效页签时退回欢迎页）已有单一主输入框 + 建议，
+  // 右栏不再重复渲染猜你想问/能力卡，避免首屏两套入口打架；非首页保留原样。
+  // 与 Workspace 的渲染条件保持一致：active?.kind==='welcome' || !active。
+  const isHomeTab = useApp((s) => {
+    const active = s.tabs.find((tab) => tab.id === s.activeTabId);
+    return active?.kind === 'welcome' || !active;
+  });
   const homeDatabase = useApp((s) => s.homeDatabase);
   const sessionsForScope = useApp((s) => s.sessionsForScope);
   const prefill = useApp((s) => s.agentPrefill);
@@ -1909,7 +1916,7 @@ export function AgentPanel() {
                 <div className="hero"><Sparkles size={22} /></div>
                 <h3>{t('emptyAgentTitle')}</h3>
                 <p>{t('emptyAgentHint')}</p>
-                {suggestions.length ? (
+                {suggestions.length && !isHomeTab ? (
                   <div className="suggest-block" data-testid="agent-suggestions">
                     <div className="plan-title suggest-head" style={{ padding: '0 2px' }}>
                       {tr("猜你想问")}
@@ -1933,6 +1940,7 @@ export function AgentPanel() {
                     </div>
                   </div>
                 ) : null}
+                {isHomeTab ? null : (
                 <div className="cap-grid">
                   {[
                     { icon: <ShieldAlert size={13} />, label: tr("数据库体检"), prompt: tr("对当前数据库做一次体检：缺少主键、外键缺索引、重复索引与空表，并给出修复 SQL。") },
@@ -1944,6 +1952,7 @@ export function AgentPanel() {
                     </button>
                   ))}
                 </div>
+                )}
                 {scopedSessions.length ? (
                   <div style={{ marginTop: 18, textAlign: 'left' }}>
                     <div className="plan-title" style={{ padding: '0 2px' }}>{t('recent')}</div>

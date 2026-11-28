@@ -595,6 +595,15 @@ await page.reload({ waitUntil: 'domcontentloaded' });
 await page.waitForSelector('[data-testid="app-root"]', { timeout: 30000 });
 await page.waitForTimeout(900);
 
+// A1 首屏收敛：单一主输入框（问这个库 / 粘 SQL）+ 次级文字链，右栏在首页不重复建议
+await page.waitForSelector('[data-testid="home-ask-input"]', { timeout: 15000 });
+check('A1 首页有单一主输入框', (await page.locator('[data-testid="home-ask-input"]').count()) === 1);
+check('A1 主输入框旁只有一个发送按钮', (await page.locator('[data-testid="home-ask-send"]').count()) === 1);
+const homeLinkCount = await page.locator('.home-actions .home-link').count();
+check('A1 首页次级动作降级为文字链（≤4 个）', homeLinkCount >= 1 && homeLinkCount <= 4, `${homeLinkCount} links`);
+// 首页时右栏 AI 面板不应再重复渲染「猜你想问」，避免两套入口打架
+check('A1 首页时右栏不重复渲染建议', (await page.locator('[data-testid="agent-suggestions"]').count()) === 0);
+
 // 换一换（首页）：与助手面板同一套排除协议，刷新后必须看到新的一批
 await page.waitForSelector('.home-suggest-list .home-suggest-prompt', { timeout: 15000 });
 const homeSuggestBefore = await page.$$eval('.home-suggest-list .home-suggest-prompt', (els) => els.map((el) => (el.textContent ?? '').trim().replace(/\s+/g, ' ').toLowerCase()));

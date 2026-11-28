@@ -11,8 +11,6 @@ import {
   ShieldCheck,
   Sparkles,
   Table2,
-  TerminalSquare,
-  TrendingUp,
 } from 'lucide-react';
 import type { QueryHistoryItem } from '@aidb/core';
 import { normalizeSuggestionPrompt } from '@aidb/core';
@@ -96,6 +94,7 @@ export function Welcome() {
   const [suggestBusy, setSuggestBusy] = useState(false);
   const shownSuggestRef = useRef<Set<string>>(new Set());
   const [pickingDb, setPickingDb] = useState(false);
+  const [ask, setAsk] = useState('');
 
   // 库名变化就重新拉这个库的历史与建议 —— 首页的一切都跟着它走
   useEffect(() => {
@@ -265,12 +264,18 @@ export function Welcome() {
           </div>
 
           <div className="home-actions">
-            <button className="btn primary" onClick={() => openQuery(connection.id, undefined, undefined, database || undefined)} data-testid="welcome-new-query">
-              <TerminalSquare size={13} /> {tr(" 新建查询 ")}</button>
-            <button className="btn" onClick={() => openDashboard(connection.id, database || undefined)} data-testid="welcome-dashboard-link">
-              <TrendingUp size={13} /> {tr(" 仪表板 ")}</button>
-            <button className="btn agent" onClick={() => askAi(healthPrompt)} data-testid="welcome-ask-ai">
-              <Sparkles size={13} /> {tr(" 让 AI 体检这个库 ")}</button>
+            <button className="home-link" onClick={() => openQuery(connection.id, undefined, undefined, database || undefined)} data-testid="welcome-new-query">
+              {tr("新建查询")}
+            </button>
+            <button className="home-link" onClick={() => openDashboard(connection.id, database || undefined)} data-testid="welcome-dashboard-link">
+              {tr("打开仪表板")}
+            </button>
+            <button className="home-link" onClick={() => askAi(healthPrompt)} data-testid="welcome-ask-ai">
+              {tr("数据库体检")}
+            </button>
+            <button className="home-link" onClick={() => openConnectionEditor('new')} data-testid="welcome-new-conn">
+              {tr("新建连接")}
+            </button>
             <button
               className="icon-btn"
               title={tr("重新读取库结构")}
@@ -299,6 +304,39 @@ export function Welcome() {
             </div>
           ) : null}
         </header>
+
+        {/* ── 单一主入口：问这个库一个问题，或直接粘贴 SQL ─────────────── */}
+        <div className="home-ask">
+          <div className="home-ask-box">
+            <input
+              className="home-ask-input mono"
+              value={ask}
+              placeholder={tr(" 问这个库一个问题，或直接粘贴 SQL…")}
+              data-testid="home-ask-input"
+              onChange={(e) => setAsk(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && ask.trim()) {
+                  e.preventDefault();
+                  void requestAgentTask(ask.trim());
+                  setAsk('');
+                }
+              }}
+            />
+            <button
+              className="home-ask-send btn primary small"
+              data-testid="home-ask-send"
+              disabled={!ask.trim()}
+              onClick={() => {
+                if (!ask.trim()) return;
+                void requestAgentTask(ask.trim());
+                setAsk('');
+              }}
+            >
+              {tr(" 发送")}
+              <ArrowRight size={13} />
+            </button>
+          </div>
+        </div>
 
         {/* ── 三栏工作区 ──────────────────────────────────────────── */}
         <div className="home-grid">
