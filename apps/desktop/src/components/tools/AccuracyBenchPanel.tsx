@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Ban, Check, Copy, Download, Loader2, Play, RefreshCw, Stethoscope, Trash2, Upload, X } from 'lucide-react';
+import { Ban, Check, Copy, Download, Loader2, MessageSquare, Play, RefreshCw, Stethoscope, Trash2, Upload, X } from 'lucide-react';
 import {
   BENCH_FAILURE_KINDS,
   compareBenchRuns,
+  describeFeedbackAttachment,
   serializeBenchQuestions,
+  type AnswerFeedback,
   type BenchFailureKind,
   type BenchQuestion,
   type BenchRunInfo,
 } from '@aidb/core';
 import { api } from '../../lib/api';
+import { feedbackKindLabel } from '../../lib/answerFeedback';
 import { useApp } from '../../store';
 import { askConfirm } from '../AskDialog';
 import { t as tr } from '../../i18n';
@@ -56,6 +59,8 @@ export function AccuracyBenchPanel(props: { connectionId: string; database?: str
   const { connectionId, database } = props;
   const notify = useApp((s) => s.notify);
   const openQuery = useApp((s) => s.openQuery);
+  const loadAgentSession = useApp((s) => s.loadAgentSession);
+  const closeTools = useApp((s) => s.closeTools);
 
   const [questions, setQuestions] = useState<BenchQuestion[]>([]);
   const [limit, setLimit] = useState(200);
@@ -70,6 +75,11 @@ export function AccuracyBenchPanel(props: { connectionId: string; database?: str
   const [adding, setAdding] = useState(false);
   const [draftQuestion, setDraftQuestion] = useState('');
   const [draftSql, setDraftSql] = useState('');
+  const [feedbackRows, setFeedbackRows] = useState<AnswerFeedback[]>([]);
+  const [feedbackUnconverted, setFeedbackUnconverted] = useState(0);
+  const [feedbackLimit, setFeedbackLimit] = useState(200);
+  const [feedbackBusy, setFeedbackBusy] = useState<string | undefined>();
+  const [expandedFeedback, setExpandedFeedback] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -106,11 +116,25 @@ export function AccuracyBenchPanel(props: { connectionId: string; database?: str
     }
   }, [connectionId, scope, notify]);
 
+  // 待评测清单是「报告问题」的收件箱：只在有连接时拉，失败不打扰（清单为空只是少一块面板）。
+  const loadFeedback = useCallback(async () => {
+    if (!connectionId) return;
+    try {
+      const res = await api.feedbackList({ ...scope, limit: 50 });
+      setFeedbackRows(res.feedback);
+      setFeedbackUnconverted(res.unconverted);
+      setFeedbackLimit(res.limit);
+    } catch {
+      /* 静默：反馈是附属能力，加载失败不该弹错误打断评测主流程 */
+    }
+  }, [connectionId, scope]);
+
   useEffect(() => {
     setValidation(null);
     setExpanded(null);
-    void Promise.all([loadQuestions(), loadRuns()]);
-  }, [loadQuestions, loadRuns]);
+    setExpandedFeedback(null);
+    void Promise.all([loadQuestions(), loadRuns(), loadFeedback()]);
+  }, [loadQuestions, loadRuns, loadFeedback]);
 
   // 跑批是分钟级任务：有运行在跑就轮询进度，跑完自动停
   useEffect(() => {
@@ -274,11 +298,58 @@ export function AccuracyBenchPanel(props: { connectionId: string; database?: str
     try {
       const res = await api.benchReset(scope);
       setValidation(null);
-      notify('success', tr("已清空"), tr("删除 {0} 道题、{1} 次运行", [res.questions, res.runs]));
+      setFeedbackRows([]);
+      setFeedbackUnconverted(0);
+      notify('success', tr("已清空"), tr("删除 {0} 道题、{1} 次运行、{2} 条反馈", [res.questions, res.runs, res.feedback]));
       await Promise.all([loadQuestions(), loadRuns()]);
     } catch (err: any) {
       notify('error', tr("清空失败"), err?.message);
     }
+  };
+
+  /** 一键转评测题：题干沿用被报告的问题，转完题集立刻可见（服务端会挡住重复转换）。 */
+  const convertFeedback = (row: AnswerFeedback) => {
+    void (async () => {
+      setFeedbackBusy(row.id);
+      try {
+        const res = await api.feedbackConvert({ ...scope, id: row.id });
+        setQuestions(res.questions);
+        setFeedbackUnconverted(res.unconverted);
+        if (res.duplicated) {
+          notify('info', tr("这条反馈已经转过了"), res.question?.id ?? row.convertedQuestionId);
+          await loadFeedback();
+          return;
+        }
+        if (res.feedback) setFeedbackRows((rows) => rows.map((item) => (item.id === res.feedback?.id ? res.feedback! : item)));
+        notify('success', tr("已转为评测题"), res.question?.id);
+      } catch (err: any) {
+        notify('error', tr("转为评测题失败"), err?.message);
+      } finally {
+        setFeedbackBusy(undefined);
+      }
+    })();
+  };
+
+  const dropFeedback = (row: AnswerFeedback) => {
+    void (async () => {
+      try {
+        const res = await api.feedbackDelete({ ...scope, ids: [row.id] });
+        setFeedbackRows(res.feedback);
+        setFeedbackUnconverted(res.unconverted);
+      } catch (err: any) {
+        notify('error', tr("删除反馈失败"), err?.message);
+      }
+    })();
+  };
+
+  /** 回到来源会话：验收要求「保留来源会话链接」，光有会话 id 不算链接。 */
+  const openSourceSession = (row: AnswerFeedback) => {
+    if (!row.sessionId) return;
+    void (async () => {
+      const ok = await loadAgentSession(row.sessionId!);
+      if (!ok) notify('warning', tr("来源会话已不存在"), tr("可能已被清理"));
+      else closeTools();
+    })();
   };
 
   const openSql = (sql?: string) => {
@@ -349,6 +420,81 @@ export function AccuracyBenchPanel(props: { connectionId: string; database?: str
       <div className="bench-tip muted">
         {tr("评测以只读模式运行：不会写库、不触发审批。题目与结果只存在本机。")}
       </div>
+
+      {feedbackRows.length ? (
+        <div className="fb-section" data-testid="fb-section">
+          <div className="fb-head">
+            <span className="badge" data-testid="fb-unconverted-count">{tr("待评测 {0} 条", [feedbackUnconverted])}</span>
+            <span className="muted" style={{ fontSize: 10.5 }}>{tr("会话里点「报告问题」的回答会汇总到这里，上限 {0} 条；转成题后就能跑批验证。", [feedbackLimit])}</span>
+            <span className="spacer" />
+            <button className="icon-btn" onClick={() => void loadFeedback()} title={tr("刷新反馈")} data-testid="fb-refresh">
+              <RefreshCw size={11} />
+            </button>
+          </div>
+          <div className="fb-list">
+            {feedbackRows.map((row) => (
+              <div key={row.id} className="fb-row" data-testid={`fb-row-${row.id}`}>
+                <div className="fb-row-main">
+                  <div className="fb-row-question">{row.question}</div>
+                  <div className="fb-row-meta">
+                    <span className="fb-chip kind" data-testid={`fb-kind-${row.id}`}>{feedbackKindLabel(row.kind)}</span>
+                    {row.attachment ? (
+                      <button
+                        className="fb-chip attach"
+                        data-testid={`fb-attach-chip-${row.id}`}
+                        title={tr("查看附带内容")}
+                        onClick={() => setExpandedFeedback((cur) => (cur === row.id ? null : row.id))}
+                      >
+                        {tr("已附带内容")}
+                      </button>
+                    ) : (
+                      <span className="fb-chip">{tr("未附带数据")}</span>
+                    )}
+                    {row.convertedQuestionId ? <span className="fb-chip done">{tr("已转评测题")}</span> : null}
+                    <span>{new Date(row.createdAt).toLocaleString()}</span>
+                    {row.note ? <span title={row.note}>{tr("备注：{0}", [row.note])}</span> : null}
+                  </div>
+                  {expandedFeedback === row.id && row.attachment ? (
+                    <ul className="fb-preview" data-testid={`fb-preview-list-${row.id}`}>
+                      {describeFeedbackAttachment(row.attachment).map((line, index) => (
+                        <li key={`${line.key}-${index}`} data-testid={`fb-line-${line.key}`}>
+                          {line.key === 'sql'
+                            ? tr("SQL（字面值已替换为 ?）：{0}", [row.attachment?.sql ?? ''])
+                            : line.key === 'tables'
+                              ? tr("涉及的表：{0}", [line.tables.join('、')])
+                              : line.key === 'rowCount'
+                                ? tr("返回行数：{0}", [line.rowCount])
+                                : line.key === 'durationMs'
+                                  ? tr("执行耗时：{0} 毫秒", [line.durationMs])
+                                  : tr("字段清单：{0}", [line.tables.map((entry) => `${entry.table}（${tr("{0} 列", [entry.columnCount])}）`).join('、')])}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+                <div className="fb-row-actions">
+                  <button
+                    className="btn small primary"
+                    disabled={Boolean(row.convertedQuestionId) || feedbackBusy === row.id}
+                    onClick={() => convertFeedback(row)}
+                    data-testid={`fb-convert-${row.id}`}
+                  >
+                    {tr("转为评测题")}
+                  </button>
+                  {row.sessionId ? (
+                    <button className="btn small" onClick={() => openSourceSession(row)} title={tr("打开来源会话")} data-testid={`fb-session-${row.id}`}>
+                      <MessageSquare size={11} /> {tr(" 会话 ")}
+                    </button>
+                  ) : null}
+                  <button className="icon-btn" onClick={() => dropFeedback(row)} title={tr("删除这条反馈")} data-testid={`fb-delete-${row.id}`}>
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {editorOpen ? (
         <div className="bench-editor">

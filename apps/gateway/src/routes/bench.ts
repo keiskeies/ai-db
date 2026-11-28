@@ -268,7 +268,9 @@ export function createBenchRouter(deps: ApiDeps): Router {
     ah(async (req, res) => {
       const body = obj(req.body ?? {}, 'body');
       const { conn, database } = benchScopeOf(body);
-      res.json(store.removeBenchScope(conn.id, database));
+      // 清空是「这个库的评测痕迹全没」：待评测清单留着会变成转不出去的孤儿反馈。
+      const feedback = store.removeFeedbackScope(conn.id, database);
+      res.json({ ...store.removeBenchScope(conn.id, database), feedback });
     }),
   );
 

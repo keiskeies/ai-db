@@ -11,6 +11,8 @@ import type {
   AuditEntry,
   BackupInfo,
   BenchQuestion,
+  AnswerFeedback,
+  AnswerFeedbackKind,
   BenchRunInfo,
   BenchQuestionInput,
   BenchQuestionIssue,
@@ -814,7 +816,35 @@ export const api = {
     );
   },
   benchReset: (body: { connectionId: string; database?: string }) =>
-    request<{ questions: number; runs: number }>('/bench/reset', { method: 'POST', body: JSON.stringify(body) }),
+    request<{ questions: number; runs: number; feedback: number }>('/bench/reset', { method: 'POST', body: JSON.stringify(body) }),
+  // ---------- 回答反馈闭环（docs/28 C9）----------
+  feedbackList: (params: { connectionId: string; database?: string; limit?: number; unconverted?: boolean }) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === '' || value === false) continue;
+      q.set(key, value === true ? '1' : String(value));
+    }
+    return request<{ feedback: AnswerFeedback[]; limit: number; unconverted: number }>(`/feedback?${q.toString()}`);
+  },
+  feedbackAdd: (body: {
+    connectionId: string;
+    database?: string;
+    sessionId?: string;
+    messageId?: string;
+    question: string;
+    kind: AnswerFeedbackKind;
+    note?: string;
+    /** 只有用户勾了「附带本次 SQL…」才传；未勾选时不传，服务端也不会造。 */
+    attach?: boolean;
+    attachment?: { sql: string; tables?: string[]; rowCount?: number; durationMs?: number; schema?: Array<{ table: string; columns: string[] }> };
+  }) => request<{ feedback: AnswerFeedback; unconverted: number }>('/feedback', { method: 'POST', body: JSON.stringify(body) }),
+  feedbackConvert: (body: { connectionId: string; database?: string; id: string }) =>
+    request<{ question: BenchQuestion | null; feedback?: AnswerFeedback; questions: BenchQuestion[]; duplicated?: boolean; unconverted: number }>(
+      '/feedback/convert',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  feedbackDelete: (body: { connectionId: string; database?: string; ids: string[] }) =>
+    request<{ deleted: number; feedback: AnswerFeedback[]; unconverted: number }>('/feedback/delete', { method: 'POST', body: JSON.stringify(body) }),
   data: (params: { connectionId: string; table: string; database?: string; limit?: number; offset?: number; orderBy?: string; orderDir?: string; where?: string }) => {
     const q = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null && value !== '') q.set(key, String(value));

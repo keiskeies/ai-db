@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowUp,
   ArrowUpRight,
+  AlertTriangle,
   AtSign,
   BarChart3,
   Brain,
@@ -39,8 +40,8 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact } from '@aidb/core';
-import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel } from '@aidb/core';
+import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment } from '@aidb/core';
+import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel, buildFeedbackAttachment } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
 import { contextWindowOf, getModelProfile, isUnfinishedStop, supportsInput, buildQueryEvidence, hasUnverifiedWrite } from '@aidb/core';
 import { api, attachmentObjectUrl, type StoredAttachment } from '../lib/api';
@@ -53,6 +54,8 @@ import {
   buildToolSkipMessage,
   toolFailureGuidance,
 } from '../lib/toolFailureGuidance';
+import { ReportIssuePopover } from './ReportIssuePopover';
+import { schemaSnippetFor, turnSqlForFeedback } from '../lib/answerFeedback';
 import {
   groupTools,
   turnFromBlocks,
@@ -1218,10 +1221,13 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] ?? ch));
 }
 
-function AnswerActions({ text, blocks }: { text: string; blocks?: AgentMessageBlock[] }) {
+function AnswerActions({ text, blocks, messageId }: { text: string; blocks?: AgentMessageBlock[]; messageId?: string }) {
   const notify = useApp((s) => s.notify);
   const activeConnectionId = useApp((s) => s.activeConnectionId);
   const agentDatabase = useApp((s) => s.agentDatabase);
+  const agentSessionId = useApp((s) => s.agentSessionId);
+  const schemas = useApp((s) => s.schemas);
+  const [reportOpen, setReportOpen] = useState(false);
   const engine = useApp((s) => {
     const id = s.activeConnectionId;
     return id ? (s.connections.find((c) => c.id === id)?.engine ?? undefined) : undefined;
@@ -1331,6 +1337,48 @@ article{max-width:960px;margin:0 auto}.agent-chart{margin:20px 0}.answer-actions
       notify('error', tr("加入评测集失败"), err?.message);
     }
   };
+  /**
+   * C9「报告问题」：反馈的题干就是本轮提问，「本次 SQL」取这一轮最后一条数据查询
+   * （含失败的那条——报「SQL 报错」时证据必须指向报错那条）。附带内容在前端就按
+   * 入库算法脱敏一份，弹层里预览的与真正存下来的永远是同一份。
+   */
+  const feedbackEvidence = (): QueryEvidence[] => buildQueryEvidence({ blocks: blocks ?? [] }, engine);
+  const feedbackPreview = (): FeedbackAttachment | null => {
+    if (!activeConnectionId) return null;
+    const rows = feedbackEvidence();
+    const sql = turnSqlForFeedback(rows);
+    if (!sql) return null;
+    const last = [...rows].reverse().find((row) => row.sql.trim() === sql)!;
+    return buildFeedbackAttachment({
+      sql,
+      tables: last.objects,
+      rowCount: last.rowCount,
+      durationMs: last.durationMs,
+      schema: schemaSnippetFor(schemas, activeConnectionId, agentDatabase || undefined, last.objects),
+    });
+  };
+  const canReport = Boolean(activeConnectionId) && engine !== undefined && engineMeta(engine).languages.includes('sql') && messageId !== undefined;
+  const submitReport = async (input: { kind: AnswerFeedbackKind; note?: string; attach: boolean }) => {
+    if (!activeConnectionId) return;
+    const question = findQuestion();
+    const preview = input.attach ? feedbackPreview() : null;
+    try {
+      await api.feedbackAdd({
+        connectionId: activeConnectionId,
+        ...(agentDatabase ? { database: agentDatabase } : {}),
+        ...(agentSessionId ? { sessionId: agentSessionId } : {}),
+        ...(messageId ? { messageId } : {}),
+        question: question || text.slice(0, 200),
+        kind: input.kind,
+        ...(input.note ? { note: input.note } : {}),
+        ...(preview ? { attach: true, attachment: preview } : {}),
+      });
+      setReportOpen(false);
+      notify('success', tr("已记录这条反馈"), tr("可在 工具箱 → 业务上下文 → 准确率 → 待评测 转成评测题"));
+    } catch (err: any) {
+      notify('error', tr("反馈提交失败"), err?.message);
+    }
+  };
   return (
     <div className="answer-actions" ref={rootRef}>
       <button className="btn small" onClick={() => void copy()}><Copy size={11} /> {tr(" 复制")}</button>
@@ -1339,6 +1387,26 @@ article{max-width:960px;margin:0 auto}.agent-chart{margin:20px 0}.answer-actions
         <button className="btn small" onClick={() => void addToBench()} data-testid="answer-add-bench">
           <Target size={11} /> {tr(" 加入评测集")}
         </button>
+      ) : null}
+      {canReport ? (
+        <div className="fb-anchor">
+          <button
+            className="btn small"
+            onClick={() => setReportOpen((v) => !v)}
+            data-testid="answer-report-issue"
+            title={tr("这条回答有问题？记一条本地反馈")}
+          >
+            <AlertTriangle size={11} /> {tr(" 报告问题")}
+          </button>
+          {reportOpen ? (
+            <ReportIssuePopover
+              question={findQuestion()}
+              preview={feedbackPreview()}
+              onSubmit={submitReport}
+              onClose={() => setReportOpen(false)}
+            />
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
@@ -1470,7 +1538,7 @@ const PersistedMessage = memo(function PersistedMessage({ message }: { message: 
           时间线里已经按顺序说过一遍了，再贴一坨等于同一段话出现两次。
           旧数据没有分段块，TurnBody 只在那种情况下才用 fallbackText。 */}
       <TurnBody view={view} fallbackText={message.content} testId="execution-section">
-        {message.content ? <AnswerActions text={message.content} blocks={message.blocks} /> : null}
+        {message.content ? <AnswerActions text={message.content} blocks={message.blocks} messageId={message.id} /> : null}
         {view.toolCount ? (
           <div className="turn-end">
             {view.toolCount}{tr(" 次工具调用 ")}{message.tokens ? ` · ↓${message.tokens.toLocaleString()} tokens` : ''}
@@ -2011,7 +2079,7 @@ export function AgentPanel() {
             时间线里已经按顺序说过一遍了，再贴一坨等于同一段话出现两次。
             旧数据没有分段块，TurnBody 只在那种情况下才用 fallbackText。 */}
         <TurnBody view={view} fallbackText={message.content} testId="execution-section">
-          {message.content ? <AnswerActions text={message.content} blocks={message.blocks} /> : null}
+          {message.content ? <AnswerActions text={message.content} blocks={message.blocks} messageId={message.id} /> : null}
           <EvidenceSection message={message} />
           {view.toolCount ? (
             <div className="turn-end">

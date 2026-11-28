@@ -9,6 +9,8 @@ import type {
   AgentSessionMeta,
   AgentResumeCause,
   AppSettings,
+  AnswerFeedback,
+  AnswerFeedbackKind,
   ArtifactInfo,
   ArtifactRunInfo,
   ArtifactScheduleInfo,
@@ -27,6 +29,7 @@ import type {
   DashboardCardInput,
   DashboardScheduleInfo,
   DeviceInfo,
+  FeedbackAttachment,
   JobInfo,
   McpServerInfo,
   Memory,
@@ -52,6 +55,7 @@ import { HistoryRepo } from './store/history';
 import { AgentRepo } from './store/agent';
 import { DashboardsRepo } from './store/dashboards';
 import { BenchRepo } from './store/bench';
+import { FeedbackRepo } from './store/feedback';
 import { ArtifactsRepo } from './store/artifacts';
 import { IntegrationsRepo } from './store/integrations';
 import { JobsRepo } from './store/jobs';
@@ -75,6 +79,7 @@ export class Store {
   private agent: AgentRepo;
   private dashboards: DashboardsRepo;
   private bench: BenchRepo;
+  private feedback: FeedbackRepo;
   private artifacts: ArtifactsRepo;
   private integrations: IntegrationsRepo;
   private jobs: JobsRepo;
@@ -92,6 +97,7 @@ export class Store {
       this.agent = new AgentRepo(this.storeDb);
       this.dashboards = new DashboardsRepo(this.storeDb);
       this.bench = new BenchRepo(this.storeDb);
+      this.feedback = new FeedbackRepo(this.storeDb);
       this.artifacts = new ArtifactsRepo(this.storeDb);
       this.integrations = new IntegrationsRepo(this.storeDb);
       this.jobs = new JobsRepo(this.storeDb);
@@ -570,6 +576,44 @@ export class Store {
 
   removeBenchScope(connectionId: string, database?: string): { questions: number; runs: number } {
     return this.bench.removeBenchScope(connectionId, database);
+  }
+
+  // ---------- answer feedback (docs/28 C9) ----------
+  listFeedback(
+    connectionId: string,
+    database?: string,
+    opts: { limit?: number; unconvertedOnly?: boolean } = {},
+  ): AnswerFeedback[] {
+    return this.feedback.listFeedback(connectionId, database, opts);
+  }
+
+  addFeedback(input: {
+    connectionId: string;
+    database?: string;
+    sessionId?: string;
+    messageId?: string;
+    question: string;
+    kind: AnswerFeedbackKind;
+    note?: string;
+    attachment?: FeedbackAttachment;
+  }): AnswerFeedback {
+    return this.feedback.addFeedback(input);
+  }
+
+  markFeedbackConverted(id: string, questionId: string): boolean {
+    return this.feedback.markFeedbackConverted(id, questionId);
+  }
+
+  deleteFeedback(connectionId: string, database: string | undefined, ids: string[]): number {
+    return this.feedback.deleteFeedback(connectionId, database, ids);
+  }
+
+  countUnconvertedFeedback(connectionId: string, database?: string): number {
+    return this.feedback.countUnconverted(connectionId, database);
+  }
+
+  removeFeedbackScope(connectionId: string, database?: string): number {
+    return this.feedback.removeFeedbackScope(connectionId, database);
   }
 
   getDashboardSchedule(connectionId: string, database?: string): DashboardScheduleInfo | undefined {

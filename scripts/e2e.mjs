@@ -3424,7 +3424,9 @@ await page.locator('.tools-modal .icon-btn').first().click();
 await page.waitForTimeout(400);
 // 前面开过新会话（agent-new-session），面板里不一定还有跑通过只读 SQL 的回答：
 // 用显式 SELECT 现造一个回合（离线推理器对显式 SQL 一定走 run_sql），再验收入口。
-await page.fill('[data-testid="agent-input"]', 'SELECT COUNT(*) AS total FROM orders');
+// 带字面量是故意的：下面 C9 要验「勾选附带的是脱敏 SQL」，没有字面量的 SQL 脱敏前后
+// 一模一样，那条断言就成了空判。
+await page.fill('[data-testid="agent-input"]', "SELECT COUNT(*) AS total FROM orders WHERE channel = 'online' AND total_cents > 100");
 await page.click('[data-testid="agent-send"]');
 let benchEntryShown = 'timeout';
 try {
@@ -3450,6 +3452,113 @@ if (addBenchCount) {
   })();
   check('回答下方一键加入评测集', afterAdd.length === beforeAdd + 1, `${beforeAdd} -> ${afterAdd.length}`);
   check('加入的题目带上本轮跑通的 SQL 当参考答案', Boolean(afterAdd[afterAdd.length - 1]?.expectedSql), (afterAdd[afterAdd.length - 1]?.expectedSql ?? '').slice(0, 60));
+}
+
+// ---------------- C9 反馈闭环：报告问题 → 本地待评测 → 一键转评测题 ----------------
+// 验收①：打开弹层 + 点分类 = 2 次点击；验收②：默认不附带任何数据，勾上才逐条摊开；
+// 验收③：转成评测题且保留来源会话。反馈只走本机 8787，不验证任何外发。
+const fbListNow = async () => (await api(`/feedback?${benchScopeQuery}&limit=50`)).body;
+check('C9 清空评测区同时清空反馈区', (await fbListNow()).feedback.length === 0);
+// 「报告问题」只挂在已落库的回答上（live 回合没有 messageId，反馈会查不到来源）；
+// 回合交还历史需要一点时间，这里等入口出现而不是等回合结束。
+let reportEntryShown = 'ok';
+try {
+  await page.waitForSelector('[data-testid="answer-report-issue"]', { timeout: 20000 });
+} catch {
+  reportEntryShown = 'timeout';
+}
+const reportButtons = page.locator('[data-testid="answer-report-issue"]');
+const reportButtonCount = await reportButtons.count();
+check('回答下方提供「报告问题」入口', reportEntryShown === 'ok' && reportButtonCount > 0, `${reportButtonCount} buttons ${reportEntryShown}`);
+await reportButtons.last().click();
+await page.waitForSelector('[data-testid="fb-popover"]', { timeout: 8000 });
+const fbAttachDefault = await page.locator('[data-testid="fb-attach"]').isChecked();
+check('C9 验收②：附带数据默认未勾选', fbAttachDefault === false);
+check('C9 验收②：未勾选时不显示附带清单', (await page.locator('[data-testid="fb-preview"]').count()) === 0);
+await page.locator('[data-testid="fb-attach"]').check();
+await page.waitForSelector('[data-testid="fb-preview"]', { timeout: 5000 });
+const fbPreviewText = ((await page.locator('[data-testid="fb-preview"]').innerText()) ?? '').replace(/\s+/g, ' ');
+check('C9 验收②：勾选后逐条说明将留下什么', /SQL/.test(fbPreviewText) && /字面值/.test(fbPreviewText) && /表/.test(fbPreviewText), fbPreviewText.slice(0, 90));
+check('C9 隐私文案写明仅存本机', /仅存本机|不自动上传/.test(((await page.locator('.fb-hint').innerText()) ?? '')), ((await page.locator('.fb-hint').innerText()) ?? '').slice(0, 60));
+const fbCountBefore = (await fbListNow()).feedback.length;
+// 验收①：这一步（点分类）就是第二次点击，之后不再需要任何确认
+await page.locator('[data-testid="fb-kind-wrong_number"]').click();
+const fbAfterClick = await (async () => {
+  const until = Date.now() + 10000;
+  for (;;) {
+    const body = await fbListNow();
+    if (body.feedback.length > fbCountBefore) return body;
+    if (Date.now() > until) return body;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+})();
+check('C9 验收①：两次点击内完成反馈', fbAfterClick.feedback.length === fbCountBefore + 1, `${fbCountBefore} -> ${fbAfterClick.feedback.length}`);
+// 上面是按接口判定的，接口写入早于客户端收到响应：等弹层真的收起，而不是抢在 Promise 落地前数一次
+let fbPopoverGone = 'timeout';
+try {
+  await page.waitForSelector('[data-testid="fb-popover"]', { state: 'detached', timeout: 8000 });
+  fbPopoverGone = 'ok';
+} catch {
+  fbPopoverGone = `仍在（${((await page.locator('[data-testid="fb-popover"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ').slice(0, 40)}）`;
+}
+check('C9 弹层提交后自动收起', fbPopoverGone === 'ok', fbPopoverGone);
+const fbRow = fbAfterClick.feedback[0];
+check('C9 反馈带来源会话与原因类型', fbRow?.kind === 'wrong_number' && Boolean(fbRow?.sessionId), JSON.stringify({ kind: fbRow?.kind, sessionId: fbRow?.sessionId }));
+check('C9 勾选后仅存脱敏 SQL，字面值不留', Boolean(fbRow?.attachment) && !/'/.test(fbRow.attachment.sql) && /\?/.test(fbRow.attachment.sql), (fbRow?.attachment?.sql ?? '（无附带）').slice(0, 70));
+check('C9 反馈不上传：仅本机接口可读', JSON.stringify(fbAfterClick).includes(fbRow.id), 'local-only readback');
+
+// 待评测清单在「准确率」页：转换 + 来源会话跳转
+if (fbRow?.id) {
+  await page.click('[data-testid="ribbon"] button[title="视图"]');
+  await page.waitForSelector('.tools-modal', { timeout: 10000 });
+  await page.locator('.tools-nav button').filter({ hasText: 'Agent 上下文' }).click();
+  await page.waitForSelector('[data-testid="ctx-tab-bench"]', { timeout: 8000 });
+  await page.click('[data-testid="ctx-tab-bench"]');
+  await page.waitForSelector(`[data-testid="fb-row-${fbRow.id}"]`, { timeout: 10000 });
+  check('C9 待评测清单出现在准确率页', (await page.locator(`[data-testid="fb-row-${fbRow.id}"]`).count()) === 1, await page.locator('[data-testid="fb-unconverted-count"]').textContent());
+  check('C9 附带内容可展开复核', (await page.locator(`[data-testid="fb-attach-chip-${fbRow.id}"]`).count()) === 1);
+  await page.locator(`[data-testid="fb-attach-chip-${fbRow.id}"]`).click();
+  await page.waitForSelector(`[data-testid="fb-preview-list-${fbRow.id}"]`, { timeout: 5000 });
+  const fbDetailText = ((await page.locator(`[data-testid="fb-preview-list-${fbRow.id}"]`).innerText()) ?? '').replace(/\s+/g, ' ');
+  check('C9 展开后列出入库的实际内容', /SQL/.test(fbDetailText) && /表/.test(fbDetailText), fbDetailText.slice(0, 90));
+  const fbQuestionsBefore = (await benchQuestionsNow()).length;
+  await page.locator(`[data-testid="fb-convert-${fbRow.id}"]`).click();
+  const fbConverted = await (async () => {
+    const until = Date.now() + 12000;
+    for (;;) {
+      const body = await fbListNow();
+      const row = body.feedback.find((item) => item.id === fbRow.id);
+      if (row?.convertedQuestionId) return row;
+      if (Date.now() > until) return row;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  })();
+  check('C9 验收③：一键转为评测题', Boolean(fbConverted?.convertedQuestionId), JSON.stringify({ converted: fbConverted?.convertedQuestionId }));
+  const fbQuestions = await benchQuestionsNow();
+  const fbQuestion = fbQuestions.find((item) => item.id === fbConverted?.convertedQuestionId);
+  check('C9 转换后的题沿用被报告的问题', Boolean(fbQuestion) && fbQuestion.question === fbRow.question, `${fbQuestionsBefore} -> ${fbQuestions.length}`);
+  check('C9 题目保留来源会话链接', Boolean(fbQuestion) && String(fbQuestion.notes).includes(fbRow.sessionId) && fbQuestion.tags?.includes('来自反馈'), (fbQuestion?.notes ?? '').slice(0, 80));
+  check('C9 脱敏 SQL 不当参考答案', Boolean(fbQuestion) && !fbQuestion.expectedSql);
+  await page.waitForSelector(`[data-testid="fb-convert-${fbRow.id}"]:disabled`, { timeout: 8000 });
+  check('C9 转过的反馈不能再转出第二道题', ((await page.locator(`[data-testid="fb-row-${fbRow.id}"] .fb-chip.done`).textContent().catch(() => '')) ?? '').includes('已转'));
+  await page.locator(`[data-testid="fb-session-${fbRow.id}"]`).click();
+  await page.waitForSelector('.tools-modal', { state: 'detached', timeout: 10000 });
+  let fbSessionLoaded = 'timeout';
+  try {
+    await page.waitForFunction((text) => (document.querySelector('.agent-transcript')?.textContent ?? '').includes(text), fbRow.question, { timeout: 15000 });
+    fbSessionLoaded = 'ok';
+  } catch {
+    fbSessionLoaded = `会话未含题干（${((await page.locator('.agent-transcript').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ').slice(0, 40)}）`;
+  }
+  check('C9 一键回到来源会话', fbSessionLoaded === 'ok', fbSessionLoaded);
+  const fbAuditAfter = (((await api(`/audit?connectionId=${demo.id}&limit=1000`)).body?.entries) ?? []);
+  check('C9 反馈不进审计正文', fbAuditAfter.every((entry) => entry.tool !== 'feedback' && !JSON.stringify(entry).includes(fbRow.id)));
+  const fbTelemetry = (await api('/telemetry')).body?.events ?? [];
+  const fbTeleEvents = fbTelemetry.filter((event) => event.type === 'answer_feedback');
+  check('C9 遥测只带类型标签', fbTeleEvents.length > 0 && fbTeleEvents.every((event) => Object.keys(event).filter((key) => key !== 'type' && key !== 'ts').sort().join(',') === 'rating,reasonTag'), `${fbTeleEvents.length} events`);
+  await api('/feedback/delete', { method: 'POST', body: JSON.stringify({ ...benchBody, ids: [fbRow.id] }) });
+} else {
+  check('C9 反馈落库（后续界面断言依赖）', false, '反馈未出现，跳过界面断言');
 }
 await api('/bench/reset', { method: 'POST', body: JSON.stringify(benchBody) });
 

@@ -309,6 +309,21 @@ CREATE TABLE IF NOT EXISTS bench_runs (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bench_runs ON bench_runs(scope_key, created_at DESC);
+CREATE TABLE IF NOT EXISTS answer_feedback (
+  id TEXT PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  database_name TEXT NOT NULL DEFAULT '',
+  session_id TEXT,
+  message_id TEXT,
+  question TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  note TEXT,
+  attachment_json TEXT,
+  converted_question_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_answer_feedback ON answer_feedback(scope_key, created_at DESC);
 `;
 
 export const iso = () => new Date().toISOString();
@@ -480,7 +495,7 @@ export class StoreDb {
    * 按 rowid 边界删最旧：LIMIT n 反向取保留集的最小 rowid，再做范围删除。
    * 相比大 NOT IN 列表，不需要把上万个 id 物化后逐行探测；rowid 随插入递增，边界即保留线。
    */
-  pruneTable(table: 'audit_log' | 'tool_runs' | 'artifact_runs' | 'telemetry_events', keep: number): void {
+  pruneTable(table: 'audit_log' | 'tool_runs' | 'artifact_runs' | 'telemetry_events' | 'answer_feedback', keep: number): void {
     this.exec(
       `DELETE FROM ${table} WHERE rowid < COALESCE((SELECT MIN(rowid) FROM (SELECT rowid FROM ${table} ORDER BY rowid DESC LIMIT ?)), 0)`,
       [keep],
