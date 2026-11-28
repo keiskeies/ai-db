@@ -21,6 +21,7 @@ export * from './analysis/forecast';
 export * from './analysis/chartFit';
 export * from './agent/types';
 export * from './agent/evidence';
+export * from './agent/injection';
 export * from './agent/tools';
 export * from './agent/toolGroups';
 export * from './agent/builtinMcp';

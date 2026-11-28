@@ -423,6 +423,7 @@
   "用自然语言查询、建表、排查。工具调用、审批与记忆在桌面与移动端同步。": "Query, create tables, and troubleshoot in natural language. Tool calls, approvals, and memories sync across desktop and mobile.",
   "由 Bridge 统一管理": "Managed by Bridge",
   "界面文案即时切换，只保存在本机。": "Interface text switches instantly. Saved on this device only.",
+  "疑似注入": "suspected injection",
   "监控不可用": "Monitoring unavailable",
   "目标": "Target",
   "目标差距": "Target gap",

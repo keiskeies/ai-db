@@ -216,8 +216,8 @@ function DashboardCardView({
           {card.source === 'ai' ? (card.pinned ? tr("AI · 已固定") : tr("AI 草稿")) : card.source === 'favorite' ? tr("收藏") : tr("手动")}
         </span>
         {card.lastRunAt ? (
-          <span className="dash-meta mono" title={tr("上次刷新 {0}", [card.lastRunAt])}>
-            {card.lastStatus === 'error' ? tr("失败") : tr("已刷新")}
+          <span className="dash-meta mono" title={tr("上次刷新 {0}", [card.lastRunAt])} data-testid="dashboard-card-asof">
+            {card.lastStatus === 'error' ? tr("失败") : tr("数据截至 {0}", [new Date(card.lastRunAt).toLocaleString()])}
             {rangeActive && card.timeColumn ? (card.lastError ? tr(" · 筛选未生效") : tr(" · 已筛选")) : null}
           </span>
         ) : null}

@@ -1,5 +1,6 @@
 import type { AgentPlanItem, Risk } from '../types';
 import { describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
+import { scanToolResultForInjection, toolTrust } from './injection';
 import { estimateMessageTokens } from './prompt';
 import { getTool, providerTools } from './tools';
 import { rescueXmlToolCalls } from './xmlTools';
@@ -495,6 +496,11 @@ export class AgentRuntime {
     let modelDurationMs = 0;
     let toolCount = 0;
     let sqlRepairs = 0;
+    /**
+     * 本回合是否读到过疑似提示注入的内容（docs/28 C5）。
+     * 一旦置位，后续写操作不再吃「始终允许」与 full 模式的免审；只收紧不放宽。
+     */
+    let injectionSuspect = false;
     let plan: AgentPlanItem[] = [];
     let toolsSincePlan = 0;
     /** 本回合被 max_tokens 截断过几次；见循环里的截断续跑。 */
@@ -933,6 +939,7 @@ export class AgentRuntime {
             alwaysAllowed: input.alwaysAllowed,
           },
           call,
+          injectionSuspect ? { injectionSuspect: true } : undefined,
         );
 
         if (verdict === 'deny') {
@@ -949,10 +956,13 @@ export class AgentRuntime {
           const impact = deps.estimateImpact && !input.connectionReadonly
             ? await deps.estimateImpact(call, risk, input)
             : undefined;
+          const approvalReason = injectionSuspect
+            ? '本回合读取到的内容疑似包含提示注入指令，写操作已取消免审并改为逐次确认。'
+            : undefined;
           deps.emit({
             type: 'approval_required',
             approvalId,
-            call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}) },
+            call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}), ...(approvalReason ? { reason: approvalReason } : {}) },
             expiresIn: 5 * 60 * 1000,
           });
           let decision: ApprovalDecision;
@@ -964,6 +974,7 @@ export class AgentRuntime {
               summary: described.summary,
               sql: described.sql,
               ...(impact ? { impact } : {}),
+              ...(approvalReason ? { reason: approvalReason } : {}),
               expiresAt: now() + 5 * 60 * 1000,
             });
           } catch {
@@ -991,6 +1002,17 @@ export class AgentRuntime {
           res = toolFailed(err?.message ?? '工具执行失败');
         }
         if (input.signal?.aborted) return aborted();
+        // 不可信输入（docs/28 C5）：先标来源，再扫高危话术。
+        // trust 说明「这段文本是外部世界写的」；injection 说明「它读起来像指令」。
+        // 命中后（1）界面警告并落审计，（2）本回合后续写操作拉回人工审批。
+        const trust = toolTrust(call.name);
+        if (trust === 'untrusted') res = { ...res, meta: { ...res.meta, trust } };
+        const injection = scanToolResultForInjection(res);
+        if (injection.suspicious) {
+          injectionSuspect = true;
+          const labels = injection.matches.map((match) => match.label);
+          res = { ...res, meta: { ...res.meta, injection: { labels } } };
+        }
         deps.emit({ type: 'tool_result', callId: call.id, tool: call.name, result: res });
         // repair / plan 提醒是往尾部追加的短句，这里先留出一点余量，
         // 免得拼完恰好越过预算。

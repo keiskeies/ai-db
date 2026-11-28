@@ -310,7 +310,12 @@ export function describeCall(call: ToolCall): { summary: string; sql?: string } 
   }
 }
 
-export function evaluatePermission(risk: Risk, ctx: PermissionContext, call?: ToolCall): PermissionVerdict {
+export function evaluatePermission(
+  risk: Risk,
+  ctx: PermissionContext,
+  call?: ToolCall,
+  opts?: { injectionSuspect?: boolean },
+): PermissionVerdict {
   if (call && (call.name === 'run_sql' || call.name === 'explain_sql')) {
     const sql = typeof call.args.sql === 'string' ? call.args.sql : '';
     const classification = classifySql(sql, ctx.engine);
@@ -338,6 +343,10 @@ export function evaluatePermission(risk: Risk, ctx: PermissionContext, call?: To
   if (risk === 'read') return 'allow';
   if (ctx.connectionReadonly) return 'deny';
   if (ctx.mode === 'readonly') return 'deny';
+
+  // 注入可疑：本回合的写操作不吃「始终允许/全权模式」的免审，强制人工确认。
+  // deny 已在上面短路返回 —— 可疑的数据库内容绝不放宽权限，只会收紧。
+  if (opts?.injectionSuspect) return 'ask';
 
   const sig = call ? toolSignature(call, ctx) : '';
   const preApproved = risk !== 'destructive' && sig.length > 0 && (ctx.sessionAllowed?.has(sig) || ctx.alwaysAllowed?.has(sig));

@@ -40,6 +40,17 @@ export interface ToolResult {
     };
     /** 终态 id，与 capability.states[].id 对应，供模型用 states[].phrase 组织汇报。 */
     state?: string;
+    /**
+     * 内容来源（docs/28 C5）：untrusted = 库内文本/外部 MCP 返回等外部世界数据，
+     * 模型与界面都必须视其为数据而非指令；local = 本地结构化回执，缺省不标。
+     */
+    trust?: 'untrusted' | 'local';
+    /**
+     * 提示注入可疑标记（docs/28 C5）：本结果的内容命中注入话术模式。
+     * 只挂在可疑结果上，正常结果不填；界面据此显示警告，
+     * runtime 据此把本回合后续写操作强制拉回审批。
+     */
+    injection?: { labels: string[] };
   };
 }
 
@@ -186,6 +197,8 @@ export interface ApprovalPayload {
   summary: string;
   sql?: string;
   impact?: ApprovalImpact;
+  /** 为什么要问这一次（如注入可疑时的强制审批说明）；界面如实展示。 */
+  reason?: string;
   expiresAt: number;
 }
 
@@ -285,7 +298,7 @@ export type AgentEvent =
   | { type: 'step_thinking'; text: string; step: number }
   | { type: 'tool_call'; callId: string; tool: string; args: unknown; risk: Risk; summary: string }
   | { type: 'tool_result'; callId: string; tool: string; result: ToolResult }
-  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact }; expiresIn: number }
+  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; reason?: string }; expiresIn: number }
   | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always' }
   | { type: 'plan'; items: AgentPlanItem[] }
   | { type: 'memory_used'; memories: { id: string; title: string; kind: string }[] }

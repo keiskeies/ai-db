@@ -574,7 +574,12 @@ test('运行中所有连接/库切换入口均被拒绝，停止确认后恢复'
   assert.equal(state().activeConnectionId, 'c1');
   assert.equal(state().agentDatabase, 'db1');
   assert.equal(state().tabs.length, tabCount);
-  assert.ok(state().toasts.filter((toast) => toast.kind === 'warning').length >= 4);
+  // 作用域守卫共用同一句提示，B2 去重后合并成 1 条 toast、count 累加：
+  // 断言按「被拒绝的次数」算，5 个入口都必须给出可见提示。
+  const warned = state().toasts
+    .filter((toast) => toast.kind === 'warning')
+    .reduce((sum, toast) => sum + (toast.count ?? 1), 0);
+  assert.ok(warned >= 5, `5 个切换入口都要提示，实际提示 ${warned} 次`);
 
   await state().abortAgent();
   await sending;

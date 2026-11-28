@@ -108,6 +108,7 @@ export function MobileToolCard({
         {status === 'running' ? <Loader2 size={11} color={colors.agent} /> : status === 'ok' ? <Check size={11} color={colors.success} /> : <X size={11} color={colors.danger} />}
         <Text style={styles.toolName}>{tool}</Text>
         <Text style={styles.toolSummary} numberOfLines={1}>{summary ?? (typeof sql === 'string' ? sql.replace(/\s+/g, ' ') : '')}</Text>
+        {result?.meta?.injection?.labels?.length ? <Text testID="m-tool-injection" style={[styles.riskBadgeText, { color: colors.warning }]}>疑似注入</Text> : null}
         <Text style={[styles.riskBadgeText, { color: riskColor(risk) }]}>{riskLabels[risk ?? ''] ?? ''}</Text>
       </View>
       {open ? (

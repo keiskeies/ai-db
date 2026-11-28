@@ -248,7 +248,9 @@ test('主进程导入处理器忽略渲染层路径、校验发送窗口并安�
         return pickerResult;
       },
     },
-    ipcMain: { handle(channel: string, value: typeof handler) { assert.equal(channel, 'ssh:import-private-key'); handler = value; } },
+    // 这一段还可能有其它 IPC 通道（如局域网开关）：只取本测试关心的导入处理器，
+    // 未注册成功时下方 handler! 调用会直接暴露。
+    ipcMain: { handle(channel: string, value: typeof handler) { if (channel === 'ssh:import-private-key') handler = value; } },
     SshKeyImportError,
     async importPrivateKeyFile(source: string, userData: string) {
       imports.push({ source, userData });

@@ -118,6 +118,8 @@ export interface ApprovalState {
   summary: string;
   sql?: string;
   impact?: ApprovalImpact;
+  /** 为什么要问这一次（如注入可疑时 runtime 会写明强制审批的原因）。 */
+  reason?: string;
 }
 
 export interface Toast {
@@ -692,7 +694,9 @@ export const useApp = create<AppStore>((set, get) => ({
   notify: (kind, message, detail) => {
     const key = dedupeKey(message, detail);
     const existing = toastDedupe.get(key);
-    if (existing) {
+    // 去重表按 id 索引 toasts：toast 被手动关闭或超过 3 条被挤掉后，条目可能已经不在列表里。
+    // 这种残留条目必须作废并重新弹一条，否则这句话永远出不来。
+    if (existing && get().toasts.some((toast) => toast.id === existing.id)) {
       // 同一操作连续成功合并计数（错误不叠加行数，只保证窗口内不重复）
       const nextCount = kind === 'error' ? existing.count : existing.count + 1;
       clearTimeout(existing.windowTimer);
@@ -702,6 +706,10 @@ export const useApp = create<AppStore>((set, get) => ({
         toasts: s.toasts.map((t) => (t.id === existing.id ? { ...t, count: nextCount } : t)),
       }));
       return;
+    }
+    if (existing) {
+      clearTimeout(existing.windowTimer);
+      toastDedupe.delete(key);
     }
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     set((s) => {
@@ -1597,6 +1605,7 @@ export const useApp = create<AppStore>((set, get) => ({
               summary: event.call.summary,
               sql: event.call.sql,
               impact: event.call.impact,
+              reason: event.call.reason,
             }),
           };
         case 'approval_resolved': {

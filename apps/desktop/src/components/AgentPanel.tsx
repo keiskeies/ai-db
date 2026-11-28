@@ -769,12 +769,19 @@ function ToolCard({
     if (hasArtifact) setOpen(true);
   }, [hasArtifact]);
   const sqlArg = args && typeof args === 'object' ? (args as Record<string, unknown>).sql : undefined;
+  // C5：runtime 在可疑工具结果的 meta 上留了注入标记，随事件/落盘一起到达，回放同样可见。
+  const injectionLabels = result?.meta?.injection?.labels;
   return (
     <div className={`tool-card status-${status}`} data-testid="tool-card">
       <div className="tool-head" onClick={() => setOpen((v) => !v)}>
         {statusIcon(status)}
         <span className="tool-name">{tool}</span>
         <span className="tool-summary">{localizeSummary(summary) ?? (typeof sqlArg === 'string' ? sqlArg.replace(/\s+/g, ' ').slice(0, 70) : '')}</span>
+        {injectionLabels?.length ? (
+          <span className="badge write" data-testid="tool-card-injection" title={tr("内容疑似包含提示注入指令，本回合后续写操作已改为逐次确认。")}>
+            <ShieldAlert size={10} /> {tr("疑似注入")}
+          </span>
+        ) : null}
         <RiskBadge risk={risk} />
         {result ? <span className="muted" style={{ fontSize: 10 }}>{formatDuration(result.meta.durationMs)}</span> : null}
         {status === 'awaiting' ? <span className="badge write">{tr("等待授权")}</span> : null}
@@ -2650,6 +2657,9 @@ export function AgentPanel() {
                 <span className="muted" style={{ fontSize: 10.5 }}>{t('permission')}：{agentMode}</span>
               </div>
               <div className="approval-summary">{localizeSummary(approval.summary)}</div>
+              {approval.reason ? (
+                <div className="risk-banner" style={{ marginBottom: 10 }} data-testid="approval-reason">{approval.reason}</div>
+              ) : null}
               <ImpactBlock impact={approval.impact} />
               {approval.sql ? (
                 <div className="sql-block approval-sql">
