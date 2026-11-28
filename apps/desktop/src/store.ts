@@ -7,6 +7,7 @@ import type {
   AgentSessionMeta,
   AgentStopReason,
   AppSettings,
+  ApprovalImpact,
   ConnectionConfig,
   DatabaseSchema,
   DeviceInfo,
@@ -116,6 +117,7 @@ export interface ApprovalState {
   risk: Risk;
   summary: string;
   sql?: string;
+  impact?: ApprovalImpact;
 }
 
 export interface Toast {
@@ -1594,6 +1596,7 @@ export const useApp = create<AppStore>((set, get) => ({
               risk: event.call.risk,
               summary: event.call.summary,
               sql: event.call.sql,
+              impact: event.call.impact,
             }),
           };
         case 'approval_resolved': {

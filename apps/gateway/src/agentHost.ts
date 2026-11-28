@@ -24,6 +24,8 @@ import {
   supportsInput,
   tablesFromSql,
   disabledTableInSql,
+  isSqlEngine,
+  quoteIdent,
   CAPABILITIES,
   isCallable,
   isDevicePermissionMode,
@@ -367,6 +369,19 @@ function toolResultContent(result: unknown): string {
   } catch {
     return String(result);
   }
+}
+
+/**
+ * 结构化工具（create_table/alter_table/drop_object/manage_index）不带 args.sql，
+ * 对象名直接落在 args.table / args.name 上；返回该对象名供影响面展示。
+ */
+function structuredObject(call: ToolCall, sql: string): string[] | undefined {
+  const args = call.args ?? {};
+  if (typeof sql === 'string' && sql) return undefined;
+  const table = typeof args.table === 'string' ? args.table.trim() : '';
+  const name = typeof args.name === 'string' ? args.name.trim() : '';
+  const value = table || name;
+  return value ? [value] : undefined;
 }
 
 /**
@@ -876,6 +891,76 @@ export class AgentHost {
     });
   }
 
+  /**
+   * C1 审批影响面：在只读连接上估算「会动多少行、涉及哪些对象、能不能回滚、有没有备份」。
+   * 只算写/破坏性语句；预估失败（超时/连接不可用/非 SQL 引擎）返回 undefined——
+   * 审批单据此显示「无法预估」，绝不填假数字，也不阻塞审批。
+   */
+  private async estimateImpact(
+    call: ToolCall,
+    risk: Risk,
+    _input: AgentRunInput,
+    conn?: { id?: string; engine?: string; readonly?: boolean; database?: string },
+  ): Promise<import('@aidb/core').ApprovalImpact | undefined> {
+    const sql = typeof call.args.sql === 'string' ? call.args.sql.trim() : '';
+    // 写/破坏性/DDL 才估影响面（行数只算写；DDL 只列对象+备份+可否回滚）；读操作跳过。
+    if (!['write', 'destructive', 'ddl'].includes(risk)) return undefined;
+    const connectionId = typeof call.args.connectionId === 'string' ? call.args.connectionId : conn?.id;
+    if (!connectionId) return undefined;
+    const target = this.opts.store.getConnection(connectionId) ?? conn;
+    const engine = target?.engine ?? conn?.engine;
+    if (!engine) return undefined;
+    const sqlEngine = engine as import('@aidb/core').Engine;
+    if (!isSqlEngine(sqlEngine)) return undefined;
+    // 对象来源：SQL 引擎从语句里抽表名；结构化工具（create_table/alter_table/
+    // drop_object/manage_index）从 args.table / args.name 直接拿。两者都没有才放弃。
+    const objects = structuredObject(call, sql) ?? tablesFromSql(sql);
+    if (!objects.length) return undefined;
+
+    let estimatedRows: number | undefined;
+    // 行数估算只对带 SQL 文本的语句做：UPDATE/DELETE/TRUNCATE 按「主表」估 COUNT(*)。
+    // 结构化工具（create/alter/drop/index）没有可执行的 SELECT 文本，跳过——
+    // 界面据此显示「无法预估」，不填假数字。
+    if (sql && (risk === 'destructive' || /UPDATE|DELETE|TRUNCATE/i.test(sql))) {
+      const table = objects[0];
+      if (table) {
+        const countSql = `SELECT COUNT(*) FROM ${quoteIdent(table, sqlEngine)}`;
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), 2000);
+        try {
+          const batch = await this.opts.manager.query(connectionId, countSql, {
+            database: typeof call.args.database === 'string' ? call.args.database : target?.database,
+            maxRows: 1,
+            timeoutMs: 2000,
+            actor: 'agent',
+            signal: abort.signal,
+          });
+          const cell = batch.sets[0]?.rows?.[0]?.[0];
+          const value = Number(cell);
+          if (Number.isFinite(value)) estimatedRows = value;
+        } catch {
+          // 预估失败不阻塞审批：留 estimatedRows 缺省，界面显示「无法预估」。
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+
+    // 备份状态：本连接最近一份快照。破坏性操作在执行前会按设置补一份快照，
+    // 此时还没有则记 pending（执行时补齐），不是 disabled。
+    const backups = this.opts.store.listBackups(connectionId).filter((b) => b.database === (target?.database ?? undefined));
+    const latest = backups.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
+
+    return {
+      ...(estimatedRows !== undefined ? { estimatedRows } : {}),
+      objects: objects.length ? objects : undefined,
+      reversible: risk !== 'destructive',
+      backup: latest
+        ? { status: 'created', path: latest.path }
+        : { status: 'pending' },
+    };
+  }
+
   private async loadImages(ids?: string[]): Promise<AttachedImage[]> {
     const out: AttachedImage[] = [];
     for (const id of (ids ?? []).slice(0, MAX_IMAGES_PER_TURN)) {
@@ -1203,6 +1288,7 @@ export class AgentHost {
       },
       tools: allowedTools,
       getTool: (name) => allowedTools.some((tool) => tool.name === name) ? getTool(name) : undefined,
+      estimateImpact: (call, risk, input) => this.estimateImpact(call, risk, input, conn),
       executeTool: (call, signal) => {
         if (restrictedDevice) {
           if (!DEVICE_AGENT_TOOLS.has(call.name)) {

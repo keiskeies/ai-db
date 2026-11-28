@@ -159,12 +159,33 @@ export interface ApprovalDecision {
   scope: 'once' | 'session' | 'always';
 }
 
+/**
+ * 审批单的「影响面」：让授权的人知道「会影响多少、哪些对象、能不能回滚」，
+ * 而不只是知道「要执行什么」。全部字段可选，旧客户端忽略未知字段；
+ * `estimatedRows` 预估失败时缺省（界面显示「无法预估」），绝不填假数字。
+ */
+export interface ApprovalImpact {
+  /** UPDATE/DELETE 预计影响行数；预估失败（超时/连接不可用）时缺省。 */
+  estimatedRows?: number;
+  /** 涉及的表 / 集合 / 索引。 */
+  objects?: string[];
+  /** 该操作是否可回滚（破坏性操作一般为 false）。 */
+  reversible?: boolean;
+  /** 备份状态：created=已生成快照，pending=生成中，disabled=未启用。 */
+  backup?: { status: 'created' | 'pending' | 'disabled'; path?: string };
+  /** 为什么要做这一步（来自计划/模型说明）。 */
+  reason?: string;
+  /** 计划级审批：本写操作在计划中的位置。 */
+  planStep?: { index: number; total: number; title: string };
+}
+
 export interface ApprovalPayload {
   id: string;
   call: ToolCall;
   risk: Risk;
   summary: string;
   sql?: string;
+  impact?: ApprovalImpact;
   expiresAt: number;
 }
 
@@ -264,7 +285,7 @@ export type AgentEvent =
   | { type: 'step_thinking'; text: string; step: number }
   | { type: 'tool_call'; callId: string; tool: string; args: unknown; risk: Risk; summary: string }
   | { type: 'tool_result'; callId: string; tool: string; result: ToolResult }
-  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string }; expiresIn: number }
+  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact }; expiresIn: number }
   | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always' }
   | { type: 'plan'; items: AgentPlanItem[] }
   | { type: 'memory_used'; memories: { id: string; title: string; kind: string }[] }
@@ -329,6 +350,12 @@ export interface AgentRuntimeDeps {
   now?: () => number;
   maxSteps?: number;
   temperature?: number;
+  /**
+   * 审批前估算影响面（预计行数 / 涉及对象 / 备份状态 / 可否回滚）。
+   * 只读连接上算，带超时；失败返回 undefined（界面显示「无法预估」），绝不阻塞审批。
+   * 省略时审批单不带影响面，行为与改造前一致。
+   */
+  estimateImpact?: (call: ToolCall, risk: Risk, input: AgentRunInput) => Promise<ApprovalImpact | undefined>;
   /** 当前模型档案里的最大输出 tokens；未配置时由 provider 兜底。 */
   maxTokens?: number;
   /**

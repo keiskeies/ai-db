@@ -944,10 +944,15 @@ export class AgentRuntime {
 
         if (verdict === 'ask') {
           const approvalId = deps.generateId();
+          // 影响面只在需要审批（且非只读）时才算：读操作不估算，避免额外开销；
+          // 预估失败返回 undefined，审批单显示「无法预估」，绝不阻塞审批。
+          const impact = deps.estimateImpact && !input.connectionReadonly
+            ? await deps.estimateImpact(call, risk, input)
+            : undefined;
           deps.emit({
             type: 'approval_required',
             approvalId,
-            call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql },
+            call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}) },
             expiresIn: 5 * 60 * 1000,
           });
           let decision: ApprovalDecision;
@@ -958,6 +963,7 @@ export class AgentRuntime {
               risk,
               summary: described.summary,
               sql: described.sql,
+              ...(impact ? { impact } : {}),
               expiresAt: now() + 5 * 60 * 1000,
             });
           } catch {

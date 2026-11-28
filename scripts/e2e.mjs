@@ -2712,6 +2712,14 @@ await page.fill('[data-testid="agent-input"]', '创建表 e2e_tasks，包含 id 
 await page.click('[data-testid="agent-send"]');
 await page.waitForSelector('[data-testid="approval-allow-once"]', { timeout: 25000 });
 check('DDL requires approval', true);
+// ---------------- C1 审批影响面：DDL 审批单显示影响面（对象 / 备份 / 可否回滚） ----------------
+// 该 DDL 审批是前面「创建表 e2e_tasks」触发的确定行为，据此断言影响面块已渲染。
+const ddlImpact = await page.waitForFunction(() => {
+  const el = document.querySelector('[data-testid="approval-impact"]');
+  return Boolean(el && el.textContent?.trim().length > 0);
+}, { timeout: 15000 }).catch(() => false);
+const ddlImpactText = ddlImpact ? ((await page.locator('[data-testid="approval-impact"]').innerText()) ?? '').replace(/\s+/g, ' ') : '';
+check('DDL 审批单显示影响面（对象/备份/回滚）', ddlImpact && /涉及对象|备份|回滚/.test(ddlImpactText), ddlImpactText.slice(0, 60));
 await page.screenshot({ path: join(shots, 'desktop-approval.png') });
 await page.click('[data-testid="approval-allow-once"]');
 await page.waitForFunction(() => document.querySelector('.agent-transcript')?.textContent?.includes('已创建表'), { timeout: 25000 });
@@ -2891,6 +2899,31 @@ for (let index = 0; index < Math.min(await sqlToolCards.count(), 5); index++) {
   resultRows = Math.max(resultRows, await card.locator('.tool-table tbody tr').count());
 }
 check('展开工具卡能看到真实结果行', resultRows > 0, `${resultRows} rows`);
+
+// ---------------- C3 证据区：每个数字能点回 SQL ----------------
+// 上面的 SELECT 回合落库后，助手消息下方应出现「证据」折叠区，列出这条查询。
+await page.waitForFunction(
+  () => [...document.querySelectorAll('[data-testid="agent-evidence"] .evidence-row')].some((el) => el.textContent?.includes('run_sql') || /SELECT/i.test(el.textContent ?? '')),
+  null,
+  { timeout: 10000 },
+);
+const evidenceRows = page.locator('[data-testid="agent-evidence"] .evidence-row');
+const evidenceCount = await evidenceRows.count();
+check('证据区列出该回合的数据查询', evidenceCount > 0, `${evidenceCount} rows`);
+// 打开 SQL：定位到那条查询，在查询编辑器里打开（打开后编辑器应载入该 SELECT 文本）。
+// 注意 waitForFunction 成功时返回 undefined（不会回传断言值），所以用 try/catch 记「等到了」。
+await page.locator('[data-testid^="agent-evidence-open-sql"]').first().click({ timeout: 10000 });
+let editorShown = false;
+try {
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.cm-content');
+    return Boolean(el && (el.textContent ?? '').trim().length > 0);
+  }, { timeout: 15000 });
+  editorShown = true;
+} catch {
+  // 超时未等到编辑器载入内容
+}
+check('证据的「打开 SQL」把该查询载入编辑器', editorShown, 'query editor populated');
 
 // ---------------- P2 追问建议 ----------------
 check('回合结束后出现追问建议', (await page.locator('[data-testid="agent-followups"] .suggest-chip').count()) > 0, `${await page.locator('[data-testid="agent-followups"] .suggest-chip').count()} chips`);

@@ -38,10 +38,10 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult } from '@aidb/core';
+import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact } from '@aidb/core';
 import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
-import { contextWindowOf, getModelProfile, isUnfinishedStop, supportsInput } from '@aidb/core';
+import { contextWindowOf, getModelProfile, isUnfinishedStop, supportsInput, buildQueryEvidence, hasUnverifiedWrite } from '@aidb/core';
 import { api, attachmentObjectUrl, type StoredAttachment } from '../lib/api';
 import { deliverExport } from '../lib/exportDelivery';
 import { desktopBridge, desktopDialogUi } from '../lib/desktop';
@@ -1253,6 +1253,104 @@ article{max-width:960px;margin:0 auto}.agent-chart{margin:20px 0}.answer-actions
   );
 }
 
+/**
+ * C3 证据区：把这条助手回合跑过的数据查询列出来，每个数字都能点回 SQL 与结果。
+ * 无数据查询的回合不渲染（「假装有证据」比没有更伤信任）；写操作没跑核对查询时
+ * 在结束标记旁挂「未验证」徽标，悬浮解释。
+ */
+function EvidenceSection({ message, live }: { message?: AgentMessage; live?: LiveTurn }) {
+  const openQuery = useApp((s) => s.openQuery);
+  const engine = useApp((s) => {
+    const id = s.activeConnectionId;
+    return id ? (s.connections.find((c) => c.id === id)?.engine ?? undefined) : undefined;
+  });
+  const source = live ? liveToBlocks(live.tools) : message?.blocks;
+  if (!source) return null;
+  const evidence = buildQueryEvidence({ blocks: source }, engine);
+  if (!evidence.length) return null;
+  const unverified = hasUnverifiedWrite({ blocks: source }, engine);
+  const totalMs = evidence.reduce((sum, row) => sum + row.durationMs, 0);
+
+  const openSql = (row: QueryEvidence) =>
+    openQuery(row.connectionId, row.sql, row.objects[0] ?? tr("证据"), row.database);
+
+  return (
+    <details className="evidence" data-testid="agent-evidence">
+      <summary>
+        <Search size={11} />
+        {tr(" 证据 ")}· {evidence.length}{tr(" 次查询 ")}· {formatDuration(totalMs)}
+        {unverified ? (
+          <span className="evidence-unverified" title={tr("建议让 Agent 再跑一次校验查询")} data-testid="agent-evidence-unverified">
+            {tr("未验证")}
+          </span>
+        ) : null}
+      </summary>
+      <div className="evidence-list">
+        {evidence.map((row, index) => (
+          <div key={row.queryId} className={`evidence-row${row.ok ? '' : ' error'}`}>
+            <span className="evidence-label">{`q${index + 1}`}</span>
+            <code className="evidence-sql">{row.sql}</code>
+            <span className="evidence-meta">
+              {row.kind === 'write' || row.kind === 'destructive'
+                ? tr("{0} 行已变更", [row.affected ?? row.rowCount])
+                : tr("{0} 行", [row.rowCount])}
+              {tr(" · ")}{formatDuration(row.durationMs)}
+            </span>
+            {row.verified ? (
+              <span className="evidence-verified" title={row.verificationSql}>{tr("已核对")}</span>
+            ) : null}
+            <span className="evidence-actions">
+              <button className="link-like" onClick={() => openSql(row)} data-testid={`agent-evidence-open-sql-${index}`}>{tr("打开 SQL")}</button>
+            </span>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+/** 把 live 回合的工具记录适配成 blocks 形状，供 buildQueryEvidence 复用同一套提取逻辑。 */
+function liveToBlocks(tools: LiveTool[]): AgentMessageBlock[] {
+  return tools.flatMap((tool) => [
+    { type: 'tool_call', callId: tool.callId, tool: tool.tool, args: tool.args, risk: tool.risk },
+    ...(tool.result ? [{ type: 'tool_result' as const, callId: tool.callId, tool: tool.tool, result: tool.result }] : []),
+  ]);
+}
+
+/** C1 审批影响面：影响行数 / 涉及对象 / 备份状态 / 可否回滚。无数据不渲染。 */
+function ImpactBlock({ impact }: { impact?: ApprovalImpact }) {
+  if (!impact) return null;
+  const hasRows = impact.estimatedRows !== undefined;
+  const objects = impact.objects?.length ? impact.objects.join(', ') : undefined;
+  const backupLabel = impact.backup
+    ? impact.backup.status === 'created'
+      ? tr("备份：已创建")
+      : impact.backup.status === 'pending'
+        ? tr("备份：生成中")
+        : tr("备份：未启用")
+    : undefined;
+  if (!hasRows && !objects && !backupLabel && impact.reversible === undefined) return null;
+  const reversible = impact.reversible;
+  return (
+    <div className="approval-impact" data-testid="approval-impact">
+      {hasRows ? (
+        <div className="impact-line">
+          {tr("预计影响 ")}<strong>{impact.estimatedRows!.toLocaleString()}</strong>{tr(" 行")}
+        </div>
+      ) : objects || backupLabel ? null : tr(" 无法预估")}
+      {objects ? (
+        <div className="impact-line" data-testid="approval-impact-objects">{tr("涉及对象：")}{objects}</div>
+      ) : null}
+      {backupLabel ? <div className="impact-line" data-testid="approval-impact-backup">{backupLabel}</div> : null}
+      {reversible !== undefined ? (
+        <div className="impact-line">
+          {reversible ? tr("可从备份回滚") : tr("不可撤销")}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function AssistantShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="msg-assistant">
@@ -1823,6 +1921,7 @@ export function AgentPanel() {
             旧数据没有分段块，TurnBody 只在那种情况下才用 fallbackText。 */}
         <TurnBody view={view} fallbackText={message.content} testId="execution-section">
           {message.content ? <AnswerActions text={message.content} /> : null}
+          <EvidenceSection message={message} />
           {view.toolCount ? (
             <div className="turn-end">
               {view.toolCount}{tr(" 次工具调用 ")}{message.tokens ? ` · ↓${message.tokens.toLocaleString()} tokens` : ''}
@@ -1984,6 +2083,7 @@ export function AgentPanel() {
                       </div>
                     ) : null}
                     {!busy && live.text ? <AnswerActions text={live.text} /> : null}
+                    {!busy ? <EvidenceSection live={live} /> : null}
                     {live.memories.length ? (
                       <details className="memory-refs" data-testid="live-memories">
                         <summary>
@@ -2550,6 +2650,7 @@ export function AgentPanel() {
                 <span className="muted" style={{ fontSize: 10.5 }}>{t('permission')}：{agentMode}</span>
               </div>
               <div className="approval-summary">{localizeSummary(approval.summary)}</div>
+              <ImpactBlock impact={approval.impact} />
               {approval.sql ? (
                 <div className="sql-block approval-sql">
                   {approval.sql}
