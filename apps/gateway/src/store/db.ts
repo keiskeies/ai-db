@@ -266,6 +266,13 @@ CREATE TABLE IF NOT EXISTS artifact_run_events (
   UNIQUE(run_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_artifact_run_events_replay ON artifact_run_events(run_id, seq);
+CREATE TABLE IF NOT EXISTS telemetry_events (
+  id TEXT PRIMARY KEY,
+  type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_time ON telemetry_events(created_at DESC);
 `;
 
 export const iso = () => new Date().toISOString();
@@ -433,7 +440,7 @@ export class StoreDb {
    * 按 rowid 边界删最旧：LIMIT n 反向取保留集的最小 rowid，再做范围删除。
    * 相比大 NOT IN 列表，不需要把上万个 id 物化后逐行探测；rowid 随插入递增，边界即保留线。
    */
-  pruneTable(table: 'audit_log' | 'tool_runs' | 'artifact_runs', keep: number): void {
+  pruneTable(table: 'audit_log' | 'tool_runs' | 'artifact_runs' | 'telemetry_events', keep: number): void {
     this.exec(
       `DELETE FROM ${table} WHERE rowid < COALESCE((SELECT MIN(rowid) FROM (SELECT rowid FROM ${table} ORDER BY rowid DESC LIMIT ?)), 0)`,
       [keep],

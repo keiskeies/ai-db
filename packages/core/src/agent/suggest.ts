@@ -1,7 +1,7 @@
 import type { AgentContextBundle, ColumnInfo, DatabaseSchema, TableInfo } from '../types';
 import { applyTableVisibility, isColumnDisabled } from './context';
 
-export type SuggestionKind = 'trend' | 'group' | 'topn' | 'quality' | 'relation' | 'recent';
+export type SuggestionKind = 'trend' | 'group' | 'topn' | 'quality' | 'relation' | 'recent' | 'cap';
 
 export interface QuestionSuggestion {
   id: string;
@@ -255,6 +255,7 @@ const KIND_LABEL: Record<SuggestionKind, string> = {
   quality: '数据质量',
   relation: '关联完整性',
   recent: '问过',
+  cap: '能力',
 };
 
 export function suggestionLabel(kind: SuggestionKind, locale: 'zh' | 'en' = 'zh'): string {
@@ -266,6 +267,7 @@ export function suggestionLabel(kind: SuggestionKind, locale: 'zh' | 'en' = 'zh'
       quality: 'Data quality',
       relation: 'Relations',
       recent: 'Asked',
+      cap: 'Capability',
     };
     return english[kind];
   }

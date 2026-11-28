@@ -1354,6 +1354,26 @@ export function AgentPanel() {
   const [pillMenu, setPillMenu] = useState<'none' | 'permission' | 'model' | 'more'>('none');
   /** 合并胶囊里展开的子列表：模型列表或推理档位列表，两者不会同时打开。 */
   const [modelSub, setModelSub] = useState<'none' | 'model' | 'tier'>('none');
+  /** 离线演示横幅：本地设置持久化「已关闭」，本机不再重复出现（A4）。 */
+  const [offlineBannerDismissed, setOfflineBannerDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('aidb.offlineBannerDismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const dismissOfflineBanner = () => {
+    setOfflineBannerDismissed(true);
+    try {
+      localStorage.setItem('aidb.offlineBannerDismissed', '1');
+    } catch {
+      /* 隐私模式写不进去也不影响使用 */
+    }
+  };
+  const goConfigureModel = () => {
+    setPillMenu('none');
+    setSettingsOpen(true, 'agent');
+  };
   const pillBarRef = useRef<HTMLDivElement>(null);
   const renameSession = useApp((s) => s.renameAgentSession);
 
@@ -1444,16 +1464,21 @@ export function AgentPanel() {
         model: entry.id,
         label: entry.name || entry.id,
         provider: config.name || config.baseUrl || config.id,
+        // 离线演示模型：与真实模型分开展示（A4），避免共用同一套能力暗示
+        offline: config.provider === 'local' || config.preset === 'local',
       })),
     );
     // 不同服务商可能有同名模型：只在重名时补上服务商，避免下拉里分不清。
     const counts = new Map<string, number>();
     for (const item of base) counts.set(item.label, (counts.get(item.label) ?? 0) + 1);
-    return base.map((item) => (counts.get(item.label)! > 1 ? { ...item, label: `${item.label} · ${item.provider}` } : item));
+    const withProvider = base.map((item) => (counts.get(item.label)! > 1 ? { ...item, label: `${item.label} · ${item.provider}` } : item));
+    // 云端模型在前，离线演示收尾（A4：配置云端后默认位置不占）
+    return [...withProvider.filter((item) => !item.offline), ...withProvider.filter((item) => item.offline)];
   }, [modelConfigs]);
   const activeModelIndex = modelOptions.findIndex(
     (item) => item.configId === (settings.agent.activeModelId ?? modelConfigs[0]?.id) && item.model === settings.agent.model,
   );
+  const activeModelOffline = modelOptions[activeModelIndex]?.offline ?? (modelConfigs.length === 0 ? true : false);
 
   /** 切换当前模型：连接信息由 Bridge 物化，推理档位跟随时校验。 */
   const switchModel = (index: number) => {
@@ -1863,6 +1888,19 @@ export function AgentPanel() {
         </div>
       ) : null}
 
+      {/* 离线演示模型横幅（A4）：回答来自模板规则，不代表真实模型能力 */}
+      {activeModelOffline && !offlineBannerDismissed ? (
+        <div className="agent-offline-banner" data-testid="agent-offline-banner">
+          <span style={{ flex: 1 }}>
+            {tr(" 当前为离线演示，回答来自模板规则，不代表真实模型能力。 ")}
+            <button className="link-like" onClick={goConfigureModel} data-testid="agent-offline-config">{tr(" 去配置模型 ")}</button>
+          </span>
+          <button className="icon-btn" title={tr("关闭")} aria-label={tr("关闭")} onClick={dismissOfflineBanner}>
+            <X size={11} />
+          </button>
+        </div>
+      ) : null}
+
       <div className="agent-transcript-wrap">
         <div className="agent-transcript" ref={scrollRef} onScroll={onTranscriptScroll} data-testid="agent-transcript">
           <div className="agent-transcript-inner" ref={contentRef}>
@@ -2237,25 +2275,58 @@ export function AgentPanel() {
                     <div className="pill-menu-sep" aria-hidden="true" />
                     {modelSub === 'model' ? (
                       modelOptions.length ? (
-                        modelOptions.map((item, index) => (
-                          <button
-                            key={`${item.configId}::${item.model}`}
-                            role="menuitemradio"
-                            aria-checked={index === activeModelIndex}
-                            className={`pill-menu-item ${index === activeModelIndex ? 'active' : ''}`}
-                            title={`${item.label} · ${item.provider}`}
-                            onClick={() => {
-                              switchModel(index);
-                              setModelSub('none');
-                              setPillMenu('none');
-                              // 选完模型接着就能打字，不用再点一次输入框
-                              textareaRef.current?.focus();
-                            }}
-                          >
-                            <span className="truncate">{item.label}</span>
-                            {index === activeModelIndex ? <Check size={11} /> : null}
-                          </button>
-                        ))
+                        <>
+                          {modelOptions.some((item) => !item.offline) ? (
+                            <>
+                              <div className="pill-menu-group-label" data-testid="agent-model-group-cloud">{tr("云端模型")}</div>
+                              {modelOptions.map((item, index) =>
+                                item.offline ? null : (
+                                  <button
+                                    key={`${item.configId}::${item.model}`}
+                                    role="menuitemradio"
+                                    aria-checked={index === activeModelIndex}
+                                    className={`pill-menu-item ${index === activeModelIndex ? 'active' : ''}`}
+                                    title={`${item.label} · ${item.provider}`}
+                                    onClick={() => {
+                                      switchModel(index);
+                                      setModelSub('none');
+                                      setPillMenu('none');
+                                      textareaRef.current?.focus();
+                                    }}
+                                  >
+                                    <span className="truncate">{item.label}</span>
+                                    {index === activeModelIndex ? <Check size={11} /> : null}
+                                  </button>
+                                ),
+                              )}
+                            </>
+                          ) : null}
+                          {modelOptions.some((item) => item.offline) ? (
+                            <>
+                              <div className="pill-menu-group-label" data-testid="agent-model-group-offline">{tr("离线演示（非真实模型）")}</div>
+                              {modelOptions.map((item, index) =>
+                                !item.offline ? null : (
+                                  <button
+                                    key={`${item.configId}::${item.model}`}
+                                    role="menuitemradio"
+                                    aria-checked={index === activeModelIndex}
+                                    className={`pill-menu-item ${index === activeModelIndex ? 'active' : ''}`}
+                                    title={tr("按规则解析常见问题，不支持自由推理；配置模型后可获得完整能力")}
+                                    onClick={() => {
+                                      switchModel(index);
+                                      setModelSub('none');
+                                      setPillMenu('none');
+                                      textareaRef.current?.focus();
+                                    }}
+                                  >
+                                    <span className="truncate">{item.label}</span>
+                                    {index === activeModelIndex ? <Check size={11} /> : null}
+                                  </button>
+                                ),
+                              )}
+                            </>
+                          ) : null}
+                        </>
                       ) : (
                         <button className="pill-menu-item" onClick={() => { setSettingsOpen(true, 'agent'); setPillMenu('none'); }} data-testid="agent-model-manage">
                           <span>{tr("去设置里添加模型")}</span>

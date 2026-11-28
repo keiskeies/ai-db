@@ -36,6 +36,10 @@ import type {
   PipelineRunInfo,
   PipelineSpec,
   QueryHistoryItem,
+  TelemetryAggregate,
+  TelemetryEvent,
+  TelemetryEventType,
+  TelemetryMode,
 } from '@aidb/core';
 import { StoreDb } from './store/db';
 import { ConnectionsRepo } from './store/connections';
@@ -48,6 +52,7 @@ import { IntegrationsRepo } from './store/integrations';
 import { JobsRepo } from './store/jobs';
 import { RuntimeRepo, type AgentTurnClaim, type AgentTurnStatus, type CommandEventReplay, type RecoveryResult, type StoredEvent } from './store/runtime';
 import { AuditRepo } from './store/audit';
+import { TelemetryRepo, type TelemetryPrefs } from './store/telemetry';
 import type { ConnectionRow, ConnectionInput, DatabaseBriefRecord } from './store/connections';
 import type { ArtifactRunRow } from './store/artifacts';
 import type { PipelineCredentialSecret } from './pipeline/types';
@@ -69,6 +74,7 @@ export class Store {
   private jobs: JobsRepo;
   private runtime: RuntimeRepo;
   private audit: AuditRepo;
+  private telemetry: TelemetryRepo;
   private lastPruneAt = 0;
 
   constructor(dbPath: string, secret: string) {
@@ -84,6 +90,11 @@ export class Store {
       this.jobs = new JobsRepo(this.storeDb);
       this.runtime = new RuntimeRepo(this.storeDb);
       this.audit = new AuditRepo(this.storeDb);
+      // 遥测默认「本地优先、显式 opt-in」。AIDB_TELEMETRY=off 是企业策略硬关闭，
+      // 任何用户同意都不能覆盖；local/upload 只约束上报，不影响本地缓冲。
+      const forcedRaw = process.env.AIDB_TELEMETRY?.trim().toLowerCase();
+      const forced = forcedRaw === 'off' || forcedRaw === 'local' || forcedRaw === 'upload' ? forcedRaw : null;
+      this.telemetry = TelemetryRepo.open(this.storeDb, forced);
       // 旧版本没有保留期，审计/运行表可能已严重超限：启动时强制裁剪一次。
       this.pruneRetention(true);
       this.sweepDataDirs(dbPath);
@@ -821,6 +832,39 @@ export class Store {
 
   listAudit(opts: { limit?: number; offset?: number; connectionId?: string; actor?: string } = {}): AuditEntry[] {
     return this.audit.listAudit(opts);
+  }
+
+  // ---------- telemetry（隐私优先：默认本地，显式 opt-in 才上报）----------
+  recordTelemetry(type: TelemetryEventType, raw?: Record<string, unknown>): boolean {
+    return this.telemetry.record(type, raw);
+  }
+
+  listTelemetry(limit?: number): TelemetryEvent[] {
+    return this.telemetry.listEvents(limit);
+  }
+
+  telemetryAggregate(): TelemetryAggregate | null {
+    return this.telemetry.aggregate();
+  }
+
+  telemetryPrefs(): TelemetryPrefs {
+    return this.telemetry.getPrefs();
+  }
+
+  setTelemetryPrefs(patch: Partial<TelemetryPrefs>): TelemetryPrefs {
+    return this.telemetry.setPrefs(patch);
+  }
+
+  telemetryMode(): TelemetryMode {
+    return this.telemetry.effectiveMode();
+  }
+
+  telemetryPromptDue(sessionCount: number): boolean {
+    return this.telemetry.promptDue(sessionCount);
+  }
+
+  clearTelemetry(): number {
+    return this.telemetry.clear();
   }
 
   close(): void {

@@ -499,7 +499,10 @@ export function Toasts() {
         <div key={t.id} className={`toast ${t.kind}`}>
           <span className="t-icon">{t.kind === 'success' ? <Check size={15} /> : t.kind === 'error' ? <X size={15} /> : <Info size={15} />}</span>
           <div className="t-body">
-            <div className="t-title">{t.message}</div>
+            <div className="t-title">
+              {t.message}
+              {t.count && t.count > 1 ? <span className="t-count" style={{ marginLeft: 6, fontSize: 10, opacity: 0.75, fontWeight: 600 }}>×{t.count}</span> : null}
+            </div>
             {t.detail ? <div className="t-detail">{t.detail}</div> : null}
           </div>
           <button className="icon-btn" onClick={() => dismiss(t.id)}>

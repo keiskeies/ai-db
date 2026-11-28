@@ -888,6 +888,20 @@ export const api = {
     ),
 
   updateSettings: (body: Record<string, unknown>) => request<{ settings: AppSettings }>('/settings', { method: 'PUT', body: JSON.stringify(body) }),
+  // ---------- 隐私优先遥测（默认本地，显式 opt-in 才上报）----------
+  telemetry: () =>
+    request<{
+      mode: 'off' | 'local' | 'upload';
+      prefs: { consent: boolean; optInShown: boolean };
+      promptDue: boolean;
+      events: Array<Record<string, unknown> & { type: string; ts: string }>;
+      aggregate: { totalEvents: number; byType: Record<string, number>; queryErrorRate: number; approval: { total: number; approved: number; rejected: number; timeout: number; rejectionRate: number }; toolFailureRate: number; agentStopReasons: Record<string, number>; feedback: { good: number; bad: number }; artifactCounts: Record<string, number>; durationMs: { queryP50: number; queryMax: number } } | null;
+    }>('/telemetry'),
+  telemetryRecord: (type: string, fields?: Record<string, unknown>) =>
+    request<{ recorded: boolean }>('/telemetry/events', { method: 'POST', body: JSON.stringify({ type, fields }) }),
+  telemetrySetPrefs: (patch: { consent?: boolean; optInShown?: boolean }) =>
+    request<{ prefs: { consent: boolean; optInShown: boolean }; mode: 'off' | 'local' | 'upload' }>('/telemetry/prefs', { method: 'POST', body: JSON.stringify(patch) }),
+  telemetryClear: () => request<{ cleared: number }>('/telemetry/clear', { method: 'POST' }),
   searchBackends: () => request<{ backends: Array<{ id: string; label: string; needsKey: boolean; group: 'free' | 'key' }>; health: Array<{ id: string; status: string; lastMs?: number; lastAt?: string; lastError?: string; successes: number; failures: number }>; keyStatus: Record<string, boolean> }>('/search/backends'),
   searchQuery: (body: { query: string; numResults?: number }) => request<{ query: string; results: Array<{ title: string; url: string; snippet: string; source: string; publishedAt?: string; score?: number; sources?: string[] }>; backends: Array<{ id: string; ok: boolean; count: number; ms: number; error?: string }>; total: number; deduped: number }>('/search/query', { method: 'POST', body: JSON.stringify(body) }),
   probeSearchBackend: (id: string) => request<{ health: { id: string; status: string; lastMs?: number; lastAt?: string; lastError?: string; successes: number; failures: number } }>(`/search/backends/${encodeURIComponent(id)}/probe`, { method: 'POST', body: JSON.stringify({}) }),

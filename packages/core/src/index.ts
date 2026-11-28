@@ -29,6 +29,7 @@ export * from './agent/suggest';
 export * from './agent/schemaTiers';
 export * from './agent/prompt';
 export * from './agent/runtime';
+export * from './telemetry';
 export * from './agent/providers/common';
 export * from './agent/providers/presets';
 export * from './agent/providers/models';

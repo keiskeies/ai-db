@@ -52,6 +52,8 @@ import { McpTool } from './tools/McpTool';
 import { CapabilitiesTool } from './tools/CapabilitiesTool';
 import { NotificationsTool } from './tools/NotificationsTool';
 import { UpdateCard } from './UpdateCard';
+import { InstallGuide } from './InstallGuide';
+import { TelemetryCard } from './TelemetryCard';
 import { t as tr } from '../i18n';
 
 type TabKey = SettingsTab;
@@ -724,7 +726,7 @@ export function SettingsModal() {
               <div className="settings-nav-group" key={group.label}>
                 <div className="settings-nav-label">{group.label}</div>
                 {group.items.map((item) => (
-                  <button key={item.key} className={tab === item.key ? 'active' : ''} onClick={() => setTab(item.key)}>
+                  <button key={item.key} className={tab === item.key ? 'active' : ''} onClick={() => setTab(item.key)} data-testid={`settings-tab-${item.key}`}>
                     {item.icon}
                     {item.label}
                   </button>
@@ -1194,6 +1196,8 @@ export function SettingsModal() {
                   </div>
                 </div>
                 <UpdateCard />
+                <TelemetryCard />
+                <InstallGuide />
                 <p className="desc">
                   {tr(" 五端覆盖：Windows / macOS / Linux（Electron）与 Android / iOS（Expo React Native）。Agent 运行时、数据库驱动与元数据位于 Bridge； 桌面与移动端共享同一协议、会话与四层记忆。 ")}</p>
                 <div className="row gap-6" style={{ flexWrap: 'wrap' }}>

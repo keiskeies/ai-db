@@ -178,6 +178,8 @@ export function createDashboardsRouter(deps: ApiDeps): Router {
       if (!spec) throw Object.assign(new Error('没有带结果的卡片，先刷新再导出'), { code: 'DASHBOARD_EMPTY', status: 400 });
       const artifactSpec = { ...spec, type: 'report' as const };
       const artifact = store.createArtifact({ type: 'report', title: spec.title, spec: artifactSpec, status: 'ready' });
+      // 隐私优先遥测：只记产物类型，不记标题/SQL。
+      store.recordTelemetry('artifact_saved', { artifactType: 'report' });
       // 报告导出读的是「最近一次 run 的快照」，所以这里直接把这次仪表板结果记成一次成功的 run
       store.addArtifactRun({ artifactId: artifact.id, status: 'succeeded', result: artifactSpec, durationMs: 0 });
       res.json({ artifact });

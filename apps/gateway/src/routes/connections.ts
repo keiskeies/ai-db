@@ -47,6 +47,13 @@ export function createConnectionsRouter(deps: ApiDeps): Router {
         note: str(body.note),
       });
       events.emitConnectionsChanged({ type: 'connections_changed', connectionId: created.id, change: 'created', at: new Date().toISOString() });
+      // 隐私优先遥测：引擎/环境/是否导入/是否测试成功，不采 host/db 名。
+      store.recordTelemetry('connection_created', {
+        engine: created.engine,
+        environment: created.environment,
+        imported: body.imported === true,
+        testSuccess: body.testSuccess === true,
+      });
       res.status(201).json({ connection: created });
     }),
   );

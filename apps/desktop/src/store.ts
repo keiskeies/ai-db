@@ -123,6 +123,8 @@ export interface Toast {
   kind: 'info' | 'success' | 'error' | 'warning';
   message: string;
   detail?: string;
+  /** 同文案合并计数（成功类去重：1.5s 窗口内合并显示 ×N） */
+  count?: number;
 }
 
 export interface ConnectionEditorState {
@@ -161,6 +163,8 @@ interface UiPrefs {
   /** 侧栏展开状态也跨刷新保留，不再每次自动展开连接默认库 */
   expandedConnections?: Record<string, boolean>;
   expandedSchemas?: Record<string, boolean>;
+  /** 数据页签的筛选草稿：切标签/重启后保留输入中的 WHERE（与排序/分页持久化一致） */
+  filterStates?: Record<string, { draft: string; applied: string }>;
 }
 
 function readUiPrefs(): UiPrefs {
@@ -217,6 +221,9 @@ interface AppStore {
   setHiddenColumns: (key: string, columns: string[]) => void;
   collapsedGroups: string[];
   setCollapsedGroups: (groups: string[]) => void;
+  /** 数据页签筛选草稿（draft/applied）的持久化，切回标签页时恢复 */
+  filterStates: Record<string, { draft: string; applied: string }>;
+  setFilterState: (key: string, state: { draft: string; applied: string }) => void;
   contextMenu?: ContextMenuState;
   agentSessionId?: string;
   agentSessionMeta?: AgentSessionMeta;
@@ -383,6 +390,12 @@ interface AgentTurn {
 let currentTurn: AgentTurn | undefined;
 let currentAbort: AbortController | undefined;
 const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const dedupeKey = (message: string, detail?: string) => `${message}\u0000${detail ?? ''}`;
+/** 去重窗口：成功 1.5s、错误 5s；窗口结束只解除去重，不负责 toast 消失。 */
+const toastDedupe = new Map<string, { id: string; count: number; windowTimer: ReturnType<typeof setTimeout> }>();
+const SUCCESS_TOAST_MS = 4200;
+const SUCCESS_DEDUPE_MS = 1500;
+const ERROR_DEDUPE_MS = 5000;
 
 function isCurrentTurn(turn: AgentTurn): boolean {
   return currentTurn === turn && !turn.cancelled;
@@ -629,6 +642,7 @@ export const useApp = create<AppStore>((set, get) => ({
   hiddenColumns: readUiPrefs().hiddenColumns ?? {},
   dashboardRange: readUiPrefs().dashboardRange ?? {},
   collapsedGroups: readUiPrefs().collapsedGroups ?? [],
+  filterStates: readUiPrefs().filterStates ?? {},
   agentWidth: readUiPrefs().agentWidth ?? 384,
   agentMessages: [],
   agentFollowUps: [],
@@ -653,16 +667,44 @@ export const useApp = create<AppStore>((set, get) => ({
   t: (key, vars) => translate(get().settings.locale, key, vars),
 
   notify: (kind, message, detail) => {
+    const key = dedupeKey(message, detail);
+    const existing = toastDedupe.get(key);
+    if (existing) {
+      // 同一操作连续成功合并计数（错误不叠加行数，只保证窗口内不重复）
+      const nextCount = kind === 'error' ? existing.count : existing.count + 1;
+      clearTimeout(existing.windowTimer);
+      const windowTimer = setTimeout(() => toastDedupe.delete(key), kind === 'error' ? ERROR_DEDUPE_MS : SUCCESS_DEDUPE_MS);
+      toastDedupe.set(key, { ...existing, count: nextCount, windowTimer });
+      set((s) => ({
+        toasts: s.toasts.map((t) => (t.id === existing.id ? { ...t, count: nextCount } : t)),
+      }));
+      return;
+    }
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    set((s) => ({ toasts: [...s.toasts, { id, kind, message, detail }].slice(-4) }));
-    const timer = setTimeout(() => get().dismissToast(id), kind === 'error' ? 7000 : 4200);
-    toastTimers.set(id, timer);
+    set((s) => {
+      // 最多显示 3 条，超出时最早的自动收起
+      const next = [...s.toasts, { id, kind, message, detail, count: 1 }];
+      return { toasts: next.length > 3 ? next.slice(next.length - 3) : next };
+    });
+    const windowTimer = setTimeout(() => toastDedupe.delete(key), kind === 'error' ? ERROR_DEDUPE_MS : SUCCESS_DEDUPE_MS);
+    toastDedupe.set(key, { id, count: 1, windowTimer });
+    // 错误 toast 不自动消失，需手动关闭；成功/信息按固定时长收起
+    if (kind !== 'error') {
+      const timer = setTimeout(() => get().dismissToast(id), SUCCESS_TOAST_MS);
+      toastTimers.set(id, timer);
+    }
   },
 
   dismissToast: (id) => {
     const timer = toastTimers.get(id);
     if (timer) clearTimeout(timer);
     toastTimers.delete(id);
+    for (const [key, entry] of toastDedupe) {
+      if (entry.id === id) {
+        clearTimeout(entry.windowTimer);
+        toastDedupe.delete(key);
+      }
+    }
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   },
 
@@ -1193,6 +1235,11 @@ export const useApp = create<AppStore>((set, get) => ({
     const next = { ...get().hiddenColumns, [key]: columns };
     set({ hiddenColumns: next });
     saveUiPrefs({ hiddenColumns: next });
+  },
+  setFilterState: (key, state) => {
+    const next = { ...get().filterStates, [key]: state };
+    set({ filterStates: next });
+    saveUiPrefs({ filterStates: next });
   },
   setCollapsedGroups: (groups) => {
     set({ collapsedGroups: groups });

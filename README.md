@@ -248,7 +248,7 @@ Model configuration is **provider-centric**, not model-centric:
 - Each model can define context window, max output, image input, and reasoning effort;
 - Switch the current model and effort from the bottom of the AI composer without leaving the workspace;
 - Supports **Local (offline)**, **Anthropic Messages API**, and **OpenAI-compatible endpoints** (DeepSeek / Qwen / Ollama / vLLM, etc.);
-- Keys are stored encrypted. Without a key, the built-in Local Reasoner still demonstrates queries, table creation, indexes, backups, exports, and memory.
+- Keys are stored encrypted. Without a key, the built-in offline demo model still demonstrates queries, table creation, indexes, backups, exports, and memory.
 
 ### Execution guardrails
 

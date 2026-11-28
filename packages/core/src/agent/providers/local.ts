@@ -993,7 +993,7 @@ function buildInsertSql(engine: Engine, table: TableInfo, rows = 3): string {
 
 export class LocalProvider implements LlmProvider {
   id = 'local';
-  label = 'Local Reasoner (offline)';
+  label = '离线演示模型';
 
   async *stream(req: ProviderRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
     if (signal?.aborted) return;

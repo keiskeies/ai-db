@@ -316,6 +316,7 @@ interface PendingApproval {
   sessionId: string;
   turnId?: string;
   payload: ApprovalPayload;
+  startedAt: number;
   onAbort?: () => void;
 }
 
@@ -842,6 +843,14 @@ export class AgentHost {
     });
     // 审计成功后才消费审批并结算 Promise；审计失败时保留 pending 和超时，
     // 调用方可重试，不会出现审批已消失、runtime 却永远等待的情况。
+    this.opts.store.recordTelemetry('approval', {
+      tool: pending.payload.call.name,
+      risk: pending.payload.risk,
+      // 运行时用 allow/deny，遥测枚举是 approved/rejected/timeout：映射到白名单值。
+      decision: decision === 'allow' ? 'approved' : 'rejected',
+      scope,
+      decisionMs: pending.startedAt ? Date.now() - pending.startedAt : undefined,
+    });
     clearTimeout(pending.timer);
     pending.onAbort?.();
     pending.resolve({ decision, scope });
@@ -862,7 +871,7 @@ export class AgentHost {
       const remaining = turn.claim?.deadlineAt ? Math.max(0, new Date(turn.claim.deadlineAt).getTime() - Date.now()) : 5 * 60 * 1000;
       const timer = setTimeout(onAbort, Math.min(5 * 60 * 1000, remaining));
       turn.signal.addEventListener('abort', onAbort, { once: true });
-      this.approvals.set(payload.id, { resolve, timer, sessionId, turnId: turn.id, payload, onAbort: cleanup });
+      this.approvals.set(payload.id, { resolve, timer, sessionId, turnId: turn.id, payload, startedAt: Date.now(), onAbort: cleanup });
       if (turn.signal.aborted) onAbort();
     });
   }
@@ -1098,6 +1107,13 @@ export class AgentHost {
             status: capped.ok ? 'ok' : 'error',
             risk: callInfo.get(event.callId)?.risk,
             durationMs: capped.meta.durationMs,
+          });
+          // 隐私优先遥测：工具名/风险/耗时/成败，参数与结果不进事件。
+          store.recordTelemetry('tool_called', {
+            tool: event.tool,
+            risk: callInfo.get(event.callId)?.risk,
+            durationMs: capped.meta.durationMs,
+            success: capped.ok,
           });
           emit({ ...event, result: capped });
           return;
@@ -1362,6 +1378,20 @@ export class AgentHost {
           // 历史替换掉；关页面走掉的人回来时本地什么都没有。只有落了检查点的回合才写。
           resume: unfinished ?? null,
           model: settings.agent.provider === 'local' ? 'local' : settings.agent.model,
+        });
+        // 隐私优先遥测：模型档位（离线/云端）、步数、耗时、token 桶、停止原因；不采 prompt/回答。
+        const turnStopReason =
+          turn.deadlineExpired ? 'deadline'
+          : result.status === 'aborted' ? (result.abortCause === 'user' ? 'user-stop' : 'stalled')
+          : result.status === 'done' ? 'done'
+          : 'error';
+        store.recordTelemetry('agent_turn', {
+          modelTier: settings.agent.provider === 'local' ? 'offline' : 'cloud',
+          steps: result.steps,
+          durationMs: Date.now() - startedAt,
+          tokensIn: result.usage.tokensIn,
+          tokensOut: result.usage.tokensOut,
+          stopReason: turnStopReason,
         });
       } else {
         // 中止的回合只保留 aborted 状态与「不可继续」，不累积任何统计。

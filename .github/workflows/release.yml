@@ -1418,6 +1418,62 @@ jobs:
           const iosLine = signing.ios.productionReady === true
             ? `- iOS is an EAS store-profile IPA signed with a ${signing.ios.signing} certificate${iosDistributionAuthority ? '' : ' (a development certificate, so it cannot be submitted as-is)'}. ${iosVerifiedLine} It is not notarized and has not been submitted to App Store Connect; submission is a separate \`eas submit -p ios\` step.`
             : `- iOS is an EAS internal-distribution IPA${iosStoreProfile ? '' : ' (Ad Hoc, device-limited)'} signed with a ${signing.ios.signing} certificate. ${iosVerifiedLine} It is not notarized${iosStoreProfile ? '' : ' and installs only on registered devices'}${iosDistributionAuthority ? '; the same certificate can sign a store build, but that needs a separate App Store-profile build (`--profile production`, which requires an App Store Connect API key)' : '; a store release needs a Distribution certificate and an App Store profile'}. See \`IOS_DISTRIBUTION.txt\`.`;
+          // A6 zero-budget: 把「安装前先看一步」做成可复制命令。文件名直接取真实产物，
+          // 不让用户在资产列表里猜；校验命令用 SHA256SUMS-{platform}（本 release 已发布），
+          // provenance 用 GitHub build attestation。macOS 明确写「手动下载，不自动更新」。
+          const unsigned = !(signing.windows.signed && signing.macos.signed);
+          const dmg = assets.find((n) => n.endsWith('.dmg')) || 'AiDB-Studio-<version>-<arch>.dmg';
+          const exe = assets.find((n) => n.endsWith('-setup.exe')) || 'AiDB-Studio-<version>-<arch>-setup.exe';
+          const appimage = assets.find((n) => n.endsWith('.AppImage')) || 'AiDB-Studio-<version>-<arch>.AppImage';
+          const firstLaunch = unsigned
+            ? [
+                '## First launch & integrity (read before installing)',
+                '',
+                'These builds are **not code-signed** (no certificate purchased this cycle). macOS Gatekeeper and Windows SmartScreen will show a first-launch warning — this is expected, not a broken installer. Follow your OS steps, then verify integrity.',
+                '',
+                '### macOS — 3 steps',
+                '1. Download `' + dmg + '`, open it, drag **AiDB Studio** into **Applications**.',
+                '2. First launch is blocked by Gatekeeper: right-click the app → **Open** → **Open**, or System Settings → Privacy & Security → **Open Anyway** (macOS 15+). Do NOT run `spctl --master-disable` to turn Gatekeeper off globally.',
+                '3. Verify the download in the folder you saved it to:',
+                '',
+                '   ```',
+                '   shasum -a 256 -c SHA256SUMS-macos',
+                '   ```',
+                '',
+                '### Windows — 3 steps',
+                '1. Download `' + exe + '`.',
+                '2. SmartScreen shows "Unknown publisher" → **More info** → **Run anyway**. "Unknown publisher" is expected for an unsigned build; the installer is not corrupt.',
+                '3. Verify the download (PowerShell, in the folder you saved it to):',
+                '',
+                '   ```',
+                '   Get-FileHash ' + exe + ' -Algorithm SHA256',
+                '   ```',
+                '',
+                '   and compare the hash against the matching line in `SHA256SUMS-windows`.',
+                '',
+                '### Linux — 2 steps',
+                '1. `chmod +x ' + appimage + '` and run it, or install the matching `.deb` / `.rpm` via your package manager.',
+                '2. Verify with `sha256sum -c SHA256SUMS-linux`.',
+                '',
+                '### Build provenance (optional, any platform)',
+                '',
+                '   ```',
+                '   gh auth login',
+                '   gh attestation verify ' + exe + ' --repo keiskeies/ai-db',
+                '   ```',
+                '',
+                'Build-provenance attestations are attached to the release assets; each `SHA256SUMS-*` lists every published file.',
+                '',
+                '### macOS updates are manual',
+                'Unsigned macOS builds cannot update in place. When a new version appears, open the "版本更新" card (Settings → About), then **manually download** the new `.dmg` and re-open it. There is no automatic download/install progress — that is by design for an unsigned build, not a failure.',
+                '',
+              ]
+            : [
+                '## First launch & integrity (read before installing)',
+                '',
+                'These builds are code-signed. If your platform still warns, verify the hash from `SHA256SUMS-*` and the GitHub build-provenance attestation (`gh attestation verify <file> --repo keiskeies/ai-db`).',
+                '',
+              ];
           const notes = [
             `# AiDB Studio ${tag}`,
             '',
@@ -1425,6 +1481,7 @@ jobs:
             '',
             `Tested commit: \`${sha}\``,
             '',
+            ...firstLaunch,
             '## Verification and supply chain',
             '- Quality gate passed: install, typecheck, all workspace/MCP/Electron CJS tests, build, docs/controls/i18n, production npm audit and CycloneDX validation.',
             desktopLine,

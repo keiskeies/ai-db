@@ -7,6 +7,7 @@ import {
   getCapability,
   listCapabilities,
   type AppSettings,
+  type TelemetryEventType,
 } from '@aidb/core';
 import { unavailableEngines } from '../engineAvailability';
 import { SqliteDriver } from '../drivers/sqlite';
@@ -21,6 +22,13 @@ import {
 } from './shared';
 
 export const MIN_BACKUP_FREE_BYTES = 64 * 1024 * 1024;
+
+/** 事件类型白名单：未知类型直接丢弃（宁可少记，不记没把握的东西）。 */
+const TELEMETRY_EVENT_TYPES = new Set([
+  'app_launched', 'onboarding_step', 'connection_created', 'query_executed', 'agent_turn',
+  'tool_called', 'approval', 'answer_feedback', 'artifact_saved', 'update_checked', 'crash',
+]);
+
 
 export function hasBackupCapacity(stats: { bsize: number | bigint; bavail: number | bigint }): boolean {
   try {
@@ -118,6 +126,12 @@ export function createSystemRouter(deps: ApiDeps): Router {
   }));
 
   router.get('/bootstrap', (_req, res) => {
+    // 隐私优先遥测：每次应用启动记一次 app_launched（只有版本/平台/架构，无身份）。
+    store.recordTelemetry('app_launched', {
+      version: config.version,
+      platform: process.platform,
+      arch: process.arch,
+    });
     res.json({
       version: config.version,
       platform: process.platform,
@@ -209,6 +223,56 @@ export function createSystemRouter(deps: ApiDeps): Router {
       };
       store.saveSettings(merged);
       res.json({ settings: store.publicSettings() });
+    }),
+  );
+
+  // ---------- telemetry（隐私优先：本地优先、显式 opt-in）----------
+  // 记录一个白名单事件。未知类型/超范围字段由 redact 收敛，绝不入库 SQL、库名、表名。
+  router.post(
+    '/telemetry/events',
+    ah(async (req, res) => {
+      const body = obj(req.body, 'body');
+      const type = body.type;
+      if (typeof type !== 'string' || !TELEMETRY_EVENT_TYPES.has(type)) {
+        // 未知事件静默丢弃，返回 2xx 避免客户端重试上报敏感内容。
+        res.status(204).end();
+        return;
+      }
+      const recorded = store.recordTelemetry(type as TelemetryEventType, (body.fields ?? undefined) as Record<string, unknown> | undefined);
+      res.json({ recorded });
+    }),
+  );
+
+  // 查看本地事件与有效模式（设置页「遥测」面板）。off 强制下列表为空。
+  router.get('/telemetry', (_req, res) => {
+    const sessionCount = store.listSessions().length;
+    res.json({
+      mode: store.telemetryMode(),
+      prefs: store.telemetryPrefs(),
+      promptDue: store.telemetryPromptDue(sessionCount),
+      events: store.listTelemetry(200),
+      aggregate: store.telemetryAggregate(),
+    });
+  });
+
+  // 用户同意/取消上报、标记 opt-in 说明已展示。off 强制下 consent 不生效。
+  router.post(
+    '/telemetry/prefs',
+    ah(async (req, res) => {
+      const body = obj(req.body, 'body');
+      const patch: Record<string, boolean> = {};
+      if (typeof body.consent === 'boolean') patch.consent = body.consent;
+      if (typeof body.optInShown === 'boolean') patch.optInShown = body.optInShown;
+      const prefs = store.setTelemetryPrefs(patch);
+      res.json({ prefs, mode: store.telemetryMode() });
+    }),
+  );
+
+  // 设置页「查看与清空」：清空本地环形缓冲。
+  router.post(
+    '/telemetry/clear',
+    ah(async (_req, res) => {
+      res.json({ cleared: store.clearTelemetry() });
     }),
   );
 

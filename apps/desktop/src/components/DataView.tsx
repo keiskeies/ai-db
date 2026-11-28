@@ -116,8 +116,14 @@ export function DataView({ tab }: { tab: DataTab }) {
   const [limit, setLimit] = useState(100);
   const [offset, setOffset] = useState(0);
   const [sorts, setSorts] = useState<Array<{ column: string; dir: 'asc' | 'desc' }>>([]);
-  const [whereInput, setWhereInput] = useState('');
-  const [where, setWhere] = useState('');
+  const persistFilterState = useApp((s) => s.setFilterState);
+
+  const [whereInput, setWhereInput] = useState(() => useApp.getState().filterStates[columnKey]?.draft ?? '');
+  const [where, setWhere] = useState(() => useApp.getState().filterStates[columnKey]?.applied ?? '');
+  const [filterStatus, setFilterStatus] = useState<'idle' | 'dirty' | 'applying' | 'error'>('idle');
+  const [filterError, setFilterError] = useState<string | null>(null);
+  const filterDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const filterReqSeqRef = useRef(0);
   const [newRow, setNewRow] = useState<Record<number, string> | null>(null);
   const [importDraft, setImportDraft] = useState<ImportDraft | null>(null);
   const [importing, setImporting] = useState(false);
@@ -182,6 +188,70 @@ export function DataView({ tab }: { tab: DataTab }) {
   useEffect(() => {
     void load();
   }, [load, refreshKey]);
+
+  /**
+   * 筛选框草稿态（B1）：输入不立即生效，400ms 防抖后自动应用；
+   * 应用失败保留草稿并显示错误，不留“输入了但没反应”的死角。
+   */
+  const applyFilter = useCallback(async (raw: string) => {
+    const seq = ++filterReqSeqRef.current;
+    const next = raw.trim();
+    setFilterStatus('applying');
+    setFilterError(null);
+    setLoading(true);
+    try {
+      const result = await api.data({
+        connectionId: tab.connectionId,
+        table: tab.table,
+        database: tab.database,
+        limit,
+        offset: 0,
+        orderBy: sorts.length ? sorts.map((sort) => sort.column).join(',') : undefined,
+        orderDir: sorts.length ? sorts.map((sort) => sort.dir).join(',') : undefined,
+        where: next || undefined,
+      });
+      if (seq !== filterReqSeqRef.current) return;
+      setWhere(next);
+      setPage(result);
+      setFilterStatus('idle');
+      if (offset !== 0) setOffset(0);
+    } catch (err: any) {
+      if (seq !== filterReqSeqRef.current) return;
+      setFilterStatus('error');
+      setFilterError(err?.message ?? tr("筛选应用失败"));
+    } finally {
+      if (seq === filterReqSeqRef.current) setLoading(false);
+    }
+  }, [tab.connectionId, tab.table, tab.database, limit, sorts, offset]);
+
+  const onFilterInput = (value: string) => {
+    setWhereInput(value);
+    setFilterStatus(value.trim() === where ? 'idle' : 'dirty');
+    if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+    filterDebounceRef.current = setTimeout(() => {
+      if (value.trim() !== where) void applyFilter(value);
+    }, 400);
+  };
+
+  const clearFilter = () => {
+    if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+    filterReqSeqRef.current += 1;
+    setWhereInput('');
+    setWhere('');
+    setFilterStatus('idle');
+    setFilterError(null);
+    setOffset(0);
+  };
+
+  // 筛选草稿与已应用值都持久化：切回标签页/重启后保留输入框内容与生效筛选
+  useEffect(() => {
+    persistFilterState(columnKey, { draft: whereInput, applied: where });
+  }, [whereInput, where, columnKey, persistFilterState]);
+
+  // 卸载时清理防抖定时器，避免跨页签残留
+  useEffect(() => () => {
+    if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+  }, []);
 
   const columns = page?.batch.sets[0]?.columns ?? [];
   const orderBy = sorts[0]?.column;
@@ -447,9 +517,13 @@ export function DataView({ tab }: { tab: DataTab }) {
         return index === 0 ? expression : `${condition.connector} ${expression}`;
       });
     const sql = parts.join(' ');
+    if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+    filterReqSeqRef.current += 1;
     setWhereInput(sql);
     setWhere(sql);
     setOffset(0);
+    setFilterStatus('idle');
+    setFilterError(null);
     setFilterOpen(false);
   };
 
@@ -698,33 +772,51 @@ export function DataView({ tab }: { tab: DataTab }) {
         <div className="sep" />
         <div className="row gap-4 data-filter-box">
           <Filter size={12} className="muted" />
-          <input
-            className="inline-input mono"
-            placeholder="WHERE id > 10 AND status = 'completed'"
-            value={whereInput}
-            onChange={(e) => setWhereInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                setOffset(0);
-                setWhere(whereInput.trim());
-              }
-            }}
-            data-testid="data-filter"
-          />
-          {whereInput ? (
-            <button
-              className="icon-btn"
-              title={t('cancel')}
-              onClick={() => {
-                setWhereInput('');
-                setWhere('');
-                setOffset(0);
+          <div className="data-filter-input" style={{ position: 'relative', flex: 1 }}>
+            <input
+              className="inline-input mono"
+              placeholder="WHERE id > 10 AND status = 'completed'"
+              value={whereInput}
+              onChange={(e) => onFilterInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+                  void applyFilter(whereInput);
+                }
               }}
-            >
+              data-testid="data-filter"
+              style={filterStatus === 'error' ? { borderColor: 'var(--danger)' } : undefined}
+              aria-invalid={filterStatus === 'error'}
+            />
+            {filterStatus === 'dirty' ? (
+              <span
+                className="data-filter-dirty"
+                title={tr("有未应用的筛选，输入后自动应用")}
+                style={{
+                  position: 'absolute',
+                  right: 6,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: 'var(--warning)',
+                  pointerEvents: 'none',
+                }}
+              />
+            ) : null}
+          </div>
+          {whereInput ? (
+            <button className="icon-btn" title={t('cancel')} onClick={clearFilter}>
               <X size={12} />
             </button>
           ) : null}
         </div>
+        {filterStatus === 'error' ? (
+          <div className="data-filter-error" style={{ color: 'var(--danger)', fontSize: 11, padding: '2px 8px 0 26px' }} data-testid="data-filter-error">
+            {filterError}
+          </div>
+        ) : null}
         <div className="sep" />
         <button className="btn small" title={tr("筛选构建器")} onClick={() => setFilterOpen(true)} data-testid="data-filter-builder">
           <ListFilter size={12} /> <span className="btn-text">{tr("筛选")}</span>

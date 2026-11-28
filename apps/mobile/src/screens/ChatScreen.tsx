@@ -186,6 +186,40 @@ export function ChatScreen({
     onSaveAgent({ activeModelId: item.configId, model: item.model, ...(keep ? {} : { reasoningTier: null }) });
     setModelSheet(false);
   };
+  // 合并「猜你想问」与能力卡，按 prompt 规范化去重（A1/移动端）：最多 3 条建议 + 1 个主 CTA。
+  const capPrompts: QuestionSuggestion[] = [
+    { id: 'cap-health', kind: 'cap', prompt: '给数据库做一次体检', reason: '一次体检看全库健康', table: '' },
+    tables.find((t) => t.name === 'orders')
+      ? { id: 'cap-chart', kind: 'cap', prompt: '按 status 统计 orders 并画柱状图', reason: '分组统计出图', table: 'orders' }
+      : { id: 'cap-chart', kind: 'cap', prompt: '按分组统计并画柱状图', reason: '分组统计出图', table: '' },
+    tables.find((t) => t.name === 'orders')
+      ? { id: 'cap-quality', kind: 'cap', prompt: '检查 orders 的空值、重复主键', reason: '数据质量检查', table: 'orders' }
+      : { id: 'cap-quality', kind: 'cap', prompt: '检查当前表的空值、重复主键', reason: '数据质量检查', table: '' },
+    { id: 'cap-backup', kind: 'cap', prompt: '备份当前数据库', reason: '一键备份', table: '' },
+  ];
+  const mergedSuggestions = useMemo(() => {
+    // 「问过」(recent) 是用户自己的真实历史，价值最高，优先占位；其余建议与能力卡补齐到 3 条。
+    const ordered: QuestionSuggestion[] = [
+      ...suggestions.filter((s) => s.kind === 'recent'),
+      ...suggestions.filter((s) => s.kind !== 'recent'),
+      ...capPrompts,
+    ];
+    const seen = new Set<string>();
+    const merged: QuestionSuggestion[] = [];
+    for (const s of ordered) {
+      const key = normalizeSuggestionPrompt(s.prompt);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(s);
+      if (merged.length >= 3) break;
+    }
+    return merged;
+  }, [suggestions, tables]);
+  // 主 CTA：从能力卡里挑一个未进建议列表的（合并后剩下那条），没有则回退体检。
+  const primaryCta = useMemo(() => {
+    const seen = new Set(mergedSuggestions.map((s) => normalizeSuggestionPrompt(s.prompt)));
+    return capPrompts.find((c) => !seen.has(normalizeSuggestionPrompt(c.prompt))) ?? capPrompts[0];
+  }, [mergedSuggestions]);
   return (
     <View style={{ flex: 1 }}>
       <View style={styles.chatHead}>
@@ -229,7 +263,7 @@ export function ChatScreen({
             <View style={styles.agentAvatarLarge}><Sparkles size={22} color={colors.agent} /></View>
             <Text style={styles.emptyTitle}>AI 数据库搭档</Text>
             <Text style={styles.emptyHint}>用自然语言查询、建表、排查。工具调用、审批与记忆在桌面与移动端同步。</Text>
-            {suggestions.length ? (
+            {mergedSuggestions.length ? (
               <View style={styles.suggestList}>
                 <View style={styles.suggestHead}>
                   <Text style={styles.sectionLabel}>猜你想问</Text>
@@ -237,7 +271,7 @@ export function ChatScreen({
                     {suggestBusy ? <Loader2 size={12} color={colors.agent} /> : <RefreshCw size={12} color={colors.secondary} />}
                   </Pressable>
                 </View>
-                {suggestions.map((s) => {
+                {mergedSuggestions.map((s) => {
                   const label = suggestionLabel(s.kind, /^zh/i.test(currentLocale()) ? 'zh' : 'en');
                   return (
                     <Pressable key={s.id} testID={`m-suggest-${s.kind}`} style={styles.capItem} onPress={() => setInput(s.prompt)}>
@@ -250,17 +284,10 @@ export function ChatScreen({
               </View>
             ) : null}
             <View style={styles.capList}>
-              {[
-                '给数据库做一次体检',
-                tables.find((t) => t.name === 'orders') ? '按 status 统计 orders 并画柱状图' : '按分组统计并画柱状图',
-                tables.find((t) => t.name === 'orders') ? '检查 orders 的空值、重复主键' : '检查当前表的空值、重复主键',
-                '备份当前数据库',
-              ].map((prompt) => (
-                <Pressable key={prompt} style={styles.capItem} onPress={() => setInput(prompt)}>
-                  <TerminalSquare size={12} color={colors.agent} />
-                  <Text style={styles.capText}>{prompt}</Text>
-                </Pressable>
-              ))}
+              <Pressable key={primaryCta.id} style={styles.capItem} onPress={() => setInput(primaryCta.prompt)}>
+                <TerminalSquare size={12} color={colors.agent} />
+                <Text style={styles.capText}>{primaryCta.prompt}</Text>
+              </Pressable>
             </View>
             {sessions.length ? (
               <View style={{ width: '100%', marginTop: 16 }}>

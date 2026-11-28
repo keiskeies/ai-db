@@ -83,6 +83,14 @@ export function createQueryRouter(deps: ApiDeps): Router {
           status: 'ok',
           durationMs: Date.now() - started,
         });
+        // 隐私优先遥测：只留引擎/来源/耗时/行数桶，SQL 文本进不了事件。
+        store.recordTelemetry('query_executed', {
+          source: 'manual',
+          engine: store.getConnection(connectionId)?.engine,
+          durationMs: Date.now() - started,
+          rowCount: batch?.sets?.[0]?.rowCount ?? 0,
+          error: false,
+        });
         if (!clientGone) res.json({ batch });
       } catch (err: any) {
         store.addAudit({
@@ -97,6 +105,14 @@ export function createQueryRouter(deps: ApiDeps): Router {
           durationMs: Date.now() - started,
           meta: { error: err.message, ...(clientGone ? { canceled: true } : {}) },
         });
+        if (!clientGone) {
+          store.recordTelemetry('query_executed', {
+            source: 'manual',
+            engine: store.getConnection(connectionId)?.engine,
+            durationMs: Date.now() - started,
+            error: true,
+          });
+        }
         // 客户端已断开，错误响应没有接收方，不再走错误中间件写响应。
         if (clientGone) return;
         throw err;

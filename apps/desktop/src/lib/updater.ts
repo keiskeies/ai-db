@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { desktopBridge, type UpdateEvent, type UpdateFallbackReason } from './desktop';
+import { api } from './api';
 
 /**
  * 更新状态放在模块级的小 store 里，而不是组件的 useState：
@@ -139,6 +140,11 @@ export async function checkForUpdates(): Promise<void> {
       downloadUrl: result.downloadUrl ?? null,
       error: null,
     });
+    void api.telemetryRecord('update_checked', {
+      currentVersion: result.currentVersion || state.currentVersion,
+      latestVersion: result.latestVersion ?? result.currentVersion ?? null,
+      channel: result.mode,
+    }).catch(() => {});
   } catch (err: any) {
     set({ phase: 'error', error: { code: 'network', detail: String(err?.message ?? err) } });
   }

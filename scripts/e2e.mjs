@@ -541,7 +541,7 @@ const tierSeed = await api('/settings', {
   method: 'PUT',
   body: JSON.stringify({
     agent: {
-      modelConfigs: [{ id: 'default', name: 'Demo', provider: 'local', preset: 'local', baseUrl: 'https://api.anthropic.com', models: [{ id: 'local', name: 'Demo Reasoner' }] }],
+      modelConfigs: [{ id: 'default', name: 'Demo', provider: 'local', preset: 'local', baseUrl: 'https://api.anthropic.com', models: [{ id: 'local', name: '离线演示模型' }] }],
       activeModelId: 'default',
       model: 'local',
       modelProfiles: { local: { reasoning: true, reasoningTiers: [{ level: 'off', value: '' }, { level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }] } },
@@ -2291,6 +2291,23 @@ check('filter builder composes SQL filter', (await page.locator('[data-testid="d
 await page.fill('[data-testid="data-filter"]', '');
 await page.press('[data-testid="data-filter"]', 'Enter');
 await page.waitForTimeout(800);
+// B1 筛选草稿态：输入但不按 Enter，400ms 防抖自动应用，出现「待应用」指示后消失，结果区行数变化
+await page.fill('[data-testid="data-filter"]', "status = 'completed'");
+await page.waitForSelector('.data-filter-dirty', { timeout: 2000 });
+check('B1 filter draft shows pending indicator', true);
+await page.waitForFunction(
+  () => !document.querySelector('.data-filter-dirty') && (document.querySelector('.grid-foot')?.textContent ?? '').includes('共'),
+  null,
+  { timeout: 8000 },
+);
+await page.waitForTimeout(400);
+const filterAppliedText = await page.locator('.grid-foot').innerText().catch(() => '');
+const filteredTotal = parseInt(filterAppliedText.match(/共\s*([\d,]+)/)?.[1]?.replace(/,/g, '') ?? '', 10);
+check('B1 filter auto-applies without Enter', Number.isFinite(filteredTotal) && filteredTotal > 0 && filteredTotal < 800, `${filterAppliedText.replace(/\s+/g, ' ').slice(0, 80)}`);
+await page.screenshot({ path: join(shots, 'desktop-data-filter-applied.png') });
+await page.fill('[data-testid="data-filter"]', '');
+await page.press('[data-testid="data-filter"]', 'Enter');
+await page.waitForTimeout(800);
 await page.click('[data-testid="data-find-replace"]');
 await page.waitForSelector('[data-testid="replace-find"]', { timeout: 5000 });
 check('find and replace dialog opens', true);
@@ -2557,12 +2574,12 @@ await page.keyboard.press('Escape');
 check('Escape closes the capsule menu', (await page.locator('[data-testid="agent-mode-menu"]').count()) === 0);
 // 思考档位不再单独占一枚胶囊：模型名和档位合在一处，档位用「·」分隔，缺省档显示 Default
 const pillText = (await page.locator('[data-testid="agent-model-select"]').innerText()).replace(/\s+/g, ' ').trim();
-check('model capsule merges model name and reasoning tier', pillText.includes('·') && pillText.includes('Default') && pillText.includes('Demo Reasoner'), pillText);
+check('model capsule merges model name and reasoning tier', pillText.includes('·') && pillText.includes('Default') && pillText.includes('离线演示模型'), pillText);
 check('reasoning tier no longer occupies its own capsule', (await page.locator('.composer-tools .composer-pill').count()) === 3, `${await page.locator('.composer-tools .composer-pill').count()} pills`);
 await page.locator('[data-testid="agent-model-select"]').click();
 await page.waitForSelector('[data-testid="agent-model-menu"]', { timeout: 5000 });
 const firstLevel = await page.locator('[data-testid="agent-model-menu"] .pill-menu-row').allInnerTexts();
-check('model capsule opens category rows for 模型 and 推理等级', firstLevel.length === 2 && firstLevel[0].includes('模型') && firstLevel[0].includes('Demo Reasoner') && firstLevel[1].includes('推理等级') && firstLevel[1].includes('Default'), firstLevel.join(' | '));
+check('model capsule opens category rows for 模型 and 推理等级', firstLevel.length === 2 && firstLevel[0].includes('模型') && firstLevel[0].includes('离线演示模型') && firstLevel[1].includes('推理等级') && firstLevel[1].includes('Default'), firstLevel.join(' | '));
 await page.locator('[data-testid="agent-reasoning-tier"]').click();
 await page.waitForFunction(() => [...document.querySelectorAll('.pill-menu-item')].some((el) => el.textContent?.includes('Default')), null, { timeout: 5000 });
 const tierMenu = await page.locator('[data-testid="agent-model-menu"]').innerText();
@@ -2584,7 +2601,7 @@ await page.waitForSelector('[data-testid="agent-model-menu"]', { timeout: 5000 }
 await page.locator('[data-testid="agent-model-sub"]').click();
 const modelList = await page.locator('[data-testid="agent-model-menu"] .pill-menu-item:not(.pill-menu-back)').allInnerTexts();
 const backRow = await page.locator('[data-testid="agent-model-menu"] .pill-menu-back').innerText();
-check('模型取值在第二层，第一层的类别行退到返回行', modelList.length === 1 && modelList[0].includes('Demo Reasoner') && backRow.includes('模型'), `${backRow} / ${modelList.join(' | ')}`);
+check('模型取值在第二层，第一层的类别行退到返回行', modelList.length === 1 && modelList[0].includes('离线演示模型') && backRow.includes('模型'), `${backRow} / ${modelList.join(' | ')}`);
 await page.keyboard.press('Escape');
 check('Esc 一次关到底，不留半开的子列表', (await page.locator('[data-testid="agent-model-menu"]').count()) === 0);
 await page.screenshot({ path: join(shots, 'desktop-agent.png') });
@@ -3041,10 +3058,51 @@ await page.waitForFunction(() => document.querySelector('.agent-transcript')?.te
 const memories = await api('/agent/memories?q=E2E');
 check('mobile/desktop shared memory written', memories.body.memories.length > 0, `${memories.body.memories.length} memories`);
 
+// B2 toast 去重：同一 saveSettings 1.5s 窗口内连续触发两次，合并为一条「设置已保存 ×2」。
+// 不断言 toast 总数（其它测试步骤的 toast 可能还在堆里），只证明同文案被合并成一条带计数。
+await page.click('[data-testid="theme-toggle"]');
+await page.click('[data-testid="theme-toggle"]');
+await page.waitForTimeout(500);
+const dedupeToasts = await page.locator('.toast').allInnerTexts().catch(() => []);
+const dedupeSettingsToast = dedupeToasts.find((t) => t.includes('设置已保存') && t.includes('×'));
+check('B2 repeated save dedupes to one toast ×N', Boolean(dedupeSettingsToast), `toasts: ${dedupeToasts.map((t) => t.replace(/\s+/g, ' ').slice(0, 24)).join(' | ')}`);
+const settingsToastsWithCount = dedupeToasts.filter((t) => t.includes('设置已保存') && t.includes('×')).length;
+check('B2 settings-saved toast appears exactly once (merged, not duplicated)', settingsToastsWithCount === 1, `${settingsToastsWithCount} 条「设置已保存」`);
+await page.waitForTimeout(3600); // 等成功 toast 自动消失，避免污染后续断言
+
 await page.click('[data-testid="open-settings"]');
 await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
 check('settings modal opens', (await page.locator('.settings-modal').count()) === 1);
 await page.screenshot({ path: join(shots, 'desktop-settings.png') });
+// A6 验收 5：应用内「关于」页内置离线安装指引，断网也能看，且命令可复制。
+// 指引按当前平台高亮对应步骤块，因此断言只校验所有平台都恒有的元素：
+// 标题、未签名徽标、构建来源证明命令（gh attestation verify）与至少一个可复制命令块。
+await page.click('[data-testid="settings-tab-about"]');
+await page.waitForSelector('[data-testid="install-guide"]', { timeout: 10000 });
+const installGuideText = (await page.locator('[data-testid="install-guide"]').innerText().catch(() => ''))
+  .replace(/\s+/g, ' ');
+check('A6 in-app install guide is present with copyable verification commands',
+  installGuideText.includes('安装前先看一步') &&
+  installGuideText.includes('未签名') &&
+  installGuideText.includes('gh attestation verify'),
+  installGuideText.slice(0, 90));
+const installCopyBtns = await page.locator('[data-testid^="install-copy-"]').count();
+check('A6 install guide exposes copy buttons', installCopyBtns >= 3, `${installCopyBtns} copy buttons`);
+await page.screenshot({ path: join(shots, 'desktop-install-guide.png') });
+
+// §2.3 验收：设置页「匿名使用数据」面板可查看与清空
+await page.waitForSelector('[data-testid="telemetry-card"]', { timeout: 10000 });
+const telemetryText = (await page.locator('[data-testid="telemetry-card"]').innerText().catch(() => ''))
+  .replace(/\s+/g, ' ');
+check('A6 telemetry panel present with heading', telemetryText.includes('匿名使用数据'), telemetryText.slice(0, 60));
+check('A6 telemetry panel shows a mode badge',
+  /已强制关闭|上报已开启|仅本地记录/.test(telemetryText));
+await page.click('[data-testid="telemetry-clear"]');
+await page.waitForTimeout(400);
+check('A6 telemetry clear keeps panel visible',
+  (await page.locator('[data-testid="telemetry-card"]').count()) === 1);
+await page.screenshot({ path: join(shots, 'desktop-telemetry.png') });
+
 await page.locator('.settings-modal .modal-head .icon-btn').click();
 await page.waitForTimeout(300);
 
@@ -3555,6 +3613,9 @@ await mobile.waitForFunction(() => document.body.innerText.includes('Bridge 在�
 check('mobile pairs and connects via Bridge', true);
 // M4 parity：移动端空会话同样给出猜你想问，历史问题带「问过」徽标
 await mobile.waitForFunction(() => document.querySelectorAll('[data-testid^="m-suggest-"]').length > 0, null, { timeout: 15000 });
+// recent 候选由 suggest effect 的后续重跑才落进 DOM（首次重跑时 recent 可能尚未就位），
+// 显式等到 m-suggest-recent 出现再断言，避免抓到抖动中间态。
+await mobile.waitForFunction(() => document.querySelector('[data-testid="m-suggest-recent"]') !== null, null, { timeout: 15000 });
 const mobileSuggestKinds = await mobile.$$eval('[data-testid^="m-suggest-"]', (els) => els.map((el) => el.getAttribute('data-testid')));
 check('mobile 猜你想问含历史问过', mobileSuggestKinds.includes('m-suggest-recent'), mobileSuggestKinds.join(','));
 const mobileRecentText = (await mobile.locator('[data-testid=m-suggest-recent]').first().textContent()) ?? '';
