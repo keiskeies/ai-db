@@ -4113,5 +4113,18 @@
   "正在读取这张表的数据…": "Loading this table's data…",
   "查询超时：考虑给过滤/排序列加索引，或缩小扫描范围；下面可让 AI 直接给索引与改写建议。": "Query timed out: consider indexing the filter/sort columns or narrowing the scan. The button below can have AI propose indexes and a rewrite.",
   "可让 AI 解释这段 SQL 的执行计划并给出索引与改写建议。": "You can have AI explain this SQL's execution plan and suggest indexes and a rewrite.",
-  "重新执行": "Re-run"
+  "重新执行": "Re-run",
+  "权限或审批拦截：切换权限模式或本次允许后重试。": "Permission or approval interception: switch permission mode or try again after allowing this time.",
+  "等待超时：目标库可能太慢或网络不稳，缩小查询范围后重跑。": "Waiting timeout: The target database may be too slow or the network is unstable. Reduce the query range and rerun.",
+  "连接问题：先在侧栏确认该连接可用，再重跑这一步。": "Connection problem: First confirm that the connection is available in the sidebar, and then rerun this step.",
+  "参数问题：改参数重跑，或让 Agent 先检查表结构。": "Parameter problem: Change the parameters and rerun, or let Agent check the table structure first.",
+  "目录未授权：用下方入口配置允许目录后重跑。": "The directory is not authorized: Use the entry configuration below to allow the directory and then rerun.",
+  "把报错发给 Agent 继续处理，或改参数重跑。": "Send the error report to Agent to continue processing, or change the parameters and rerun.",
+  "请用原参数重试刚才失败的 {0} 调用。若再次失败，直接报告错误并说明原因，不要反复重试。": "Please retry the failed {0} call with the original parameters. If it fails again, report the error directly and explain the reason. Do not try again.",
+  "刚才的 {0} 调用失败了。跳过这一步，不要重试它，直接继续下一步；最后总结时说明这一步被跳过。": "The previous call to {0} failed. Skip this step, do not retry it, and continue directly to the next step; indicate in the final summary that this step was skipped.",
+  "请修改下面这组参数后重新执行 {0}（先展示修改后的参数，再执行）：\n{1}": "Please modify the following set of parameters and re-execute {0} (show the modified parameters first, and then execute):\n{1}",
+  " 重跑 ": "rerun",
+  " 改参数重跑 ": "Change parameters and rerun",
+  " 跳过此步 ": "Skip this step",
+  "本回合到达时间预算被中止。已完成的步骤都算数，未开始的写入不会自动恢复。": "The arrival time budget for this round is suspended. Completed steps count and unstarted writes will not be automatically resumed."
 }

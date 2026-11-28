@@ -234,6 +234,43 @@ function humanDuration(ms: number): string {
 }
 
 /**
+ * 从回合 blocks 里配对出「已成功的写操作」摘要（docs/28 C6）。
+ *
+ * tool_call 带 risk 与参数，tool_result 按 callId 回填成功状态；两者一配就知道
+ * 哪些写已真实落库。检查点必须点名这些操作，否则续跑的模型只看得到半截正文，
+ * 很容易把 DELETE/UPDATE 再执行一遍——已完成的读取重跑只是浪费，已完成的写入重跑是事故。
+ */
+export function collectExecutedWrites(blocks: AgentMessageBlock[]): string[] {
+  const calls = new Map<string, AgentMessageBlock>();
+  for (const block of blocks) {
+    if (block.type === 'tool_call' && block.callId) calls.set(block.callId, block);
+  }
+  const lines: string[] = [];
+  for (const block of blocks) {
+    if (block.type !== 'tool_result' || block.status !== 'ok') continue;
+    const call = block.callId ? calls.get(block.callId) : undefined;
+    if (!call || call.risk === undefined || call.risk === 'read') continue;
+    lines.push(describeWriteIntent(call));
+  }
+  return lines;
+}
+
+/** 把一次成功的写调用压成一行「工具 + 关键参数」，给模型和人同时看。 */
+function describeWriteIntent(call: AgentMessageBlock): string {
+  const args = (call.args ?? {}) as Record<string, unknown>;
+  const detail =
+    typeof args.sql === 'string'
+      ? args.sql
+      : typeof args.statement === 'string'
+        ? args.statement
+        : typeof args.query === 'string'
+          ? args.query
+        : JSON.stringify(args).slice(0, 160);
+  const firstLine = detail.replace(/\s+/g, ' ').trim().slice(0, 140);
+  return `${call.tool ?? '未知工具'}（${call.risk}）：${firstLine}`;
+}
+
+/**
  * 回合没跑完就结束时写进会话的「续跑检查点」。
  *
  * 为什么要单独写一条：回合中止/截断后 runtime 只留下半截正文，用户再问「继续」时，
@@ -253,8 +290,10 @@ export function buildResumeCheckpoint(input: {
   toolTrace: string[];
   /** 断在哪件事上；决定标题与正文的说法，不能一律写成「连接无响应」。 */
   cause?: AgentResumeCause;
+  /** 本回合已成功的写操作摘要（docs/28 C6）：续跑时不得重复应用。 */
+  executedWrites?: string[];
 }): string {
-  const { plan, steps, toolCalls, elapsedMs, toolTrace, cause = 'stalled' } = input;
+  const { plan, steps, toolCalls, elapsedMs, toolTrace, cause = 'stalled', executedWrites = [] } = input;
   const headline =
     cause === 'truncated'
       ? '本回合因模型回复超出输出上限而未完成（进度已保留，回复「继续」可接着做）'
@@ -301,6 +340,11 @@ export function buildResumeCheckpoint(input: {
     for (const tool of toolTrace) counts.set(tool, (counts.get(tool) ?? 0) + 1);
     const rendered = [...counts.entries()].map(([tool, n]) => (n > 1 ? `${tool} ×${n}` : tool)).join('、');
     lines.push('', `本回合已用工具：${rendered}。已有结果都在会话里，不要重复相同的读取。`);
+  }
+  if (executedWrites.length) {
+    // 读取重跑只是浪费，写入重跑是事故：逐条点名，并给出可核验的确认方式。
+    lines.push('', '已执行成功的写操作（续跑时禁止重复执行，需要确认时用查询核对当前状态，不要重放）：');
+    for (const line of executedWrites) lines.push(`- ${line}`);
   }
   const next = plan.find((item) => item.status === 'doing') ?? plan.find((item) => item.status === 'todo');
   lines.push(
@@ -1441,6 +1485,7 @@ export class AgentHost {
               elapsedMs: Date.now() - startedAt,
               toolTrace: blocks.filter((b) => b.type === 'tool_call').map((b) => b.tool).filter(Boolean) as string[],
               cause: unfinished,
+              executedWrites: collectExecutedWrites(blocks),
             }),
           });
         }

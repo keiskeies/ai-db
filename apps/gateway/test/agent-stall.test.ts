@@ -5,9 +5,9 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
-import type { AgentEvent, AgentRunInput } from '@aidb/core';
+import type { AgentEvent, AgentMessageBlock, AgentRunInput } from '@aidb/core';
 import { createGateway } from '../src/server';
-import { AgentHost, buildResumeCheckpoint, type AgentHostOptions } from '../src/agentHost';
+import { AgentHost, buildResumeCheckpoint, collectExecutedWrites, type AgentHostOptions } from '../src/agentHost';
 import { ToolExecutor } from '../src/executor';
 
 // 事故背景有两起，方向相反：
@@ -301,6 +301,49 @@ test('空返回原因的检查点如实说「没有给出内容」', () => {
 test('省略 cause 时仍是停摆措辞：老调用方不会因为新字段改变文案', () => {
   const text = buildResumeCheckpoint({ plan: [], steps: 1, toolCalls: 0, elapsedMs: 1000, toolTrace: [] });
   assert.match(text, /连接无响应/);
+});
+
+// ---------- C6：检查点必须点名已执行的写操作 ----------
+//
+// 读取重跑只是浪费一次往返，写入重跑是数据事故。续跑的模型只看得到检查点这半屏字，
+// 如果「已经 DELETE 过」没写明白，它很容易从计划里挑回同一句 SQL 再执行一遍。
+
+test('collectExecutedWrites 只配对成功的写，跳过读取与失败', () => {
+  const blocks: AgentMessageBlock[] = [
+    { type: 'tool_call', callId: 'c1', tool: 'run_sql', args: { sql: 'SELECT 1' }, risk: 'read' },
+    { type: 'tool_result', callId: 'c1', tool: 'run_sql', result: { ok: true }, status: 'ok' },
+    { type: 'tool_call', callId: 'c2', tool: 'run_sql', args: { sql: 'DELETE FROM orders WHERE id = 7' }, risk: 'destructive' },
+    { type: 'tool_result', callId: 'c2', tool: 'run_sql', result: { ok: true }, status: 'ok' },
+    { type: 'tool_call', callId: 'c3', tool: 'run_sql', args: { sql: 'UPDATE t SET x = 1' }, risk: 'write' },
+    { type: 'tool_result', callId: 'c3', tool: 'run_sql', result: { ok: false }, status: 'error' },
+    { type: 'tool_call', callId: 'c4', tool: 'run_sql', args: { sql: 'ALTER TABLE t ADD c INT' }, risk: 'ddl' },
+    // c4 没有对应 result：调用发出但没回执，不能算已执行
+  ];
+  const lines = collectExecutedWrites(blocks);
+  assert.equal(lines.length, 1, '仅 c2 是「已成功的写」：读取、失败、无回执都不算');
+  assert.match(lines[0], /run_sql（destructive）/);
+  assert.match(lines[0], /DELETE FROM orders WHERE id = 7/);
+});
+
+test('检查点列出已执行写操作，并明确禁止续跑重复执行', () => {
+  const text = buildResumeCheckpoint({
+    plan: [{ id: 'p1', text: '清理过期订单', status: 'doing' }],
+    steps: 5,
+    toolCalls: 6,
+    elapsedMs: 30_000,
+    toolTrace: ['run_sql'],
+    cause: 'stalled',
+    executedWrites: ['run_sql（destructive）：DELETE FROM orders WHERE id = 7'],
+  });
+  assert.match(text, /已执行成功的写操作/);
+  assert.match(text, /DELETE FROM orders WHERE id = 7/);
+  assert.match(text, /禁止重复执行/);
+  assert.match(text, /不要重放/);
+});
+
+test('没有写操作的回合不出现「已执行写操作」小节', () => {
+  const text = buildResumeCheckpoint({ plan: [], steps: 1, toolCalls: 1, elapsedMs: 1000, toolTrace: ['run_sql'] });
+  assert.doesNotMatch(text, /已执行成功的写操作/);
 });
 
 test('界面连接断开（不是用户点停止）：也落检查点，并且说是连接中断', async () => {

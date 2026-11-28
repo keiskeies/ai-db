@@ -47,6 +47,12 @@ import { deliverExport } from '../lib/exportDelivery';
 import { desktopBridge, desktopDialogUi } from '../lib/desktop';
 import { formatBytes, formatCell, formatDuration, formatRelative } from '../lib/format';
 import {
+  buildToolEditRerunMessage,
+  buildToolRetryMessage,
+  buildToolSkipMessage,
+  toolFailureGuidance,
+} from '../lib/toolFailureGuidance';
+import {
   groupTools,
   turnFromBlocks,
   turnFromLive,
@@ -760,6 +766,9 @@ function ToolCard({
   const hasArtifact = Boolean(Array.isArray(artifact?.findings) && artifact.findings.length);
   const setSettingsOpen = useApp((s) => s.setSettingsOpen);
   const setMcpPathHint = useApp((s) => s.setMcpPathHint);
+  const sendAgent = useApp((s) => s.sendAgent);
+  const prefillAgent = useApp((s) => s.prefillAgent);
+  const busy = useApp((s) => s.agentStarting || s.agentSessionSwitching || s.agentStopUnconfirmed || s.live?.status === 'streaming' || s.live?.status === 'awaiting');
   const needsMcpRoot = result?.error?.code === 'MCP_FS_NO_ROOTS' || result?.error?.code === 'MCP_PATH_DENIED';
   const mcpArgs = args && typeof args === 'object' ? ((args as Record<string, unknown>).arguments as Record<string, unknown> | undefined) : undefined;
   const requestedPath = typeof mcpArgs?.path === 'string' ? mcpArgs.path : undefined;
@@ -795,6 +804,39 @@ function ToolCard({
             <>
               <div className="tool-section-label">{tr("结果")}</div>
               <ResultView result={result} onOpenEditor={onOpenEditor} />
+              {result.error ? (
+                <div className="tool-failure-actions" data-testid="tool-failure-actions">
+                  <div className="tool-failure-guide">{toolFailureGuidance(result.error)}</div>
+                  {!busy ? (
+                    <div className="tool-failure-buttons">
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        data-testid="tool-retry"
+                        onClick={() => void sendAgent(buildToolRetryMessage(tool), undefined)}
+                      >
+                        <RefreshCw size={11} /> {tr(" 重跑 ")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        data-testid="tool-edit-rerun"
+                        onClick={() => prefillAgent(buildToolEditRerunMessage(tool, args))}
+                      >
+                        <Pencil size={11} /> {tr(" 改参数重跑 ")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        data-testid="tool-skip"
+                        onClick={() => void sendAgent(buildToolSkipMessage(tool), undefined)}
+                      >
+                        <CircleSlash size={11} /> {tr(" 跳过此步 ")}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               {needsMcpRoot ? (
                 <button
                   className="btn ghost small"
@@ -832,7 +874,9 @@ function TurnStopNotice({ live, onContinue }: { live: LiveTurn; onContinue: () =
     ? null
     : live.status === 'aborted' && live.abortCause === 'stalled'
       ? tr("模型连接无响应，本回合已停止。已完成的步骤都算数。")
-      : live.stop === 'max_steps'
+      : live.status === 'aborted' && live.abortCause === 'deadline'
+        ? tr("本回合到达时间预算被中止。已完成的步骤都算数，未开始的写入不会自动恢复。")
+        : live.stop === 'max_steps'
         ? tr("已达到本次工具步数上限，剩下的步骤还没做。")
         : live.stop === 'empty_response' && !live.text.trim() && !live.tools.length
           ? tr("模型这一轮没有返回任何内容。")

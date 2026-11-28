@@ -703,6 +703,10 @@ table.designer-grid { width: 100%; min-width: 700px; border-collapse: separate; 
 .tool-result-line { display: flex; gap: 8px; align-items: center; font-size: 10.5px; color: var(--text-muted); }
 .tool-result-line .ok { color: var(--success); }
 .tool-result-line .err { color: var(--danger); }
+/* C6：失败卡片的下一步指引 + 重跑/改参数/跳过入口 */
+.tool-failure-actions { margin-top: 8px; border-top: 1px dashed var(--border-subtle); padding-top: 7px; }
+.tool-failure-guide { font-family: var(--font-ui); font-size: 10.5px; color: var(--text-secondary); line-height: 1.5; }
+.tool-failure-buttons { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .sql-block { position: relative; background: var(--code-bg); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 9px 10px; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary); }
 .sql-block .copy-btn { position: absolute; top: 5px; right: 5px; }
 .plan-card { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-app); padding: 8px 9px; }
