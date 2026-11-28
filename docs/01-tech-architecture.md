@@ -96,7 +96,7 @@ flowchart LR
 ```
 
 **要点**
-- Electron 不承载业务：启动时在本机 `127.0.0.1` 随机端口拉起 Bridge（同进程 import），注入一次性 token，再加载渲染层。开发/验证时 Bridge 可独立启动，用浏览器访问 Vite 页面。
+- Electron 不承载业务：启动时在本机随机端口拉起 Bridge（同进程 import），注入一次性 token，再加载渲染层。渲染层始终走 `http://127.0.0.1:<port>`。监听地址由 `apps/desktop/electron/bridge-lan.cjs` 在 spawn 前解析：默认 `127.0.0.1`，设置里的「局域网访问」开关把状态写进 userData（`bridge-lan.json`），下一次 spawn 传 `AIDB_HOST=0.0.0.0`；切换时以同一端口与同一 token 重启 Bridge，渲染层的同源请求与已交付令牌都不受影响。外部显式给出 `AIDB_HOST` 时以 env 为准，界面开关转为只读。开发/验证时 Bridge 可独立启动，用浏览器访问 Vite 页面。
 - Agent 的工具执行与普通查询共用同一执行器与安全策略，保证"AI 能做的 = 用户能做的"，反之亦然。
 - 元数据（连接、历史、会话、记忆、审计）只存在于 Bridge 侧 SQLite，多端天然一致。
 
@@ -163,7 +163,7 @@ Electron 打包配置集中在 `apps/desktop/electron-builder.yml`；Bridge 以 
 
 ## 6. 安全模型
 
-1. **网络**：Bridge 默认仅监听 `127.0.0.1`；远程模式需显式 `--host` + TLS（反向代理）或内网信任；所有请求需 Bearer token（桌面一次性 token，移动端配对后长期 token 可撤销）。
+1. **网络**：Bridge 默认仅监听 `127.0.0.1`；桌面端可在设置里开放局域网（监听 `0.0.0.0`，仅放宽可达性，鉴权与跨域白名单不变），远程模式需显式 `--host` + TLS（反向代理）或内网信任；所有请求需 Bearer token（桌面一次性 token，移动端配对后长期 token 可撤销）。
 2. **配对**：移动端扫描桌面显示的一次性 6 位码 + 二维码（内含 host/port），交换为设备 token；设备可在设置中吊销。
 3. **凭据**：连接密码、SSH 私钥和 API Key 由 Bridge 使用 AES-256-GCM 加密；主密钥保存在权限受限的 AiDB 数据目录，独立部署可通过 `AIDB_SECRET` 或 `AIDB_SECRET_FILE` 提供。移动端设备凭据使用 SecureStore。桌面会话 token 仅由 Electron 主进程经 IPC 注入渲染层内存。
 4. **SQL 安全**：静态分类（read/write/ddl/destructive）；`readonly` 模式仅允许 SELECT/EXPLAIN/SHOW/PRAGMA 白名单；自动追加 LIMIT；多语句默认拒绝执行（可配置）；超时（默认 30s）；标识符引用防注入（DDL 构造器）。

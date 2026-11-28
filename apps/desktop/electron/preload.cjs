@@ -54,6 +54,11 @@ contextBridge.exposeInMainWorld('aidbDesktop', {
     if (pendingOpen) callback(pendingOpen);
     return () => listeners.delete(callback);
   },
+  // 局域网访问：渲染层只读写模式与拿地址列表，绑定与重启 Bridge 由主进程执行。
+  bridgeLan: {
+    get: () => ipcRenderer.invoke('bridge:get-lan'),
+    set: (mode) => ipcRenderer.invoke('bridge:set-lan', { mode }),
+  },
   // 网关生命周期事件（{type:'fatal'|'recovered', message?}），渲染层据此提示崩溃/恢复。
   onGatewayEvent: (callback) => {
     gatewayListeners.add(callback);

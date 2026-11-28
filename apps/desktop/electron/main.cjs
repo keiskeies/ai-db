@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { backupBeforeUpgrade, markVersion } = require('./upgrade.cjs');
 const { installMenu, configureAboutPanel } = require('./menu.cjs');
+const bridgeLan = require('./bridge-lan.cjs');
 const updater = require('./updater.cjs');
 const sshKeyImport = require('./ssh-key-import.cjs');
 const { SshKeyImportError, addPrivateKeyDirectory } = sshKeyImport;
@@ -300,6 +301,73 @@ ipcMain.handle('ssh:import-private-key', async (event, payload) => {
   }
 });
 
+// Bridge 的监听范围：读取当前模式 / 切换模式。改绑定必须重启 Bridge，且它会放开本机网络，
+// 所以只接受主窗口的请求，并且只在界面确认后执行。
+ipcMain.handle('bridge:get-lan', async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'BRIDGE_LAN_UNAVAILABLE' };
+  }
+  const lan = bridgeLan.resolveBridgeHost(app.getPath('userData'), process.env.AIDB_HOST);
+  // env 指定的地址由部署方负责，而且可能是个外部域名：主进程不该为它发探测请求。
+  // 自己拉起的 Bridge 只会是回环或通配，用回环探活即可。换绑定期间（含 spawn 后尚未 listen
+  // 的几百毫秒）不报地址，否则界面会把一个还连不上的 0.0.0.0 当成已开放，用户照扫码必然失败。
+  const port = gatewayInfo?.port ?? null;
+  const up = lan.managed ? await bridgeListening(port) : true;
+  return {
+    ok: true,
+    up,
+    mode: lan.mode,
+    managed: lan.managed,
+    host: up ? lan.host : null,
+    port,
+    addresses: up ? bridgeLan.hostAddresses() : [],
+  };
+});
+
+ipcMain.handle('bridge:set-lan', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'BRIDGE_LAN_UNAVAILABLE' };
+  }
+  const mode = payload?.mode === bridgeLan.LAN ? bridgeLan.LAN : bridgeLan.LOOPBACK;
+  const userData = app.getPath('userData');
+  const current = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
+  if (!current.managed) return { ok: false, code: 'BRIDGE_LAN_MANAGED_BY_ENV' };
+  if (current.mode === mode) {
+    return { ok: true, mode, managed: current.managed, host: current.host, up: true, port: gatewayInfo?.port ?? null, addresses: bridgeLan.hostAddresses() };
+  }
+  const previous = gatewayInfo;
+  try {
+    bridgeLan.writeMode(userData, mode);
+  } catch {
+    return { ok: false, code: 'BRIDGE_LAN_PERSIST_FAILED' };
+  }
+  try {
+    await restartGatewayForBinding(previous);
+  } catch (err) {
+    // 重启失败不能留下「界面显示已开放、实际没监听」的状态：写回原模式再拉一次。
+    console.error('[desktop] bridge binding restart failed', err?.code ?? err);
+    bridgeLan.writeMode(userData, current.mode);
+    try {
+      await restartGatewayForBinding(gatewayInfo);
+    } catch {
+      /* 两轮都失败：交给既有的崩溃恢复与启动失败对话框处理。 */
+    }
+    return { ok: false, code: 'BRIDGE_LAN_RESTART_FAILED' };
+  }
+  // host/port 一起回给界面：监听地址只能由主进程定，界面自己猜会出现「说开着、地址还是回环」。
+  // up 恒为 true：能走到这里说明 restart 已探活通过，不带上它界面会一直停在「重启中」。
+  const next = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
+  return {
+    ok: true,
+    mode: next.mode,
+    managed: next.managed,
+    host: next.host,
+    up: true,
+    port: gatewayInfo?.port ?? null,
+    addresses: bridgeLan.hostAddresses(),
+  };
+});
+
 // 更新：检查 / 下载 / 安装都由主进程执行，进度通过 update:event 推给渲染层。
 // 通道判定（能不能自动装）在 updater.cjs 里按平台决定，渲染层只显示结果。
 ipcMain.handle('update:status', () => updater.status());
@@ -559,7 +627,15 @@ function captureCommand(command, args, timeoutMs = 5000) {
   });
 }
 
-async function findSystemNode() {
+// 一次应用运行期间 node 版本不会变，但每次拉起 Bridge 都要重新问一遍：崩溃恢复与换绑定
+// 重启会把 where + node -v 两次子进程再走一遍（Windows 上近 1s）。缓存查找结果，重启只做真正的工作。
+let systemNodeLookup = null;
+function findSystemNode() {
+  systemNodeLookup = systemNodeLookup ?? locateSystemNode().catch(() => undefined);
+  return systemNodeLookup;
+}
+
+async function locateSystemNode() {
   const configured = process.env.AIDB_NODE_BIN;
   const candidates = [];
   if (configured) candidates.push(configured);
@@ -630,7 +706,85 @@ async function attemptGatewayRestart() {
   }
 }
 
-async function startEmbeddedGateway() {
+/** 杀掉当前 Bridge 并等它真正退出：没退出就端口仍被占用，重绑必然 EADDRINUSE。 */
+function stopGatewayProcess(child, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.killed) return resolve();
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      done();
+    }, timeoutMs);
+    child.once('exit', done);
+    child.kill();
+  });
+}
+
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.once('error', () => resolve(false));
+    probe.listen(port, bridgeLan.LOOPBACK_HOST, () => {
+      probe.close(() => resolve(true));
+    });
+  });
+}
+
+/**
+ * 本机 Bridge 是否已在回答请求。不能拿占端口当探活：那样会抢走一个连接位，正在跑的查询可能被误伤。
+ * /api/health 免鉴权，用它做一次 1s 内的短探，只回答「现在能不能连」。
+ * 通配绑定在回环上同样可连，所以固定探 127.0.0.1。
+ */
+function bridgeListening(port) {
+  if (!Number.isInteger(port) || port < 1) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const req = http.get({ host: bridgeLan.LOOPBACK_HOST, port, path: '/api/health', timeout: 1000 }, (res) => {
+      res.resume();
+      resolve(true);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on('error', () => resolve(false));
+  });
+}
+
+async function waitForPortRelease(port, attempts = 20) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (await isPortFree(port)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+/**
+ * 换绑定范围只能重启 Bridge：监听地址是 spawn 时定死的。
+ * 端口与令牌沿用上一次，窗口 origin 与同源请求不受影响；代价是当前正在跑的
+ * Agent 回合会被打断（与崩溃恢复同一种打断），所以界面要先征得同意。
+ */
+async function restartGatewayForBinding(previous) {
+  if (previous && Number.isInteger(previous.port) && previous.port > 0) {
+    const child = gatewayProcess;
+    gatewayProcess = null;
+    gatewayInfo = null;
+    await stopGatewayProcess(child);
+    if (!(await waitForPortRelease(previous.port))) {
+      throw Object.assign(new Error(`端口 ${previous.port} 未能释放`), { code: 'PORT_NOT_RELEASED' });
+    }
+    return startEmbeddedGateway({ port: previous.port, token: previous.token });
+  }
+  return startEmbeddedGateway();
+}
+
+async function startEmbeddedGateway(keep = {}) {
   // macOS 关窗不退出应用，再激活时旧网关往往还活着：复用当前进程（端口/token 不变），
   // 杜绝重复 spawn 造成的孤儿进程。健康检查不过才杀掉重建。
   if (gatewayAlive() && gatewayInfo) {
@@ -644,8 +798,10 @@ async function startEmbeddedGateway() {
       stale.kill();
     }
   }
-  const port = await getFreePort();
-  const token = crypto.randomBytes(24).toString('hex');
+  // keep：切换局域网绑定这类「同一个我要用」的重启，沿用上次的端口与令牌。
+  // 端口不变，渲染层的同源请求与窗口 origin 守卫都不受影响；令牌不变，正在跑的会话不用重新握手。
+  const port = Number.isInteger(keep.port) && keep.port > 0 ? keep.port : await getFreePort();
+  const token = typeof keep.token === 'string' && keep.token ? keep.token : crypto.randomBytes(24).toString('hex');
   const gatewayEntry = app.isPackaged
     ? path.join(process.resourcesPath, 'gateway', 'index.js')
     : path.join(__dirname, '..', '..', 'gateway', 'dist', 'index.js');
@@ -658,6 +814,8 @@ async function startEmbeddedGateway() {
   // 有系统 Node（>=22.13）时优先用它启动 Bridge，否则回退到 Electron Node（达梦连接会给出明确提示）。
   const nodeBin = await findSystemNode();
   const userData = app.getPath('userData');
+  // 局域网开关决定 Bridge 绑到回环还是所有网卡；env 显式给了 AIDB_HOST 时以 env 为准。
+  const lan = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
   // 导入目录必须先存在且权限受控，网关启动时即可读取后续导入的私钥，无需重启。
   // Windows 同时复核旧版本已生成的 .key，避免升级后继续使用未显式加固的副本。
   const privateKeyDir = await ensurePrivateKeyDirectory(userData);
@@ -667,7 +825,7 @@ async function startEmbeddedGateway() {
     ...process.env,
     NODE_ENV: 'production',
     AIDB_HOME: userData,
-    AIDB_HOST: '127.0.0.1',
+    AIDB_HOST: lan.host,
     AIDB_PORT: String(port),
     AIDB_TOKEN: token,
     AIDB_STATIC_DIR: staticDir,

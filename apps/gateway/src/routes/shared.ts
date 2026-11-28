@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
 import type { NextFunction, Request, Response } from 'express';
 import { classifySql, engineMeta, engineUsesSchema, isSqlEngine, type ConnectionConfig } from '@aidb/core';
 import type { GatewayEvents } from '../events';
@@ -116,22 +117,43 @@ export function bearer(req: Request): string {
   return header.startsWith('Bearer ') ? header.slice(7) : '';
 }
 
+/** 通配绑定（0.0.0.0 / ::）意味着本机所有网卡都在监听，回环地址只是其中一种可能。 */
+export function isWildcardHost(host: string): boolean {
+  return host === '0.0.0.0' || host === '::' || host === '[::]';
+}
+
 export function localIp(): string {
-  const nets = require('node:os').networkInterfaces() as Record<string, Array<{ family: string; internal: boolean; address: string }> | undefined>;
+  return lanAddresses()[0] ?? '127.0.0.1';
+}
+
+/** 本机所有非回环 IPv4，按稳定顺序返回；多网卡（有线 + 无线）时手机自己挑能连通的那一个。 */
+export function lanAddresses(): string[] {
+  const nets = networkInterfaces() as Record<string, Array<{ family: string; internal: boolean; address: string }> | undefined>;
+  const out: string[] = [];
   for (const list of Object.values(nets)) {
     for (const net of list ?? []) {
-      if (net.family === 'IPv4' && !net.internal) return net.address;
+      if (net.family === 'IPv4' && !net.internal && !out.includes(net.address)) out.push(net.address);
     }
   }
-  return '127.0.0.1';
+  // networkInterfaces() 的顺序随网卡枚举变化，排序后二维码与界面提示不会莫名换地址。
+  return out.sort();
 }
 
 /**
  * 配对二维码与移动端提示要使用“客户端实际访问到的地址”。
  * 反代场景优先读取 Host / X-Forwarded-Proto；显式配置 AIDB_PUBLIC_URL 时以其为准。
+ * 通配绑定时不能照抄 Host：桌面端就是从 127.0.0.1 请求配对的，那样生成的二维码
+ * 手机照样连不上——这正是「局域网开着却只给回环地址」的由来。
  */
 export function pairingOrigin(req: Request, config: GatewayConfig): { url: string; host: string; port: number } {
-  const fallbackHost = config.host === '0.0.0.0' || config.host === '::' ? localIp() : config.host;
+  if (isWildcardHost(config.host) && !config.publicUrl) {
+    const host = lanAddresses()[0];
+    if (host) {
+      const port = Number(req.socket.localPort) || config.port;
+      return { url: `http://${host}:${port}`, host, port };
+    }
+  }
+  const fallbackHost = isWildcardHost(config.host) ? localIp() : config.host;
   const publicHost = req.get('x-forwarded-host') ?? req.get('host') ?? `${fallbackHost}:${config.port}`;
   const raw = config.publicUrl ?? `${req.protocol}://${publicHost}`;
   const parsed = new URL(raw);

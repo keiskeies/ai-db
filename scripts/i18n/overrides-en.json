@@ -757,5 +757,22 @@
   "目标步骤只渲染不执行": "Sink steps render the SQL / body without executing",
   "删除参数": "Remove parameter",
   "加参数": "Add parameter",
-  "参数": "Parameters"
+  "参数": "Parameters",
+  "局域网访问": "LAN access",
+  "已开放局域网": "LAN open",
+  "仅本机": "This device only",
+  "开放局域网": "Open to LAN",
+  "开放局域网访问？": "Open access to the LAN?",
+  "Bridge 将监听本机所有网卡（0.0.0.0），同网段的设备都能访问它。访问仍需配对码换取的设备令牌，但暴露面确实变大了；请仅在可信网络下开启。切换会重启 Bridge，正在执行的 Agent 回合会中断。": "Bridge will listen on every network interface (0.0.0.0), so any device on this segment can reach it. Access still requires a device token exchanged with a pairing code, but the exposure is real — enable it only on trusted networks. Switching restarts Bridge and interrupts the running Agent turn.",
+  "切换失败": "Switch failed",
+  "Bridge 未能按新地址重启，已回到原来的监听范围。": "Bridge could not restart on the new address and reverted to its previous binding.",
+  "由 AIDB_HOST 指定": "Set by AIDB_HOST",
+  "复制地址": "Copy address",
+  "本机没有检测到局域网 IPv4 地址：Bridge 已在所有网卡监听，但界面无法给出可分享地址。": "No LAN IPv4 address was detected on this machine: Bridge listens on every interface, but there is no shareable address to show.",
+  "手机与本机连同一个网络，在「扫码配对」里填上面任意一个地址；移动端「发现附近」现在也能自动找到本机（局域网发现只在非回环绑定时广播）。": "Connect the phone to the same network and enter any address above in Scan to pair; Discover nearby in the mobile app can now find this machine automatically (LAN discovery only broadcasts on a non-loopback bind).",
+  "当前只监听 127.0.0.1，手机与同网段设备都连不上。开放局域网后 Bridge 会监听 0.0.0.0 并给出可用地址；切换需要重启 Bridge。": "Bridge currently listens on 127.0.0.1 only, so the phone and other devices on this segment cannot connect. Opening the LAN makes it listen on 0.0.0.0 and shows usable addresses; switching restarts Bridge.",
+  "当前是回环地址，手机无法访问：打开上方「局域网访问」后重新生成二维码；或通过 AIDB_PUBLIC_URL / 反向代理打开桌面端。": "This is a loopback address, so the phone cannot reach it: turn on LAN access above and regenerate the QR code, or open the desktop app behind AIDB_PUBLIC_URL / a reverse proxy.",
+  "监听地址由环境变量 AIDB_HOST 指定（当前 {0}），此处不可修改。": "The bind address comes from the AIDB_HOST environment variable (currently {0}) and cannot be changed here.",
+  "Bridge 重启中…": "Restarting Bridge...",
+  "Bridge 正在按新的监听范围重启，稍候即可用手机连接。": "Bridge is restarting on its new binding; the phone can connect in a moment."
 }

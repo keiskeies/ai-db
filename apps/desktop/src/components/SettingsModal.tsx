@@ -41,6 +41,7 @@ import {
   withoutModelProfile,
 } from '@aidb/core';
 import { api, TOKEN } from '../lib/api';import { formatBytes, formatRelative } from '../lib/format';
+import { desktopBridge, type BridgeBindMode, type BridgeLanInfo } from '../lib/desktop';
 import { useApp, type SettingsTab } from '../store';
 import { LOCALES } from '../i18n';
 import { Option, RiskBadge, SecretInput, Select } from './ui';
@@ -1018,11 +1019,12 @@ export function SettingsModal() {
                     <Network size={14} style={{ color: 'var(--accent)' }} />
                     <span className="mono" style={{ fontSize: 11.5 }}>{location.origin}</span>
                     <div className="spacer" />
-                    <span className="badge read">{tr("本地")}</span>
+                    {!desktopBridge?.bridgeLan ? <span className="badge read">{tr("本地")}</span> : null}
                   </div>
                   <p className="hint" style={{ marginTop: 8 }}>
                     {tr(" Bridge 承载数据库驱动、Agent 运行时与元数据。桌面端内置；移动端通过配对访问，会话与记忆跨端同步。 ")}</p>
                 </div>
+                <BridgeAccessCard />
                 <div className="setting-card">
                   <div className="row">
                     <KeyRound size={14} />
@@ -1056,7 +1058,7 @@ export function SettingsModal() {
                         >
                           {tr(" 复制 App 深链（aidb://pair） ")}</button>
                         {/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/.test(pairing.url ?? '') ? (
-                          <p className="hint" style={{ color: 'var(--warning)' }}>{tr("当前是回环地址，手机无法访问；请改用局域网地址，或通过 AIDB_PUBLIC_URL / 反向代理打开桌面端后再生成二维码。")}</p>
+                          <p className="hint" style={{ color: 'var(--warning)' }}>{desktopBridge?.bridgeLan ? tr("当前是回环地址，手机无法访问：打开上方「局域网访问」后重新生成二维码；或通过 AIDB_PUBLIC_URL / 反向代理打开桌面端。") : tr("当前是回环地址，手机无法访问；请改用局域网地址，或通过 AIDB_PUBLIC_URL / 反向代理打开桌面端后再生成二维码。")}</p>
                         ) : null}
                       </div>
                     </div>
@@ -1232,6 +1234,104 @@ export function SettingsModal() {
           ) : null}
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Bridge 监听范围：默认只绑回环，手机连不上。打开局域网等于把 Bridge 暴露给同网段，
+ * 所以开关放在桌面端而不是 Bridge 界面里——绑定地址是 spawn 时定死的，改它必须由
+ * 主进程重启 Bridge（见 electron/bridge-lan.cjs）。env 给了 AIDB_HOST 时界面只读。
+ */
+function BridgeAccessCard() {
+  const notify = useApp((s) => s.notify);
+  const pairing = useApp((s) => s.pairing);
+  const startPairing = useApp((s) => s.startPairing);
+  const bridgeLan = desktopBridge?.bridgeLan;
+  const [info, setInfo] = useState<BridgeLanInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    void bridgeLan?.get().then(setInfo);
+  }, [bridgeLan]);
+
+  if (!bridgeLan) return null;
+
+  // 状态取主进程报的实际监听情况：换绑定期间 Bridge 还没在新地址上监听，不能提前宣称已开放。
+  const lan = info?.host === '0.0.0.0' || info?.host === '::';
+  const pending = info !== null && info.up === false;
+  const port = info?.port ?? null;
+  const urls = (info?.addresses ?? []).map((ip) => `http://${ip}:${port}`);
+
+  const toggle = async (next: BridgeBindMode) => {
+    if (next === 'lan') {
+      const ok = await askConfirm({
+        message: tr("开放局域网访问？"),
+        detail: tr("Bridge 将监听本机所有网卡（0.0.0.0），同网段的设备都能访问它。访问仍需配对码换取的设备令牌，但暴露面确实变大了；请仅在可信网络下开启。切换会重启 Bridge，正在执行的 Agent 回合会中断。"),
+        confirmLabel: tr("开放局域网"),
+      });
+      if (!ok) return;
+    }
+    setBusy(true);
+    // 主进程要停旧 Bridge、按新地址重拉并等健康，期间界面先显示「重启中」，别停留在旧徽标上。
+    setInfo((prev) => (prev ? { ...prev, up: false, host: null, addresses: [] } : prev));
+    const result = await bridgeLan.set(next);
+    setBusy(false);
+    if (!result.ok) {
+      setInfo(await bridgeLan.get());
+      notify('error', tr("切换失败"), result.code === 'BRIDGE_LAN_RESTART_FAILED' ? tr("Bridge 未能按新地址重启，已回到原来的监听范围。") : String(result.code ?? ''));
+      return;
+    }
+    setInfo((prev) => (prev ? { ...prev, ...result } : result));
+    // 旧配对码里写的是旧地址，换绑定后要重新出一张二维码。
+    if (pairing) void startPairing();
+  };
+
+  return (
+    <div className="setting-card" data-testid="bridge-lan-card">
+      <div className="row">
+        <strong style={{ fontSize: 12 }}>{tr("局域网访问")}</strong>
+        <div className="spacer" />
+        <span className={lan ? 'badge write' : 'badge read'}>{pending ? tr("Bridge 重启中…") : lan ? tr("已开放局域网") : tr("仅本机")}</span>
+        {info?.managed === false ? (
+          <span className="badge read">{tr("由 AIDB_HOST 指定")}</span>
+        ) : (
+          <button
+            className="btn small"
+            data-testid="bridge-lan-toggle"
+            disabled={busy || !info || pending}
+            onClick={() => void toggle(lan ? 'loopback' : 'lan')}
+          >
+            {busy ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />} {lan ? tr("仅本机") : tr("开放局域网")}
+          </button>
+        )}
+      </div>
+      {pending ? (
+        <p className="hint" style={{ marginTop: 8 }}>{tr("Bridge 正在按新的监听范围重启，稍候即可用手机连接。")}</p>
+      ) : lan ? (
+        <>
+          {urls.length ? (
+            <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {urls.map((url) => (
+                <div key={url} className="row gap-6">
+                  <span className="mono" style={{ fontSize: 11.5 }}>{url}</span>
+                  <button className="icon-btn" title={tr("复制地址")} onClick={() => void navigator.clipboard.writeText(url)}>
+                    <ShieldCheck size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="hint" style={{ color: 'var(--warning)' }}>{tr("本机没有检测到局域网 IPv4 地址：Bridge 已在所有网卡监听，但界面无法给出可分享地址。")}</p>
+          )}
+          <p className="hint" style={{ marginTop: 6 }}>{tr("手机与本机连同一个网络，在「扫码配对」里填上面任意一个地址；移动端「发现附近」现在也能自动找到本机（局域网发现只在非回环绑定时广播）。")}</p>
+        </>
+      ) : (
+        <p className="hint" style={{ marginTop: 8 }}>{tr("当前只监听 127.0.0.1，手机与同网段设备都连不上。开放局域网后 Bridge 会监听 0.0.0.0 并给出可用地址；切换需要重启 Bridge。")}</p>
+      )}
+      {info?.managed === false ? (
+        <p className="hint">{tr("监听地址由环境变量 AIDB_HOST 指定（当前 {0}），此处不可修改。", { 0: info.host ?? '' })}</p>
+      ) : null}
     </div>
   );
 }

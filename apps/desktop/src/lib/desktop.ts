@@ -122,6 +122,24 @@ export interface DesktopUpdaterBridge {
   onEvent: (callback: (event: UpdateEvent) => void) => () => void;
 }
 
+/** Bridge 监听范围：loopback 只监听 127.0.0.1，lan 监听所有网卡（手机才能连）。 */
+export type BridgeBindMode = 'lan' | 'loopback';
+
+export interface BridgeLanInfo {
+  ok: boolean;
+  /** false = Bridge 正在重启（换绑定期间），此时没有监听地址可展示。 */
+  up?: boolean;
+  mode?: BridgeBindMode;
+  /** false = AIDB_HOST 由外部环境指定，界面只显示不改。 */
+  managed?: boolean;
+  host?: string | null;
+  /** 当前 Bridge 监听端口（重启前后不变）；尚未启动时为 null。 */
+  port?: number | null;
+  /** 本机局域网 IPv4，供界面展示与复制。 */
+  addresses?: string[];
+  code?: string;
+}
+
 export interface DesktopBridge {
   platform: string;
   createTableShortcut: (payload: TableShortcutPayload & { ui?: DesktopDialogUi }) => Promise<{ ok: boolean; path?: string; error?: string }>;
@@ -130,6 +148,10 @@ export interface DesktopBridge {
   importSshPrivateKey?: (ui: SshPrivateKeyImportDialogUi) => Promise<SshPrivateKeyImportResult>;
   setApplicationMenu?: (spec: AppMenuItem[]) => Promise<boolean>;
   onMenuCommand?: (callback: (id: string) => void) => () => void;
+  bridgeLan?: {
+    get: () => Promise<BridgeLanInfo>;
+    set: (mode: BridgeBindMode) => Promise<BridgeLanInfo>;
+  };
   updater?: DesktopUpdaterBridge;
   onOpenTable: (callback: (payload: OpenTablePayload) => void) => () => void;
 }

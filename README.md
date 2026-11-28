@@ -159,7 +159,7 @@ npm --workspace apps/mobile run android  # Local Android project
 
 Mobile pairing: on desktop, go to **Settings → Bridge → Pair a mobile device** to generate a QR code and a 6-digit pairing code. Scan the code, enter the pairing code, or connect through the `aidb://pair` deep link / same-network discovery. Once paired, both ends share connections, sessions, memory, and model settings.
 
-> The Bridge binds to `127.0.0.1` by default. For public or reverse-proxy deployments, set `AIDB_PUBLIC_URL=https://db.example.com` and read the [security model](#security-model).
+> The Bridge binds to `127.0.0.1` by default. To pair a phone on the same network, turn on **Settings → Bridge → LAN access**: the Bridge restarts on `0.0.0.0`, the panel lists this machine's LAN addresses and regenerates the QR code, and the phone can scan or auto-discover it. The toggle persists in app data; switching it back restores loopback-only. Opening the LAN only widens network reachability — requests still need a device token from pairing. For public or reverse-proxy deployments, set `AIDB_PUBLIC_URL=https://db.example.com` (or pin the bind address with `AIDB_HOST`, which makes the toggle read-only) and read the [security model](#security-model).
 
 ## AI Agent
 
@@ -252,7 +252,7 @@ Model configuration is **provider-centric**, not model-centric:
 
 ### Execution guardrails
 
-- The Bridge binds to `127.0.0.1` by default; mobile pairing issues revocable device tokens.
+- The Bridge binds to `127.0.0.1` by default (LAN access can be enabled in Settings); mobile pairing issues revocable device tokens.
 - Static SQL risk classification, automatic LIMIT, multi-statement statements disabled by default, and read-only enforcement.
 - Automatic backup before destructive operations (configurable); every operation and approval is written to the audit log.
 - The Agent and manual operations share the same executor and policy layer; there is no bypass.
@@ -686,7 +686,7 @@ docker run -p 8787:8787 -v aidb-data:/data \
 
 AiDB builds security into the Agent rather than patching it afterward. Read-only mode, approvals, backups, and audit are hard executor boundaries, not prompt-level suggestions.
 
-- **Network boundary**: the Bridge binds to `127.0.0.1` by default; mobile exchanges a 6-digit pairing code for a revocable device token; `/pair/claim` is rate-limited by source.
+- **Network boundary**: the Bridge binds to `127.0.0.1` by default; mobile exchanges a 6-digit pairing code for a revocable device token; `/pair/claim` is rate-limited by source. The LAN access toggle in Settings only widens reachability (binding `0.0.0.0`) — unauthorized requests still get 401, and the CORS/WebSocket origin allowlist is not relaxed by it.
 - **Credentials**: connection passwords, SSH private keys, model keys, webhooks, and MCP environment variables use AES-256-GCM; a standalone Bridge derives its key from `AIDB_SECRET`.
 - **Database boundary**: read-only connections are enforced server-side; SQL is statically classified; auto-LIMIT applies; multi-statement requests are denied by default; destructive operations in production require approval.
 - **Agent boundary**: no shell; filesystem restricted by directory allowlists; network limited to model APIs / search backends / web MCP; every tool call passes through the policy layer.
