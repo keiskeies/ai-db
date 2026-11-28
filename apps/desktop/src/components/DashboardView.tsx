@@ -439,6 +439,8 @@ export function DashboardView({ tab }: { tab: DashboardTab }) {
           source: input.source,
         });
         setCards(response.cards);
+        // A2 引导第 3 步：把结果存成卡片/仪表板即算「把结果保存下来」。
+        useApp.getState().completeOnboardingStep(3);
         return response.card;
       } catch (err: any) {
         notify('error', tr("卡片保存失败"), err?.message);

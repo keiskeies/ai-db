@@ -4,6 +4,7 @@ import { useApp } from '../store';
 import { PaneSplitter } from './PaneSplitter';
 import { PANE } from '../lib/layout';
 import { Welcome } from './Welcome';
+import { OnboardingStrip } from './OnboardingStrip';
 import { t as tr } from '../i18n';
 
 // 每种页签一个异步块：查询编辑器（CodeMirror ~440KB）和数据/图表视图只在切到该页签时取。
@@ -99,6 +100,7 @@ export function Workspace({
           </button>
           <div className="tab-spacer" />
         </div>
+        <OnboardingStrip />
         <Suspense fallback={<ViewFallback fill />}>
           {active?.kind === 'welcome' || !active ? <Welcome /> : null}
           {active?.kind === 'data' ? <DataView tab={active} /> : null}

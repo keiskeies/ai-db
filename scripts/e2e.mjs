@@ -595,6 +595,29 @@ await page.reload({ waitUntil: 'domcontentloaded' });
 await page.waitForSelector('[data-testid="app-root"]', { timeout: 30000 });
 await page.waitForTimeout(900);
 
+// A2 首次运行 3 步引导：全新 profile 下自动展开三步清单，可一键关闭；关闭后不再自动出现。
+await page.waitForSelector('[data-testid="onboarding-strip"]', { timeout: 10000 });
+const onboardingText = (await page.locator('[data-testid="onboarding-strip"]').innerText()).replace(/\s+/g, ' ');
+check('A2 引导条首次出现并列出 3 步',
+  onboardingText.includes('连接一个数据库') && onboardingText.includes('看到 SQL 与结果') && onboardingText.includes('存成图表'),
+  onboardingText.slice(0, 80));
+check('A2 引导条不遮挡首页主输入框',
+  (await page.locator('[data-testid="home-ask-input"]').isVisible().catch(() => false)) === true);
+await page.click('[data-testid="onboarding-dismiss"]');
+check('A2 一键关闭引导条', (await page.locator('[data-testid="onboarding-strip"]').count()) === 0);
+await page.reload({ waitUntil: 'domcontentloaded' });
+await page.waitForSelector('[data-testid="app-root"]', { timeout: 30000 });
+await page.waitForTimeout(900);
+check('A2 关闭后刷新不再自动出现', (await page.locator('[data-testid="onboarding-strip"]').count()) === 0);
+// 重放入口：设置 → 关于里可再拉出引导条。
+await page.click('[data-testid="open-settings"]');
+await page.click('[data-testid="settings-tab-about"]');
+await page.waitForSelector('[data-testid="onboarding-replay"]', { timeout: 10000 });
+await page.click('[data-testid="onboarding-replay"]');
+await page.waitForSelector('[data-testid="onboarding-strip"]', { timeout: 10000 });
+check('A2 设置里可重放引导', (await page.locator('[data-testid="onboarding-strip"]').count()) === 1);
+await page.screenshot({ path: join(shots, 'desktop-onboarding.png') });
+
 // A1 首屏收敛：单一主输入框（问这个库 / 粘 SQL）+ 次级文字链，右栏在首页不重复建议
 await page.waitForSelector('[data-testid="home-ask-input"]', { timeout: 15000 });
 check('A1 首页有单一主输入框', (await page.locator('[data-testid="home-ask-input"]').count()) === 1);

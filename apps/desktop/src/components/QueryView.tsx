@@ -613,6 +613,8 @@ export function QueryView({ tab }: { tab: QueryTab }) {
         pinned: true,
         source: 'manual',
       });
+      // A2 引导第 3 步：把图表钉进仪表板即算「把结果保存下来」。
+      useApp.getState().completeOnboardingStep(3);
       notify('success', tr("已钉到仪表板"), tr("{0} · 打开仪表板会重新执行这条查询", [chartSpec.title]));
     } catch (err: any) {
       notify('error', tr("加入仪表板失败"), err?.message);

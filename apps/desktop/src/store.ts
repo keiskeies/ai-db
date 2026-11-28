@@ -165,6 +165,8 @@ interface UiPrefs {
   expandedSchemas?: Record<string, boolean>;
   /** 数据页签的筛选草稿：切标签/重启后保留输入中的 WHERE（与排序/分页持久化一致） */
   filterStates?: Record<string, { draft: string; applied: string }>;
+  /** 首次运行 3 步引导（docs/28 A2）：只落本地，不上服务端；dismissed 一键关闭，completed 记录已完成的步骤 */
+  onboarding?: { dismissed?: boolean; completed?: number[] };
 }
 
 function readUiPrefs(): UiPrefs {
@@ -173,6 +175,14 @@ function readUiPrefs(): UiPrefs {
   } catch {
     return {};
   }
+}
+
+/** 首次运行引导在什么状态下该自动展开：没被手动关闭、且三步没全完成。 */
+function onboardingShouldAutoOpen(): boolean {
+  const prefs = readUiPrefs();
+  if (prefs.onboarding?.dismissed) return false;
+  const done = prefs.onboarding?.completed ?? [];
+  return ![1, 2, 3].every((n) => done.includes(n));
 }
 
 function saveUiPrefs(patch: UiPrefs): void {
@@ -224,6 +234,14 @@ interface AppStore {
   /** 数据页签筛选草稿（draft/applied）的持久化，切回标签页时恢复 */
   filterStates: Record<string, { draft: string; applied: string }>;
   setFilterState: (key: string, state: { draft: string; applied: string }) => void;
+  /** 首次运行 3 步引导（docs/28 A2）：1 连接 2 提问 3 存产物；本地持久化，可重放 */
+  onboardingDismissed: boolean;
+  onboardingCompleted: number[];
+  onboardingOpen: boolean;
+  dismissOnboarding: () => void;
+  replayOnboarding: () => void;
+  /** 标记某一步已完成（1/2/3），由 store 内部与产物保存处调用 */
+  completeOnboardingStep: (step: number) => void;
   contextMenu?: ContextMenuState;
   agentSessionId?: string;
   agentSessionMeta?: AgentSessionMeta;
@@ -643,6 +661,9 @@ export const useApp = create<AppStore>((set, get) => ({
   dashboardRange: readUiPrefs().dashboardRange ?? {},
   collapsedGroups: readUiPrefs().collapsedGroups ?? [],
   filterStates: readUiPrefs().filterStates ?? {},
+  onboardingDismissed: readUiPrefs().onboarding?.dismissed ?? false,
+  onboardingCompleted: readUiPrefs().onboarding?.completed ?? [],
+  onboardingOpen: onboardingShouldAutoOpen(),
   agentWidth: readUiPrefs().agentWidth ?? 384,
   agentMessages: [],
   agentFollowUps: [],
@@ -740,6 +761,8 @@ export const useApp = create<AppStore>((set, get) => ({
           homeDatabase: prefs.homeDatabaseByConnection?.[target.id] ?? '',
         });
         await get().loadSchema(target.id);
+        // A2：重启时用户已有连接（哪怕是示例库），第 1 步直接判完成，不逼着重复建。
+        get().completeOnboardingStep(1);
       }
 
       if (!schemaEventsStop) {
@@ -1180,6 +1203,8 @@ export const useApp = create<AppStore>((set, get) => ({
       });
       saveUiPrefs({ expandedConnections });
       get().notify('success', get().t('saved'));
+      // A2 引导第 1 步：建好/存好一条连接就算「连接一个数据库」，示例库同理。
+      get().completeOnboardingStep(1);
       void get().loadSchema(result.connection.id).then(() => {
         // 只对新建连接打开一次它的默认库，方便看到表；已有连接仍尊重用户手动展开/收起
         const database = creating ? result.connection.database : undefined;
@@ -1240,6 +1265,25 @@ export const useApp = create<AppStore>((set, get) => ({
     const next = { ...get().filterStates, [key]: state };
     set({ filterStates: next });
     saveUiPrefs({ filterStates: next });
+  },
+  // 首次运行引导（docs/28 A2）：只落本地 UiPrefs，不上服务端。
+  // completeOnboardingStep 是幂等的：同一步已记过就不再写；三步全齐时自动折叠，
+  // 之后仅在「帮助」里可重放，不再打扰首屏。
+  completeOnboardingStep: (step) => {
+    const completed = get().onboardingCompleted;
+    if (completed.includes(step)) return;
+    const next = [...completed, step].sort((a, b) => a - b);
+    set({ onboardingCompleted: next });
+    saveUiPrefs({ onboarding: { ...readUiPrefs().onboarding, completed: next } });
+    if ([1, 2, 3].every((n) => next.includes(n))) set({ onboardingOpen: false });
+  },
+  dismissOnboarding: () => {
+    set({ onboardingDismissed: true, onboardingOpen: false });
+    saveUiPrefs({ onboarding: { ...readUiPrefs().onboarding, dismissed: true } });
+  },
+  replayOnboarding: () => {
+    // 重放是「再看一遍」，不是清空完成态；关闭仍走 dismissOnboarding。
+    set({ onboardingOpen: true });
   },
   setCollapsedGroups: (groups) => {
     set({ collapsedGroups: groups });
@@ -1742,6 +1786,8 @@ export const useApp = create<AppStore>((set, get) => ({
               const remaining = startedAt ? Math.max(0, TURN_SETTLE_GRACE_MS - (Date.now() - startedAt)) : 0;
               if (remaining) await new Promise((resolve) => setTimeout(resolve, remaining));
               if (ownsLive(turn)) set({ agentSessionMeta: detail.session, agentMessages: detail.messages, live: undefined });
+              // A2 引导第 2 步：一个 Agent 回合真正跑完（非 abort、非 error）就算「问了并看到结果」。
+              get().completeOnboardingStep(2);
             }
           }
         } catch {

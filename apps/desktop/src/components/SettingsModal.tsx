@@ -1198,6 +1198,13 @@ export function SettingsModal() {
                 </div>
                 <UpdateCard />
                 <TelemetryCard />
+                <div className="settings-section" data-testid="settings-onboarding">
+                  <h3>{tr(" 首次使用引导 ")}</h3>
+                  <p className="desc">{tr(" 三步跑通：连接 → 提问 → 存产物。可随时重放；关闭后不再自动出现。 ")}</p>
+                  <button className="btn small" onClick={() => { useApp.getState().replayOnboarding(); setOpen(false); }} data-testid="onboarding-replay">
+                    {tr(" 重放引导 ")}
+                  </button>
+                </div>
                 <InstallGuide />
                 <p className="desc">
                   {tr(" 五端覆盖：Windows / macOS / Linux（Electron）与 Android / iOS（Expo React Native）。Agent 运行时、数据库驱动与元数据位于 Bridge； 桌面与移动端共享同一协议、会话与四层记忆。 ")}</p>
