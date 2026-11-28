@@ -345,3 +345,30 @@
 .capability-constraints ul { margin: 3px 0 0; padding-left: 18px; }
 .capability-constraints li { line-height: 1.6; }
 .capability-foot { padding: 8px 12px; border-top: 1px solid var(--border-subtle); font-size: 10px; }
+
+/* ---------- 工具箱 → 业务上下文 → 准确率（docs/28 C4） ---------- */
+.bench-panel { display: flex; flex-direction: column; min-height: 0; flex: 1; padding: 8px 12px 0; gap: 8px; }
+.bench-panel .tool-scroll { overflow: auto; }
+.bench-tip { font-size: 10.5px; }
+.bench-editor { display: flex; flex-direction: column; gap: 6px; }
+.bench-json { font-family: var(--font-mono); font-size: 10.5px; resize: vertical; }
+.bench-sql { font-family: var(--font-mono); font-size: 10.5px; }
+.bench-add { display: flex; flex-direction: column; gap: 6px; }
+.bench-scroll { max-height: 34vh; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+.bench-q-text { font-size: 11px; line-height: 1.45; }
+.bench-q-id { font-size: 9.5px; font-family: var(--font-mono); }
+.bench-sql-cell { display: block; width: 100%; text-align: left; font-family: var(--font-mono); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bench-chip { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; margin-right: 4px; border-radius: 999px; font-size: 9.5px; background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
+.bench-chip.ok { color: var(--success); background: var(--success-soft); border-color: transparent; }
+.bench-chip.danger { color: var(--danger); background: var(--danger-soft); border-color: transparent; }
+.bench-stale td { background: var(--danger-soft); }
+.bench-warn { padding: 6px 8px; border-radius: var(--radius-sm); background: var(--warning-soft); color: var(--warning); font-size: 11px; }
+.bench-report, .bench-history { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-elevated); }
+.bench-rate-row { display: flex; align-items: center; gap: 8px; font-size: 11px; }
+.bench-rate-bar { flex: 1; height: 6px; border-radius: 999px; background: var(--bg-hover); overflow: hidden; }
+.bench-rate-fill { height: 100%; background: var(--accent); transition: width .2s ease; }
+.bench-kinds { display: flex; flex-wrap: wrap; gap: 4px; }
+.bench-detail { display: flex; flex-direction: column; gap: 4px; }
+.bench-reason { font-size: 10.5px; color: var(--text-secondary); }
+.bench-error { color: var(--danger); }
+.bench-empty-ok { font-size: 11px; color: var(--success); }

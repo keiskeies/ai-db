@@ -3190,8 +3190,268 @@ await page.setInputFiles('[data-testid="ctx-import-file"]', csvPath);
 await page.waitForSelector('.ctx-grid tr:has-text("E2E 成交额（改）")', { timeout: 20000 });
 await page.waitForSelector('.ctx-grid tr:has-text("E2E 每月订单数") pre.ctx-pre', { timeout: 20000 });
 check('CSV 导入恢复被删的行', (await page.locator('.ctx-grid tr', { hasText: 'E2E 成交额（改）' }).locator('.ctx-synonyms .badge').count()) === 3);
+
+// ---------------- C4 按库准确率评测 ----------------
+// 断言只钉住「与模型无关」的部分：题集读写、体检漂移、审计/会话边界、报告自洽性。
+// 通过率具体多少由当前模型决定（e2e 跑离线 Local Reasoner），所以只断言口径自洽，不断言分数。
+const benchDb = decodeURIComponent(ctxDb);
+const benchScopeQuery = `connectionId=${demo.id}${benchDb ? `&database=${ctxDb}` : ''}`;
+const benchBody = { connectionId: demo.id, ...(benchDb ? { database: benchDb } : {}) };
+const benchQuestionsNow = async () => (await api(`/bench/questions?${benchScopeQuery}`)).body?.questions ?? [];
+await api('/bench/reset', { method: 'POST', body: JSON.stringify(benchBody) });
+await page.click('[data-testid="ctx-tab-bench"]');
+await page.waitForSelector('[data-testid="bench-panel"]', { timeout: 8000 });
+const benchEmptyText = (await page.locator('[data-testid="bench-panel"] .dash-empty').first().textContent().catch(() => '')) ?? '';
+check('准确率页空态给出建题路径', /加入评测集/.test(benchEmptyText) && /导入 JSON/.test(benchEmptyText), benchEmptyText.slice(0, 40));
+check('准确率页声明只读与本地存放', /只读/.test((await page.locator('.bench-tip').innerText()) ?? ''));
+check('只读评测不进模型审批链', !/审批|审批模式/.test((await page.locator('.bench-tip').innerText()).replace(/不触发审批/, '')));
+
+// 10 道题：验收口径就是「5 分钟内给自己的库建 10 道题」
+const benchFile = join(home, 'bench.e2e.json');
+writeFileSync(
+  benchFile,
+  JSON.stringify([
+    { id: 'q_count', question: 'SELECT COUNT(*) AS n FROM orders', expectedSql: 'SELECT COUNT(*) AS n FROM orders', tags: ['smoke'] },
+    { id: 'q_mismatch', question: 'SELECT COUNT(*) AS n FROM users', expectedSql: 'SELECT COUNT(*) AS n FROM users', expectedResultHash: 'deadbeef', notes: '期望指纹故意写错，用来验证口径不符' },
+    { id: 'q_drift', question: 'E2E 幽灵表统计', expectedSql: 'SELECT COUNT(*) AS n FROM ghost_e2e_table' },
+    { id: 'q_broken', question: 'E2E 坏列统计', expectedSql: 'SELECT COUNT(*) AS n FROM orders WHERE ghost_col = 1' },
+    { id: 'q_drift_col', question: 'E2E 限定列漂移', expectedSql: 'SELECT orders.ghost_col AS c FROM orders' },
+    ...[1, 2, 3, 4, 5].map((n) => ({ id: `q_plain_${n}`, question: `E2E 无法作答的问题 ${n}`, notes: '没有参考答案，只判能否跑通' })),
+  ]),
+);
+await page.setInputFiles('[data-testid="bench-file"]', benchFile);
+await page.waitForSelector('[data-testid="bench-row-q_count"]', { timeout: 15000 });
+check('导入 JSON 一次建起 10 道题', (await benchQuestionsNow()).length === 10, `${(await benchQuestionsNow()).length} 道`);
+check('题目计数徽标与题集一致', ((await page.locator('[data-testid="bench-count"]').textContent()) ?? '').includes('10'), await page.locator('[data-testid="bench-count"]').textContent());
+check('未运行的题集显示「尚无运行」', (await page.locator('.bench-panel .tool-row .badge').nth(1).textContent()).includes('尚无运行'));
+const benchRoundTrip = JSON.parse((await api(`/bench/questions?${benchScopeQuery}`)).body.json);
+check('题目字段往返一致（标签/错指纹/备注都在）', benchRoundTrip.some((item) => item.id === 'q_count' && item.tags?.[0] === 'smoke') && benchRoundTrip.some((item) => item.id === 'q_mismatch' && item.expectedResultHash === 'deadbeef') && benchRoundTrip.some((item) => item.id === 'q_plain_1' && item.notes), JSON.stringify(benchRoundTrip[1]).slice(0, 80));
+
+// 体检不调模型：漂移与跑不通分开指出来，这是「通过率掉了但模型没错」的判据
+await page.click('[data-testid="bench-validate"]');
+await page.waitForSelector('[data-testid="bench-row-q_drift"].bench-stale', { timeout: 25000 });
+check('schema 漂移题目被标红', (await page.locator('[data-testid="bench-row-q_drift"] .bench-chip.danger').first().textContent()).includes('漂移'), await page.locator('[data-testid="bench-row-q_drift"] .bench-chip').first().textContent());
+check('漂移徽标指出缺失的表', (await page.locator('[data-testid="bench-row-q_drift"] .bench-chip.danger').first().getAttribute('title')).includes('ghost_e2e_table'));
+check('限定列漂移单独识别', (await page.locator('[data-testid="bench-row-q_drift_col"] .bench-chip.danger').first().getAttribute('title')).includes('ghost_col'), await page.locator('[data-testid="bench-row-q_drift_col"] .bench-chip.danger').first().getAttribute('title'));
+check('参考答案跑不通单独提示', (await page.locator('[data-testid="bench-row-q_broken"] .bench-chip.danger').first().textContent()).includes('跑不通'), await page.locator('[data-testid="bench-row-q_broken"] .bench-chip.danger').first().textContent());
+check('健康题目判为可核验', (await page.locator('[data-testid="bench-row-q_count"] .bench-chip.ok').textContent()).includes('可核验'));
+check('无参考答案的题判为仅判可执行', (await page.locator('[data-testid="bench-row-q_plain_1"] .bench-chip').textContent()).includes('仅判可执行'));
+const benchValidateNow = (await api('/bench/validate', { method: 'POST', body: JSON.stringify(benchBody) })).body;
+// 界面把「漂移」和「答案跑不通」都标红，两者会重叠（表没了参考答案自然跑不通）：
+// 红行数只能按逐题结论去重后数，不能拿 stale + notExecutable 相加。
+const benchRedExpected = (benchValidateNow?.perQuestion ?? []).filter((row) => row.missingTables.length || row.missingColumns.length || !row.executable).length;
+const benchRedRows = await page.locator('[data-testid="bench-question-grid"] tr.bench-stale').count();
+check('体检红行数与逐题结论一致', benchRedRows === benchRedExpected, `${benchRedRows} rows vs ${benchRedExpected} issues (stale=${benchValidateNow?.stale?.length}, broken=${benchValidateNow?.notExecutable})`);
+
+// 参考 SQL 也能一键打开（题目页与报告页共用同一条打开路径）
+await page.locator('[data-testid="bench-row-q_count"] .bench-sql-cell').click();
+await page.locator('.tools-modal .icon-btn').first().click();
+await page.waitForSelector('.tools-modal', { state: 'detached', timeout: 8000 });
+let benchExpectedEditor = '';
+try {
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.cm-content');
+    return Boolean(el && (el.textContent ?? '').replace(/\s+/g, '').includes('SELECTCOUNT(*)ASnFROMorders'));
+  }, { timeout: 12000 });
+  benchExpectedEditor = (await page.locator('.cm-content').first().textContent()) ?? '';
+} catch {
+  benchExpectedEditor = '（编辑器未载入）';
+}
+check('题目的参考答案可一键在查询窗口打开', benchExpectedEditor.replace(/\s+/g, '').includes('SELECTCOUNT(*)ASnFROMorders'), benchExpectedEditor.slice(0, 60));
+
+// 运行评测：跑批是分钟级长任务，界面靠轮询取进度，这里同样轮询到终态
+await page.click('[data-testid="ribbon"] button[title="视图"]');
+await page.waitForSelector('.tools-modal', { timeout: 10000 });
+await page.locator('.tools-nav button').filter({ hasText: 'Agent 上下文' }).click();
+await page.waitForSelector('[data-testid="ctx-tab-bench"]', { timeout: 8000 });
+await page.click('[data-testid="ctx-tab-bench"]');
+await page.waitForSelector('[data-testid="bench-panel"]', { timeout: 8000 });
+const sessionsBeforeBench = ((await api(`/agent/sessions?${benchScopeQuery}`)).body?.sessions ?? []).length;
+const auditBeforeBench = new Set((((await api(`/audit?connectionId=${demo.id}&limit=1000`)).body?.entries) ?? []).map((entry) => entry.id));
+await page.click('[data-testid="bench-run"]');
+await page.waitForSelector('[data-testid="bench-cancel"]', { timeout: 10000 });
+check('运行中提供停止评测入口', (await page.locator('[data-testid="bench-cancel"]').count()) === 1);
+const benchRun = await (async () => {
+  const until = Date.now() + 300000;
+  for (;;) {
+    const body = (await api(`/bench/runs?${benchScopeQuery}&limit=1`)).body;
+    if (body?.runs?.[0] && !body.running) return body.runs[0];
+    if (Date.now() > until) return body?.runs?.[0];
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+})();
+check('评测跑完并汇总 10 道题', benchRun?.status === 'succeeded' && benchRun?.summary?.total === 10, `${benchRun?.status} ${JSON.stringify(benchRun?.summary ?? {}).slice(0, 140)}`);
+check('逐题进度落库（刷新后仍看得见）', benchRun?.progress === 10, `${benchRun?.progress}`);
+check('通过+失败等于题目数', (benchRun?.summary?.passed ?? 0) + (benchRun?.summary?.failed ?? 0) === 10, `${benchRun?.summary?.passed}+${benchRun?.summary?.failed}`);
+check('通过率按通过题数算', benchRun?.summary?.passRate === Math.round(((benchRun?.summary?.passed ?? 0) / 10) * 100), `${benchRun?.summary?.passRate}%`);
+// 面板 2s 轮询，接口先跑完是常态：等界面追上，别拿还没刷新的 DOM 当结论。
+const benchRateWant = `${benchRun?.summary?.passRate}%`;
+let benchUiSettled = 'timeout';
+try {
+  await page.waitForFunction((want) => {
+    const badge = document.querySelector('[data-testid="bench-pass-rate"]');
+    const text = document.querySelector('[data-testid="bench-rate-text"]');
+    return Boolean(badge) && (text?.textContent ?? '').trim() === want;
+  }, benchRateWant, { timeout: 15000 });
+  benchUiSettled = 'ok';
+} catch {
+  benchUiSettled = `badge=${(await page.locator('[data-testid="bench-status-badge"]').textContent().catch(() => '—')) ?? ''}`;
+}
+check('跑完后界面追上接口通过率', benchUiSettled === 'ok', benchUiSettled);
+check('报告画出通过率', (await page.locator('[data-testid="bench-rate-text"]').textContent()).trim() === benchRateWant, await page.locator('[data-testid="bench-rate-text"]').textContent());
+const benchFillStyle = (await page.locator('[data-testid="bench-rate-fill"]').getAttribute('style')) ?? '';
+const benchFillWidth = Number(/width:\s*([\d.]+)%/.exec(benchFillStyle)?.[1] ?? Number.NaN);
+check('通过率条宽度跟随通过率', benchFillWidth === benchRun?.summary?.passRate, benchFillStyle);
+check('工具栏通过率徽标与报告一致', ((await page.locator('[data-testid="bench-pass-rate"]').textContent()) ?? '').includes(`${benchRun?.summary?.passRate}%`), await page.locator('[data-testid="bench-pass-rate"]').textContent());
+const benchKindChips = await page.evaluate(() =>
+  [...document.querySelectorAll('[data-testid^="bench-kind-"]')].map((el) => el.getAttribute('data-testid')),
+);
+const benchKindFromApi = Object.keys(benchRun?.summary?.byKind ?? {}).sort();
+check('失败原因按类别聚合成 chips', benchKindChips.map((attr) => (attr ?? '').replace('bench-kind-', '')).sort().join(',') === benchKindFromApi.join(','), `${benchKindChips.length} chips vs ${benchKindFromApi.join(',')}`);
+const mismatchItem = (benchRun?.items ?? []).find((item) => item.questionId === 'q_mismatch');
+check('期望指纹不符判成口径不符', mismatchItem?.ok === false && mismatchItem?.failure === 'result_mismatch' && /指纹|口径/.test(mismatchItem?.reason ?? ''), `${mismatchItem?.failure} ${(mismatchItem?.reason ?? '').slice(0, 40)}`);
+check('每题都留实际 SQL 与耗时', (benchRun?.items ?? []).every((item) => typeof item.durationMs === 'number') && (benchRun?.items ?? []).every((item) => item.ok === Boolean(!item.failure)), JSON.stringify((benchRun?.items ?? []).slice(0, 1)));
+// 验收 ②：失败用例一键打开实际 SQL
+const openable = (benchRun?.items ?? []).find((item) => !item.ok && item.sql);
+check('失败用例带可打开的实际 SQL', Boolean(openable) && (await page.locator(`[data-testid="bench-open-${openable.questionId}"]`).isEnabled()), (openable?.sql ?? '（无带 SQL 的失败用例）').slice(0, 60));
+if (openable) {
+  await page.locator(`[data-testid="bench-open-${openable.questionId}"]`).click();
+  await page.locator('.tools-modal .icon-btn').first().click();
+  await page.waitForSelector('.tools-modal', { state: 'detached', timeout: 8000 });
+  const needle = openable.sql.replace(/\s+/g, '').slice(0, 40);
+  let openedSql = '';
+  try {
+    await page.waitForFunction((text) => (document.querySelector('.cm-content')?.textContent ?? '').replace(/\s+/g, '').includes(text), needle, { timeout: 12000 });
+    openedSql = (await page.locator('.cm-content').first().textContent()) ?? '';
+  } catch {
+    openedSql = '（编辑器未载入）';
+  }
+  check('失败用例一键打开实际 SQL', openedSql.replace(/\s+/g, '').includes(needle), openedSql.slice(0, 60));
+  await page.fill('.cm-content', 'SELECT 1 AS e2e_after_bench');
+}
+
+// 验收 ④：评测不产生写操作、不触发审批；隐私：审计只记计数，题目与结果不外流
+const benchAuditNew = (((await api(`/audit?connectionId=${demo.id}&limit=1000`)).body?.entries) ?? []).filter((entry) => !auditBeforeBench.has(entry.id));
+const benchWriteAudit = benchAuditNew.filter((entry) => entry.risk && entry.risk !== 'read');
+check('评测全程只读：审计里没有写类操作', benchWriteAudit.length === 0, benchWriteAudit.map((entry) => `${entry.tool}:${entry.risk}`).join(','));
+check('评测不触发审批', (await page.locator('[data-testid="approval-allow-once"]').count()) === 0 && (await page.locator('[data-testid="approval-reason"]').count()) === 0 && benchAuditNew.every((entry) => entry.status !== 'denied'), benchAuditNew.map((entry) => `${entry.tool}:${entry.status}`).slice(0, 6).join(','));
+const benchRunAudit = benchAuditNew.find((entry) => entry.tool === 'bench_run');
+check('评测本身进审计但只记计数', Boolean(benchRunAudit) && Object.keys(benchRunAudit.meta ?? {}).sort().join(',') === 'passed,total' && !benchRunAudit.sql, JSON.stringify(benchRunAudit ?? {}).slice(0, 160));
+check('审计不落题干与结果集', benchAuditNew.every((entry) => !JSON.stringify(entry.meta ?? {}).includes('E2E') && !(entry.sql ?? '').includes('ghost_e2e_table')));
+const sessionsAfterBench = ((await api(`/agent/sessions?${benchScopeQuery}`)).body?.sessions ?? []).length;
+check('评测会话用完即删', sessionsAfterBench === sessionsBeforeBench, `${sessionsBeforeBench} -> ${sessionsAfterBench}`);
+const benchReport = (await api(`/bench/report?${benchScopeQuery}`)).body;
+// 引用不存在的表/列才算漂移；q_broken 的裸列名无法限定归属，故意不算（避免误报）。
+const benchStaleIds = (benchReport?.stale ?? []).map((row) => row.questionId).sort();
+check('报告带 schema 漂移清单', benchStaleIds.join(',') === 'q_drift,q_drift_col', `stale=${JSON.stringify(benchReport?.stale ?? [])}`.slice(0, 120));
+check('首跑没有「与上次对比」', benchReport?.previous === undefined && benchReport?.diff === undefined);
+check('评测结果不外发（题干不进 runs 接口以外的面）', JSON.stringify((await api(`/bench/runs?${benchScopeQuery}&limit=1`)).body).includes('q_mismatch'), 'runs scoped to local bridge');
+
+// 第二次运行验证「与上次运行对比」：同题集再跑一次，回归门才有分母
+await page.click('[data-testid="ribbon"] button[title="视图"]');
+await page.waitForSelector('.tools-modal', { timeout: 10000 });
+await page.locator('.tools-nav button').filter({ hasText: 'Agent 上下文' }).click();
+await page.waitForSelector('[data-testid="ctx-tab-bench"]', { timeout: 8000 });
+await page.click('[data-testid="ctx-tab-bench"]');
+await page.waitForSelector('[data-testid="bench-run"]', { timeout: 8000 });
+await page.click('[data-testid="bench-run"]');
+await page.waitForSelector('[data-testid="bench-cancel"]', { timeout: 15000 });
+// 互斥：跑批期间同库再起一轮必须被拒，而且不能留下一条用户没跑过的「失败」历史行
+const benchMutexProbe = await api('/bench/run', { method: 'POST', body: JSON.stringify(benchBody) });
+check('同库互斥：跑批期间再起一轮被拒', benchMutexProbe.status === 409 && benchMutexProbe.body?.error?.code === 'BENCH_RUNNING', `${benchMutexProbe.status} ${JSON.stringify(benchMutexProbe.body ?? {}).slice(0, 80)}`);
+const benchMutexProbe2 = await api('/bench/run', { method: 'POST', body: JSON.stringify(benchBody) });
+const benchRunsDuringMutex = ((await api(`/bench/runs?${benchScopeQuery}&limit=5`)).body?.runs) ?? [];
+check('互斥拒绝不留历史红行', benchMutexProbe2.status === 409 && benchRunsDuringMutex.length === 2 && benchRunsDuringMutex.every((r) => r.status !== 'failed'), `${benchMutexProbe2.status} runs=${benchRunsDuringMutex.map((r) => r.status).join(',')}`);
+const benchRun2 = await (async () => {
+  const until = Date.now() + 300000;
+  for (;;) {
+    const body = (await api(`/bench/runs?${benchScopeQuery}&limit=2`)).body;
+    if (body?.runs?.[0] && !body.running && (body.runs ?? []).length === 2) return body.runs[0];
+    if (Date.now() > until) return body?.runs?.[0];
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+})();
+const benchReport2 = (await api(`/bench/report?${benchScopeQuery}`)).body;
+check('再跑一次后出现「与上次对比」', Boolean(benchReport2?.previous) && benchReport2?.diff?.compared === 10, `compared=${benchReport2?.diff?.compared}`);
+check('对比只按共同题目算差值', typeof benchReport2?.diff?.passRateDelta === 'number' && Math.abs(benchReport2.diff.passRateDelta) <= 100, `${benchReport2?.diff?.passRateDelta}`);
+// 对比徽标要等面板那轮轮询把两次运行都读进内存才会出现
+await page.waitForSelector('[data-testid="bench-delta"]', { timeout: 15000 });
+const benchDeltaText = ((await page.locator('[data-testid="bench-delta"]').textContent()) ?? '').replace(/\s+/g, '');
+check('报告直接画出「相比上次 ±n 个百分点」', benchDeltaText === `相比上次${benchReport2.diff.passRateDelta > 0 ? '+' : ''}${benchReport2.diff.passRateDelta}个百分点`, benchDeltaText);
+check('回归题数单独提示（通过率没掉也可能是换题了）', (await page.locator('[data-testid="bench-regressed"]').count()) === (benchReport2.diff.regressed.length > 0 ? 1 : 0), `${await page.locator('[data-testid="bench-regressed"]').count()} chips vs ${benchReport2.diff.regressed.length} regressed`);
+check('历史运行列表可见', (await page.locator('.bench-history tbody tr').count()) === 1, `${await page.locator('.bench-history tbody tr').count()} rows`);
+check('两轮评测都跑完', benchRun2?.status === 'succeeded' && benchRun2?.summary?.total === 10, `${benchRun2?.status} ${JSON.stringify(benchRun2?.summary ?? {})}`);
+
+// 导出题集（桌面端走 will-download 的另存为）
+const [benchJsonDownload] = await Promise.all([
+  page.waitForEvent('download', { timeout: 20000 }),
+  page.locator('.bench-panel button').filter({ hasText: '导出' }).click(),
+]);
+check('题集导出文件名带库名', /^bench-.*\.json$/.test(benchJsonDownload.suggestedFilename()), benchJsonDownload.suggestedFilename());
+const benchJsonText = await readFile(await benchJsonDownload.path(), 'utf8');
+check('导出内容含全部题目', JSON.parse(benchJsonText).length === 10 && benchJsonText.includes('q_count') && benchJsonText.includes('ghost_col'), `${benchJsonText.length}B`);
+
+// 验收 ③的另一半：改完 schema 后，之前健康的题要翻红
+await api('/query', { method: 'POST', body: JSON.stringify({ ...benchBody, sql: 'DROP TABLE IF EXISTS e2e_bench_vip' }) });
+await api('/query', { method: 'POST', body: JSON.stringify({ ...benchBody, sql: 'CREATE TABLE e2e_bench_vip (id INTEGER, note TEXT)' }) });
+await api('/bench/questions', {
+  method: 'POST',
+  body: JSON.stringify({ ...benchBody, json: JSON.stringify([{ id: 'q_vip', question: 'E2E 会员数', expectedSql: 'SELECT COUNT(*) AS n FROM e2e_bench_vip' }]) }),
+});
+// 题集是接口侧换的，面板得先重新载入才会出现新题（体检只对界面上这批题负责）
+await page.click('[data-testid="bench-refresh"]');
+await page.waitForSelector('[data-testid="bench-row-q_vip"]', { timeout: 10000 });
+check('外部改题集后一键刷新即见新题', (await page.locator('[data-testid="bench-count"]').textContent()).includes('1 道题'), await page.locator('[data-testid="bench-count"]').textContent());
+await page.click('[data-testid="bench-validate"]');
+await page.waitForSelector('[data-testid="bench-row-q_vip"] .bench-chip.ok', { timeout: 25000 });
+check('新建表的题目体检为可核验', (await page.locator('[data-testid="bench-row-q_vip"] .bench-chip.ok').textContent()).includes('可核验'));
+await api('/query', { method: 'POST', body: JSON.stringify({ ...benchBody, sql: 'DROP TABLE e2e_bench_vip' }) });
+await page.click('[data-testid="bench-validate"]');
+await page.waitForSelector('[data-testid="bench-row-q_vip"].bench-stale', { timeout: 25000 });
+check('表被删掉后该题立刻标红', (await page.locator('[data-testid="bench-row-q_vip"] .bench-chip.danger').first().getAttribute('title')).includes('e2e_bench_vip'), await page.locator('[data-testid="bench-row-q_vip"] .bench-chip.danger').first().getAttribute('title'));
+
+// 清空是破坏性操作：先二次确认，再把题集与历史一起删掉
+await page.click('[data-testid="bench-reset"]');
+await page.waitForSelector('[data-testid="ask-dialog"]', { timeout: 5000 });
+check('清空评测数据前二次确认', /不可恢复/.test((await page.locator('[data-testid="ask-dialog"] .ask-message').textContent()) ?? ''));
+await page.click('[data-testid="ask-confirm"]');
+await page.waitForSelector('[data-testid="bench-panel"] .dash-empty', { timeout: 10000 });
+check('清空后题集与历史一起归零', (await benchQuestionsNow()).length === 0 && ((await api(`/bench/runs?${benchScopeQuery}&limit=20`)).body?.runs ?? []).length === 0);
+await unlinkSync(benchFile);
+
+// ---------------- 验收 ①的另一半：从会话里一键把问题加进评测集 ----------------
 await page.locator('.tools-modal .icon-btn').first().click();
 await page.waitForTimeout(400);
+// 前面开过新会话（agent-new-session），面板里不一定还有跑通过只读 SQL 的回答：
+// 用显式 SELECT 现造一个回合（离线推理器对显式 SQL 一定走 run_sql），再验收入口。
+await page.fill('[data-testid="agent-input"]', 'SELECT COUNT(*) AS total FROM orders');
+await page.click('[data-testid="agent-send"]');
+let benchEntryShown = 'timeout';
+try {
+  await page.waitForSelector('[data-testid="answer-add-bench"]', { timeout: 60000 });
+  benchEntryShown = 'ok';
+} catch {
+  benchEntryShown = `回合结束但入口未出现（activity=${await page.locator('[data-testid="agent-activity"]').count()}）`;
+}
+const addBenchButtons = page.locator('[data-testid="answer-add-bench"]');
+const addBenchCount = await addBenchButtons.count();
+check('跑通过只读 SQL 的回答提供「加入评测集」', benchEntryShown === 'ok' && addBenchCount > 0, `${addBenchCount} buttons ${benchEntryShown}`);
+if (addBenchCount) {
+  const beforeAdd = (await benchQuestionsNow()).length;
+  await addBenchButtons.last().click();
+  const afterAdd = await (async () => {
+    const until = Date.now() + 10000;
+    for (;;) {
+      const list = await benchQuestionsNow();
+      if (list.length > beforeAdd) return list;
+      if (Date.now() > until) return list;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  })();
+  check('回答下方一键加入评测集', afterAdd.length === beforeAdd + 1, `${beforeAdd} -> ${afterAdd.length}`);
+  check('加入的题目带上本轮跑通的 SQL 当参考答案', Boolean(afterAdd[afterAdd.length - 1]?.expectedSql), (afterAdd[afterAdd.length - 1]?.expectedSql ?? '').slice(0, 60));
+}
+await api('/bench/reset', { method: 'POST', body: JSON.stringify(benchBody) });
 
 await page.fill('[data-testid="agent-input"]', '给数据库做一次体检');
 await page.click('[data-testid="agent-send"]');

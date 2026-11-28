@@ -273,6 +273,42 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_telemetry_time ON telemetry_events(created_at DESC);
+CREATE TABLE IF NOT EXISTS bench_questions (
+  id TEXT NOT NULL,
+  scope_key TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  database_name TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL,
+  expected_sql TEXT,
+  expected_result_hash TEXT,
+  expected_tables TEXT,
+  tags TEXT,
+  notes TEXT,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_key, id)
+);
+CREATE INDEX IF NOT EXISTS idx_bench_questions ON bench_questions(scope_key, position);
+CREATE TABLE IF NOT EXISTS bench_runs (
+  id TEXT PRIMARY KEY,
+  scope_key TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  database_name TEXT NOT NULL DEFAULT '',
+  model TEXT,
+  status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed')),
+  total INTEGER NOT NULL DEFAULT 0,
+  passed INTEGER NOT NULL DEFAULT 0,
+  progress INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT,
+  items_json TEXT,
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  duration_ms INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bench_runs ON bench_runs(scope_key, created_at DESC);
 `;
 
 export const iso = () => new Date().toISOString();
@@ -401,6 +437,10 @@ export class StoreDb {
     this.ensureColumn('devices', 'expires_at', 'TEXT');
     // 术语同义词要跨重启保留，否则召回与 prompt 的加成会静默消失
     this.ensureColumn('memories', 'synonyms', 'TEXT');
+    // 评测跑批是长任务：进度必须落库，界面刷新后还能接着看「已完成 n/m」
+    this.ensureColumn('bench_runs', 'progress', 'INTEGER NOT NULL DEFAULT 0');
+    // 跑批中途重启：内存互斥锁已清空，残留的 running 只是孤儿，标失败免得界面永远转圈
+    this.db.exec("UPDATE bench_runs SET status = 'failed', error = '网关重启，评测中断' WHERE status = 'running'");
     this.db.exec('PRAGMA user_version = 11');
   }
 

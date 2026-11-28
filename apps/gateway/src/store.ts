@@ -16,6 +16,10 @@ import type {
   ArtifactType,
   AuditEntry,
   BackupInfo,
+  BenchQuestion,
+  BenchQuestionInput,
+  BenchRunInfo,
+  BenchRunItem,
   ConnectionConfig,
   ConnectionSecret,
   CommandRunEvent,
@@ -47,6 +51,7 @@ import { SettingsRepo } from './store/settings';
 import { HistoryRepo } from './store/history';
 import { AgentRepo } from './store/agent';
 import { DashboardsRepo } from './store/dashboards';
+import { BenchRepo } from './store/bench';
 import { ArtifactsRepo } from './store/artifacts';
 import { IntegrationsRepo } from './store/integrations';
 import { JobsRepo } from './store/jobs';
@@ -69,6 +74,7 @@ export class Store {
   private history: HistoryRepo;
   private agent: AgentRepo;
   private dashboards: DashboardsRepo;
+  private bench: BenchRepo;
   private artifacts: ArtifactsRepo;
   private integrations: IntegrationsRepo;
   private jobs: JobsRepo;
@@ -85,6 +91,7 @@ export class Store {
       this.history = new HistoryRepo(this.storeDb, this);
       this.agent = new AgentRepo(this.storeDb);
       this.dashboards = new DashboardsRepo(this.storeDb);
+      this.bench = new BenchRepo(this.storeDb);
       this.artifacts = new ArtifactsRepo(this.storeDb);
       this.integrations = new IntegrationsRepo(this.storeDb);
       this.jobs = new JobsRepo(this.storeDb);
@@ -511,6 +518,58 @@ export class Store {
 
   removeDashboardScope(connectionId: string, database?: string): number {
     return this.dashboards.removeDashboardScope(connectionId, database);
+  }
+
+  // ---------- accuracy bench (docs/28 C4) ----------
+  listBenchQuestions(connectionId: string, database?: string): BenchQuestion[] {
+    return this.bench.listBenchQuestions(connectionId, database);
+  }
+
+  replaceBenchQuestions(connectionId: string, database: string | undefined, questions: BenchQuestionInput[]): BenchQuestion[] {
+    return this.bench.replaceBenchQuestions(connectionId, database, questions);
+  }
+
+  addBenchQuestion(connectionId: string, database: string | undefined, question: BenchQuestionInput): BenchQuestion | null {
+    return this.bench.addBenchQuestion(connectionId, database, question);
+  }
+
+  deleteBenchQuestions(connectionId: string, database: string | undefined, ids: string[]): number {
+    return this.bench.deleteBenchQuestions(connectionId, database, ids);
+  }
+
+  setBenchExpected(connectionId: string, database: string | undefined, id: string, expectedSql: string, expectedResultHash?: string): boolean {
+    return this.bench.setBenchExpected(connectionId, database, id, expectedSql, expectedResultHash);
+  }
+
+  startBenchRun(input: { connectionId: string; database?: string; model?: string; total: number }): BenchRunInfo {
+    return this.bench.startBenchRun(input);
+  }
+
+  finishBenchRun(
+    id: string,
+    input: { status: 'succeeded' | 'failed'; items: BenchRunItem[]; error?: string; startedAtMs: number },
+  ): BenchRunInfo | undefined {
+    return this.bench.finishBenchRun(id, input);
+  }
+
+  benchRun(id: string): BenchRunInfo | undefined {
+    return this.bench.benchRun(id);
+  }
+
+  progressBenchRun(id: string, progress: number, items: BenchRunItem[]) {
+    return this.bench.progressBenchRun(id, progress, items);
+  }
+
+  runningBenchRun(connectionId: string, database?: string): BenchRunInfo | undefined {
+    return this.bench.runningBenchRun(connectionId, database);
+  }
+
+  listBenchRuns(connectionId: string, database?: string, limit = 10): BenchRunInfo[] {
+    return this.bench.listBenchRuns(connectionId, database, limit);
+  }
+
+  removeBenchScope(connectionId: string, database?: string): { questions: number; runs: number } {
+    return this.bench.removeBenchScope(connectionId, database);
   }
 
   getDashboardSchedule(connectionId: string, database?: string): DashboardScheduleInfo | undefined {

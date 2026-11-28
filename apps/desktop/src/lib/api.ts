@@ -10,6 +10,11 @@ import type {
   ArtifactScheduleInfo,
   AuditEntry,
   BackupInfo,
+  BenchQuestion,
+  BenchRunInfo,
+  BenchQuestionInput,
+  BenchQuestionIssue,
+  BenchRunDiff,
   Capability,
   CommandDefinition,
   CommandRunEvent,
@@ -771,6 +776,45 @@ export const api = {
     request<{ schedule: DashboardScheduleInfo | null }>('/dashboards/schedule', { method: 'PUT', body: JSON.stringify(body) }),
   dashboardReport: (body: { connectionId: string; database?: string }) =>
     request<{ artifact: ArtifactInfo }>('/dashboards/report', { method: 'POST', body: JSON.stringify(body) }),
+  // ---------- 按库准确率评测（docs/28 C4）----------
+  benchQuestions: (params: { connectionId: string; database?: string }) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) if (value) q.set(key, String(value));
+    return request<{ questions: BenchQuestion[]; limit: number; json: string }>(`/bench/questions?${q.toString()}`);
+  },
+  benchSaveQuestions: (body: { connectionId: string; database?: string; questions?: BenchQuestionInput[]; json?: string }) =>
+    request<{ questions: BenchQuestion[]; json: string }>('/bench/questions', { method: 'POST', body: JSON.stringify(body) }),
+  benchAddQuestion: (body: { connectionId: string; database?: string; question: string; expectedSql?: string; expectedTables?: string[]; tags?: string[]; notes?: string }) =>
+    request<{ question: BenchQuestion; questions: BenchQuestion[] }>('/bench/questions/add', { method: 'POST', body: JSON.stringify(body) }),
+  benchDeleteQuestions: (body: { connectionId: string; database?: string; ids: string[] }) =>
+    request<{ deleted: number; questions: BenchQuestion[] }>('/bench/questions/delete', { method: 'POST', body: JSON.stringify(body) }),
+  benchSetExpected: (body: { connectionId: string; database?: string; id: string; expectedSql: string }) =>
+    request<{ questions: BenchQuestion[]; rowCount?: number }>('/bench/expected', { method: 'POST', body: JSON.stringify(body) }),
+  benchValidate: (body: { connectionId: string; database?: string }) =>
+    request<{
+      stale: BenchQuestionIssue[];
+      perQuestion: Array<{ questionId: string; question: string; executable: boolean; error?: string; resultHash?: string; rowCount?: number; missingTables: string[]; missingColumns: string[] }>;
+      notExecutable: number;
+      schemaLoaded: boolean;
+    }>('/bench/validate', { method: 'POST', body: JSON.stringify(body) }, QUERY_REQUEST_TIMEOUT_MS),
+  benchRun: (body: { connectionId: string; database?: string }) =>
+    request<{ run: BenchRunInfo }>('/bench/run', { method: 'POST', body: JSON.stringify(body) }),
+  benchCancelRun: (body: { connectionId: string; database?: string }) =>
+    request<{ cancelled: boolean }>('/bench/run/cancel', { method: 'POST', body: JSON.stringify(body) }),
+  benchRuns: (params: { connectionId: string; database?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== '') q.set(key, String(value));
+    return request<{ runs: BenchRunInfo[]; running?: string }>(`/bench/runs?${q.toString()}`);
+  },
+  benchReport: (params: { connectionId: string; database?: string; runId?: string }) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) if (value) q.set(key, String(value));
+    return request<{ run?: BenchRunInfo; previous?: BenchRunInfo; diff?: BenchRunDiff; stale: BenchQuestionIssue[]; questions: BenchQuestion[] }>(
+      `/bench/report?${q.toString()}`,
+    );
+  },
+  benchReset: (body: { connectionId: string; database?: string }) =>
+    request<{ questions: number; runs: number }>('/bench/reset', { method: 'POST', body: JSON.stringify(body) }),
   data: (params: { connectionId: string; table: string; database?: string; limit?: number; offset?: number; orderBy?: string; orderDir?: string; where?: string }) => {
     const q = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null && value !== '') q.set(key, String(value));

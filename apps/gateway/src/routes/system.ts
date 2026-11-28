@@ -26,7 +26,7 @@ export const MIN_BACKUP_FREE_BYTES = 64 * 1024 * 1024;
 /** 事件类型白名单：未知类型直接丢弃（宁可少记，不记没把握的东西）。 */
 const TELEMETRY_EVENT_TYPES = new Set([
   'app_launched', 'onboarding_step', 'connection_created', 'query_executed', 'agent_turn',
-  'tool_called', 'approval', 'answer_feedback', 'artifact_saved', 'update_checked', 'crash',
+  'tool_called', 'approval', 'answer_feedback', 'artifact_saved', 'bench_run', 'update_checked', 'crash',
 ]);
 
 

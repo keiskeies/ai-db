@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BookMarked, Check, Columns3, Download, Link2, Loader2, Pencil, Plus, Table2, Trash2, Upload, X } from 'lucide-react';
+import { BookMarked, Check, Columns3, Download, Link2, Loader2, Pencil, Plus, Table2, Target, Trash2, Upload, X } from 'lucide-react';
 import {
   MEMORY_KIND_LABELS,
   bundleAgentContext,
   compressSchema,
+  engineMeta,
   estimateTokens,
   type AgentContextEntry,
   type Memory,
@@ -14,15 +15,17 @@ import { parseCsv, toCsv } from '../../lib/csv';
 import { useApp } from '../../store';
 import { askConfirm } from '../AskDialog';
 import { Select, Option } from '../ui';
+import { AccuracyBenchPanel } from './AccuracyBenchPanel';
 import { t as tr } from '../../i18n';
 
-type Tab = 'tables' | 'columns' | 'relations' | 'terms';
+type Tab = 'tables' | 'columns' | 'relations' | 'terms' | 'bench';
 
 const TABS: Array<{ id: Tab; label: string; icon: ReactNode }> = [
   { id: 'tables', label: tr("表管理"), icon: <Table2 size={12} /> },
   { id: 'columns', label: tr("字段语义"), icon: <Columns3 size={12} /> },
   { id: 'relations', label: tr("关联关系"), icon: <Link2 size={12} /> },
   { id: 'terms', label: tr("术语与示例"), icon: <BookMarked size={12} /> },
+  { id: 'bench', label: tr("准确率"), icon: <Target size={12} /> },
 ];
 
 const lower = (value: string) => value.trim().toLowerCase();
@@ -651,6 +654,16 @@ export function AgentContextTool() {
             ) : null}
           </div>
         </div>
+      ) : null}
+
+      {tab === 'bench' ? (
+        conn && !engineMeta(conn.engine).languages.includes('sql') ? (
+          <div className="dash-empty">
+            {tr("{0} 不支持准确率评测：题目需要以只读 SQL 跑通才能判定。", [engineMeta(conn.engine).label])}
+          </div>
+        ) : (
+          <AccuracyBenchPanel connectionId={connId} database={database || undefined} />
+        )
       ) : null}
 
       <div className="designer-status">

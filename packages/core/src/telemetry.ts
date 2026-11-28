@@ -20,6 +20,7 @@ export type TelemetryEventType =
   | 'approval'
   | 'answer_feedback'
   | 'artifact_saved'
+  | 'bench_run'
   | 'update_checked'
   | 'crash';
 
@@ -78,6 +79,8 @@ const FIELD_WHITELIST: Record<TelemetryEventType, readonly string[]> = {
   approval: ['tool', 'risk', 'decision', 'scope', 'decisionMs'],
   answer_feedback: ['rating', 'reasonTag'],
   artifact_saved: ['artifactType'],
+  // 只记题数/通过数与耗时：题干、SQL、库名一概不进遥测。
+  bench_run: ['total', 'passed', 'durationMs'],
   update_checked: ['currentVersion', 'latestVersion', 'channel'],
   crash: ['version', 'platform'],
 };
@@ -177,6 +180,12 @@ export function redactEvent(
     if (key === 'steps') {
       const n = Number(value);
       if (Number.isFinite(n) && n >= 0 && n <= 10_000) out.steps = Math.floor(n);
+      continue;
+    }
+    // 评测题数与通过数：同为计数，口径与 steps 一致，不记任何文本。
+    if (key === 'total' || key === 'passed') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n >= 0 && n <= 10_000) out[key] = Math.floor(n);
       continue;
     }
     if (STRING_FIELD.has(key)) {

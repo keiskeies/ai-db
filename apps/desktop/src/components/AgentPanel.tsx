@@ -31,6 +31,7 @@ import {
   ShieldAlert,
   Sparkles,
   Square,
+  Target,
   TerminalSquare,
   Trash2,
   Wand2,
@@ -1217,8 +1218,14 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] ?? ch));
 }
 
-function AnswerActions({ text }: { text: string }) {
+function AnswerActions({ text, blocks }: { text: string; blocks?: AgentMessageBlock[] }) {
   const notify = useApp((s) => s.notify);
+  const activeConnectionId = useApp((s) => s.activeConnectionId);
+  const agentDatabase = useApp((s) => s.agentDatabase);
+  const engine = useApp((s) => {
+    const id = s.activeConnectionId;
+    return id ? (s.connections.find((c) => c.id === id)?.engine ?? undefined) : undefined;
+  });
   const rootRef = useRef<HTMLDivElement>(null);
   /** 导出文档用这一轮的用户提问做标题；找不到时才退回“AiDB 回答”。 */
   const findQuestion = (): string => {
@@ -1296,10 +1303,43 @@ article{max-width:960px;margin:0 auto}.agent-chart{margin:20px 0}.answer-actions
     };
     notify('info', tr("打开打印对话框"), tr("选择“另存为 PDF”即可导出"));
   };
+  /**
+   * C4「把这道题加入评测集」：问题取本轮提问，参考答案取本轮最后跑通的只读 SQL。
+   * 没有只读 SQL（纯解释型回答）时按钮不出现——空参考答案的题只能判「能否跑通」，
+   * 对这类回答没有意义。
+   */
+  const readSql = (): string => {
+    const source = blocks ?? [];
+    const evidence = buildQueryEvidence({ blocks: source }, engine);
+    const lastRead = [...evidence].reverse().find((row) => row.ok && row.kind === 'read');
+    return lastRead?.sql ?? '';
+  };
+  const canAddToBench = Boolean(activeConnectionId) && engine !== undefined && engineMeta(engine).languages.includes('sql') && Boolean(readSql());
+  const addToBench = async () => {
+    const question = findQuestion();
+    const sql = readSql();
+    if (!question || !sql || !activeConnectionId) return;
+    try {
+      await api.benchAddQuestion({
+        connectionId: activeConnectionId,
+        ...(agentDatabase ? { database: agentDatabase } : {}),
+        question,
+        expectedSql: sql,
+      });
+      notify('success', tr("已加入评测集"), tr("可在 工具箱 → 业务上下文 → 准确率 查看"));
+    } catch (err: any) {
+      notify('error', tr("加入评测集失败"), err?.message);
+    }
+  };
   return (
     <div className="answer-actions" ref={rootRef}>
       <button className="btn small" onClick={() => void copy()}><Copy size={11} /> {tr(" 复制")}</button>
       <button className="btn small" onClick={() => void exportPdf()}><Download size={11} /> {tr(" 导出 PDF")}</button>
+      {canAddToBench ? (
+        <button className="btn small" onClick={() => void addToBench()} data-testid="answer-add-bench">
+          <Target size={11} /> {tr(" 加入评测集")}
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -1430,7 +1470,7 @@ const PersistedMessage = memo(function PersistedMessage({ message }: { message: 
           时间线里已经按顺序说过一遍了，再贴一坨等于同一段话出现两次。
           旧数据没有分段块，TurnBody 只在那种情况下才用 fallbackText。 */}
       <TurnBody view={view} fallbackText={message.content} testId="execution-section">
-        {message.content ? <AnswerActions text={message.content} /> : null}
+        {message.content ? <AnswerActions text={message.content} blocks={message.blocks} /> : null}
         {view.toolCount ? (
           <div className="turn-end">
             {view.toolCount}{tr(" 次工具调用 ")}{message.tokens ? ` · ↓${message.tokens.toLocaleString()} tokens` : ''}
@@ -1971,7 +2011,7 @@ export function AgentPanel() {
             时间线里已经按顺序说过一遍了，再贴一坨等于同一段话出现两次。
             旧数据没有分段块，TurnBody 只在那种情况下才用 fallbackText。 */}
         <TurnBody view={view} fallbackText={message.content} testId="execution-section">
-          {message.content ? <AnswerActions text={message.content} /> : null}
+          {message.content ? <AnswerActions text={message.content} blocks={message.blocks} /> : null}
           <EvidenceSection message={message} />
           {view.toolCount ? (
             <div className="turn-end">
@@ -2133,7 +2173,7 @@ export function AgentPanel() {
                         <button className="btn small" onClick={() => void abortAgent()}>{tr("重试停止")}</button>
                       </div>
                     ) : null}
-                    {!busy && live.text ? <AnswerActions text={live.text} /> : null}
+                    {!busy && live.text ? <AnswerActions text={live.text} blocks={liveToBlocks(live.tools)} /> : null}
                     {!busy ? <EvidenceSection live={live} /> : null}
                     {live.memories.length ? (
                       <details className="memory-refs" data-testid="live-memories">

@@ -19,6 +19,7 @@ import { createSystemRouter } from './routes/system';
 import { createConnectionsRouter } from './routes/connections';
 import { createQueryRouter } from './routes/query';
 import { createDashboardsRouter } from './routes/dashboards';
+import { createBenchRouter } from './routes/bench';
 import { createObjectsRouter } from './routes/objects';
 import { createAgentRouter } from './routes/agent';
 import { createPairingRouter } from './routes/pairing';
@@ -349,6 +350,7 @@ export function createApiRouter(deps: ApiDeps): Router {
   router.use(createConnectionsRouter(deps));
   router.use(createQueryRouter(deps));
   router.use(createDashboardsRouter(deps));
+  router.use(createBenchRouter(deps));
   router.use(createObjectsRouter(deps));
   router.use(createAgentRouter(deps));
   router.use(createPairingRouter(deps));
