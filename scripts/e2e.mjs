@@ -710,6 +710,55 @@ check('A3 连接失败给出原始错误与排查建议', /连接失败|排查/.
 await page.locator('.modal-head .icon-btn').click();
 await page.waitForTimeout(200);
 
+// ---------------- A3 空/载/错统一：空库给「为什么 + 下一步」，不只是一句「暂无数据」 ----------------
+// 用一个真实存在但零表的 SQLite 文件造一个空库（文件必须在盘上，SQLite 文件型引擎的打开前检查
+// existsSync 才会放行；指向不存在的路径是「打不开」的另一种错误，不是空库场景）。
+{
+  const emptyPath = join(home, `empty-${Date.now().toString(36)}.sqlite`);
+  // 0 字节文件即可被 node:sqlite 当作合法的空库打开（sqlite_master 存在、无用户表）。
+  writeFileSync(emptyPath, Buffer.alloc(0));
+  const created = await api('/connections', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'A3 Empty DB', engine: 'sqlite', database: emptyPath, groupName: 'A3', color: 'cyan', environment: 'dev', readonly: false }),
+  });
+  if (created.status !== 201) throw new Error(`empty-db probe connection failed: ${JSON.stringify(created.body)}`);
+  const emptyId = created.body.connection.id;
+  const emptyRow = page.locator('.conn-row', { hasText: 'A3 Empty DB' });
+  await emptyRow.waitFor({ timeout: 15000 });
+  // 用 API 建的连接不是当前活动连接：点击才激活它；若它已是活动行则别再点（点击会收起/切换）
+  const isEmptyActive = async () =>
+    page
+      .waitForFunction(
+        () => {
+          const el = document.querySelector('.conn-row.active');
+          return el ? (el.textContent ?? '').includes('A3 Empty DB') : false;
+        },
+        null,
+        { timeout: 3000 },
+      )
+      .then(() => true, () => false);
+  if (!(await isEmptyActive())) await emptyRow.click();
+  await page.waitForSelector('[data-testid="welcome-home"]', { timeout: 15000 });
+  // 等首页真正落到「还没有表」说明态：需要结构内省完成（loading 结束）+ 零表两件事同时成立。
+  // 用正向等待文案本身，而不是等骨架消失（骨架消失只代表 loading 结束，不代表已解析出零表）。
+  let emptyText = '';
+  try {
+    await page.waitForFunction(
+      () => /还没有表/.test(document.querySelector('[data-testid="welcome-home"]')?.textContent ?? ''),
+      null,
+      { timeout: 30000 },
+    );
+  } catch {
+    emptyText = `TIMEOUT: ${((await page.locator('[data-testid="welcome-home"]').innerText()) ?? '').replace(/\s+/g, ' ').slice(0, 120)}`;
+  }
+  if (!emptyText) emptyText = ((await page.locator('[data-testid="welcome-home"]').innerText()) ?? '').replace(/\s+/g, ' ');
+  check('A3 空库说明为什么并给下一步', /还没有表/.test(emptyText) && /让 AI 建表/.test(emptyText), emptyText.slice(0, 60));
+  // 清理探针连接与文件
+  await api(`/connections/${emptyId}`, { method: 'DELETE' }).catch(() => {});
+  const demoRow = page.locator('.conn-row', { hasText: 'Demo · Shop DB' });
+  if ((await demoRow.count()) > 0) await demoRow.first().click();
+}
+
 if (MONGO_PORT) {
   await page.click('[data-testid="sidebar-new-connection"]');
   await page.waitForSelector('[data-testid="connection-engine"]', { timeout: 10000 });
@@ -2554,6 +2603,25 @@ await page.getByRole('button', { name: /AI 优化/ }).click();
 await page.waitForTimeout(300);
 const prefilled = await page.locator('[data-testid="agent-input"]').inputValue();
 check('SQL Copilot prefills the agent', prefilled.includes('优化') && prefilled.includes('SELECT'), prefilled.slice(0, 60));
+
+// A3 无 API Key：用了离线演示模型时，助手顶部给两条路 —— 「去配置模型」与关闭横幅继续离线。
+{
+  // 强制横幅可见：即使本实例早前被关过，清掉本地持久化的关闭标记后重挂一次
+  await page.evaluate(() => {
+    try {
+      localStorage.removeItem('aidb.offlineBannerDismissed');
+    } catch {
+      /* ignore */
+    }
+  });
+  const bannerVisible = await page.locator('[data-testid="agent-offline-banner"]').count();
+  const bannerText = bannerVisible ? ((await page.locator('[data-testid="agent-offline-banner"]').innerText()) ?? '').replace(/\s+/g, ' ') : '';
+  check(
+    'A3 无 API Key 给出去配置模型 + 继续离线两条路',
+    bannerVisible > 0 && /离线演示/.test(bannerText) && /去配置模型/.test(bannerText) && (await page.locator('[data-testid="agent-offline-banner"] .icon-btn').count()) > 0,
+    bannerText.slice(0, 50) || 'no banner',
+  );
+}
 
 // 连接只有单库（SQLite）时库选择器应当隐藏；多库时有独立探针覆盖（.tools/probes/db-pickers.mjs）
 check('single-database connection hides the agent database picker', (await page.locator('[data-testid="agent-db"]').count()) === 0);
