@@ -3083,6 +3083,65 @@ await page.click('[data-testid="open-settings"]');
 await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
 check('settings modal opens', (await page.locator('.settings-modal').count()) === 1);
 await page.screenshot({ path: join(shots, 'desktop-settings.png') });
+// A5 验收：设置「数据」页可导入 DBeaver data-sources.json（不写明文密码）
+await page.click('[data-testid="settings-tab-data"]');
+await page.waitForSelector('[data-testid="connection-import"]', { timeout: 10000 });
+const importCardText = (await page.locator('[data-testid="connection-import"]').innerText().catch(() => ''))
+  .replace(/\s+/g, ' ');
+check('A5 connection import card present in data tab',
+  importCardText.includes('导入连接') && importCardText.includes('需补全'),
+  importCardText.slice(0, 60));
+// 走真实黄金路径：丢一份 DBeaver data-sources.json，看映射预览、逐条建连接、密码不外泄。
+const dbeaverFixture = join(home, 'dbeaver-e2e.json');
+writeFileSync(dbeaverFixture, JSON.stringify([
+  {
+    type: 'mysql',
+    name: 'dbeaver-mysql-e2e',
+    properties: {
+      host: 'db.internal',
+      port: '3306',
+      database: 'shop',
+      user: 'readonly',
+      password: 'top-secret-do-not-leak',
+    },
+  },
+  {
+    type: 'sqlite',
+    name: 'dbeaver-sqlite-e2e',
+    properties: { path: 'C:/db/app.sqlite' },
+  },
+  { type: 'some-unknown-engine', name: 'dbeaver-skip-e2e', properties: {} },
+]));
+await page.setInputFiles('[data-testid="conn-import-file"]', dbeaverFixture);
+await page.waitForSelector('[data-testid="conn-import-run"]', { timeout: 5000 });
+const importRowsText = (await page.locator('[data-testid="connection-import"]').innerText())
+  .replace(/\s+/g, ' ');
+check('A5 DBeaver preview maps host/port/db/user and flags 需补全',
+  importRowsText.includes('dbeaver-mysql-e2e') && importRowsText.includes('db.internal:3306 / shop') && importRowsText.includes('需补全'),
+  importRowsText.slice(0, 90));
+check('A5 文件型 SQLite 映射到 database 路径', importRowsText.includes('dbeaver-sqlite-e2e') && importRowsText.includes('C:/db/app.sqlite'));
+check('A5 不支持的引擎进跳过、不静默丢', importRowsText.includes('some-unknown-engine') || importRowsText.includes('跳过'));
+check('A5 明文密码绝不出现在预览里', !importRowsText.includes('top-secret-do-not-leak'));
+// 勾选的逐条建连接（默认全勾），再验证落库的连接不写明文密码。
+const connBefore = (await api('/connections')).body.connections.length;
+await page.click('[data-testid="conn-import-run"]');
+await page.waitForFunction(
+  () => document.querySelector('[data-testid="connection-import"]')?.innerText.includes('条已导入'),
+  null, { timeout: 20000 },
+);
+const connAfter = (await api('/connections')).body.connections;
+check('A5 导入后连接列表新增 2 条（mysql+sqlite，unknown 跳过）', connAfter.length === connBefore + 2, `before=${connBefore} after=${connAfter.length}`);
+const importedConn = connAfter.find((c) => c.name === 'dbeaver-mysql-e2e');
+check('A5 落库的 mysql 连接映射正确且未存明文密码',
+  Boolean(importedConn) && importedConn.engine === 'mysql' &&
+  importedConn.host === 'db.internal' && importedConn.username === 'readonly' &&
+  importedConn.hasPassword === false);
+// 清理：把 e2e 建出来的导入连接删掉，避免污染后续断言。
+for (const name of ['dbeaver-mysql-e2e', 'dbeaver-sqlite-e2e']) {
+  const target = (await api('/connections')).body.connections.find((c) => c.name === name);
+  if (target) await api(`/connections/${target.id}`, { method: 'DELETE' });
+}
+await page.screenshot({ path: join(shots, 'desktop-connection-import.png') });
 // A6 验收 5：应用内「关于」页内置离线安装指引，断网也能看，且命令可复制。
 // 指引按当前平台高亮对应步骤块，因此断言只校验所有平台都恒有的元素：
 // 标题、未签名徽标、构建来源证明命令（gh attestation verify）与至少一个可复制命令块。

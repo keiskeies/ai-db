@@ -1,6 +1,7 @@
 export * from './types';
 export * from './i18n';
 export * from './engines';
+export * from './connectionImport';
 export * from './query';
 export * from './protocol';
 export * from './commands';

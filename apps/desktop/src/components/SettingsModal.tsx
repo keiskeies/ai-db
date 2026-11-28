@@ -40,8 +40,7 @@ import {
   withModelProfile,
   withoutModelProfile,
 } from '@aidb/core';
-import { api, TOKEN } from '../lib/api';
-import { formatBytes, formatRelative } from '../lib/format';
+import { api, TOKEN } from '../lib/api';import { formatBytes, formatRelative } from '../lib/format';
 import { useApp, type SettingsTab } from '../store';
 import { LOCALES } from '../i18n';
 import { Option, RiskBadge, SecretInput, Select } from './ui';
@@ -53,6 +52,7 @@ import { CapabilitiesTool } from './tools/CapabilitiesTool';
 import { NotificationsTool } from './tools/NotificationsTool';
 import { UpdateCard } from './UpdateCard';
 import { InstallGuide } from './InstallGuide';
+import { ConnectionImportCard } from './ConnectionImportCard';
 import { TelemetryCard } from './TelemetryCard';
 import { t as tr } from '../i18n';
 
@@ -1118,6 +1118,7 @@ export function SettingsModal() {
             {tab === 'data' ? (
               <div className="settings-section">
                 <h3>{t('dataSettings')} & {t('audit')}</h3>
+                <ConnectionImportCard />
                 <div className="row gap-8">
                   <button className="btn small" onClick={() => void downloadAudit()}>
                     <Download size={12} /> {tr(" 导出审计 CSV ")}</button>
