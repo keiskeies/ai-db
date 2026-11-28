@@ -26,7 +26,7 @@ import { DocumentEditDialog } from './DocumentEditDialog';
 import { RedisKeyDialog } from './RedisKeyDialog';
 import { RedisKeyCreateDialog } from './RedisKeyCreateDialog';
 import { LineProtocolPanel } from './LineProtocolPanel';
-import { Option, Select, Spinner } from './ui';
+import { Option, Select, Spinner, ErrorState } from './ui';
 import { t as tr } from '../i18n';
 
 type QueryTab = Extract<Tab, { kind: 'query' }>;
@@ -983,7 +983,18 @@ export function QueryView({ tab }: { tab: QueryTab }) {
 
           {resultTab === 'messages' ? (
             <div className="messages-panel">
-              {error ? <div className="err" style={{ whiteSpace: 'pre-wrap' }}>{error}</div> : null}
+              {error ? (
+                <ErrorState
+                  detail={error}
+                  hint={/超时|timeout|timed?\s*out/i.test(error)
+                    ? tr("查询超时：考虑给过滤/排序列加索引，或缩小扫描范围；下面可让 AI 直接给索引与改写建议。")
+                    : tr("可让 AI 解释这段 SQL 的执行计划并给出索引与改写建议。")}
+                  actions={[
+                    { label: tr("AI 优化 SQL 与索引"), onClick: () => askCopilot('optimize'), primary: true, icon: <Gauge size={12} /> },
+                    { label: tr("重新执行"), onClick: () => void run(), icon: <Play size={12} /> },
+                  ]}
+                />
+              ) : null}
               {!error ? messages.length ? messages.map((m, i) => <div key={i} className="ok">{m}</div>) : <div className="muted">{tr("暂无消息")}</div> : null}
               {batch && !error ? <div className="muted" style={{ marginTop: 8 }}>{tr("总计 ")}{formatDuration(batch.durationMs)}</div> : null}
             </div>

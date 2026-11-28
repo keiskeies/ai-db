@@ -9,7 +9,7 @@ import { useApp, type ContextMenuItem, type Tab } from '../store';
 import { ChartView } from './ChartView';
 import { buildChartSpec, numericColumnNames, type ChartDataset } from './buildChartSpec';
 import { DatabaseSelect } from './DatabaseSelect';
-import { Modal, Option, Select, Spinner } from './ui';
+import { LoadingState, Modal, Option, Select, Spinner } from './ui';
 import { t as tr } from '../i18n';
 
 type DashboardTab = Extract<Tab, { kind: 'dashboard' }>;
@@ -920,8 +920,7 @@ export function DashboardView({ tab }: { tab: DashboardTab }) {
       ) : null}
 
       {loading ? (
-        <div className="dash-loading">
-          <Spinner /> {tr(" 正在读取仪表板… ")}</div>
+        <LoadingState label={tr("正在读取仪表板…")} />
       ) : !supported ? (
         <div className="dash-empty panel">
           <strong>{conn ? conn.name : tr("未选择连接")}</strong> {tr(" 不是 SQL 系引擎，仪表板只面向查询类数据源。 ")}</div>

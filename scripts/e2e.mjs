@@ -696,6 +696,20 @@ await page.waitForTimeout(150);
 await page.locator('.modal-head .icon-btn').click();
 await page.waitForTimeout(200);
 
+// ---------------- A3 空/载/错统一：连接失败给原始错误 + 排查建议 + 重试/编辑 ----------------
+await page.click('[data-testid="sidebar-new-connection"]');
+await page.waitForSelector('[data-testid="connection-engine"]', { timeout: 10000 });
+await page.fill('[data-testid="connection-name"]', 'A3 Fail Probe');
+await pick(page, '[data-testid="connection-engine"]', 'mysql');
+await page.fill('[data-testid="connection-host"]', '127.0.0.1');
+await page.fill('[data-testid="connection-port"]', '1'); // 1 端口无服务，必然连不上
+await page.click('[data-testid="connection-test"]');
+await page.waitForSelector('[data-testid="connection-test-failure"]', { timeout: 15000 });
+const failText = ((await page.locator('[data-testid="connection-test-failure"]').innerText()) ?? '').replace(/\s+/g, ' ');
+check('A3 连接失败给出原始错误与排查建议', /连接失败|排查/.test(failText) && /重新测试|重新/.test(failText), failText.slice(0, 40));
+await page.locator('.modal-head .icon-btn').click();
+await page.waitForTimeout(200);
+
 if (MONGO_PORT) {
   await page.click('[data-testid="sidebar-new-connection"]');
   await page.waitForSelector('[data-testid="connection-engine"]', { timeout: 10000 });

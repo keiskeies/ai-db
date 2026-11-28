@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Copy, Info, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, Copy, Info, X } from 'lucide-react';
 import {
   Children,
   isValidElement,
@@ -18,6 +18,7 @@ import {
 } from 'react';
 import type { Risk } from '@aidb/core';
 import { useApp } from '../store';
+import { t as tr } from '../i18n';
 
 export function Modal({
   title,
@@ -442,13 +443,95 @@ export function Combo({
   );
 }
 
-export function EmptyState({ icon, title, children }: { icon: ReactNode; title: string; children?: ReactNode }) {
+export interface StateAction {
+  label: string;
+  onClick: () => void;
+  primary?: boolean;
+  icon?: ReactNode;
+}
+
+function StateActions({ actions, testId }: { actions: StateAction[]; testId: string }) {
   return (
-    <div className="empty-state">
+    <div className="state-actions">
+      {actions.map((action, index) => (
+        <button
+          key={index}
+          className={`btn ${action.primary ? 'primary' : 'ghost'} small`}
+          onClick={action.onClick}
+          data-testid={`${testId}-action-${index}`}
+        >
+          {action.icon} {action.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function EmptyState({
+  icon,
+  title,
+  children,
+  actions,
+}: {
+  icon: ReactNode;
+  title: string;
+  children?: ReactNode;
+  actions?: StateAction[];
+}) {
+  return (
+    <div className="empty-state" data-testid="empty-state">
       <div>
         <div className="icon">{icon}</div>
         <h3>{title}</h3>
         {children ? <p>{children}</p> : null}
+        {actions?.length ? <StateActions actions={actions} testId="empty-state" /> : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 加载中态：与空态/错误态同源（同一块 .state-block 骨架），统一图标尺寸与节奏。
+ * 规则：加载中必须写明「正在做什么」（例如「正在读取库结构…」），而不是空态文案。
+ */
+export function LoadingState({ label }: { label?: string }) {
+  return (
+    <div className="state-block loading-block" data-testid="loading-state">
+      <div>
+        <div className="icon">
+          <span className="spinner" aria-label="loading" />
+        </div>
+        <p>{label ?? tr("加载中…")}</p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 错误态：必须给原始信息（错误码/报文）+ 排查建议 + 主/次动作（重试/编辑）。
+ * 不允许只有一句「出错了」——那是把用户留在原地。
+ */
+export function ErrorState({
+  title,
+  detail,
+  hint,
+  actions,
+  icon,
+}: {
+  title?: string;
+  detail?: string;
+  hint?: string;
+  actions?: StateAction[];
+  icon?: ReactNode;
+}) {
+  return (
+    <div className="state-block error-state" data-testid="error-state">
+      <div>
+        <div className="icon danger">{icon ?? <AlertTriangle size={20} />}</div>
+        <h3>{title ?? tr("出错了")}</h3>
+        {detail ? <p className="mono detail" data-testid="error-state-detail">{detail}</p> : null}
+        {hint ? <p className="hint" data-testid="error-state-hint">{hint}</p> : null}
+        {actions?.length ? <StateActions actions={actions} testId="error-state" /> : null}
       </div>
     </div>
   );

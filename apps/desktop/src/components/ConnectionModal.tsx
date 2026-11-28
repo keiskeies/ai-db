@@ -512,6 +512,17 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
           </div>
         </div>
 
+        {testResult && !testResult.ok ? (
+          <div className="risk-banner" data-testid="connection-test-failure">
+            <strong>{tr(" 连接失败")}</strong>
+            <div className="mono" style={{ marginTop: 4, wordBreak: 'break-word' }}>{testResult.message}</div>
+            <div className="hint" style={{ marginTop: 4 }}>{tr("排查：核对主机 / 端口 / 账号密码是否可达；确认服务器允许该来源访问；SSH 隧道先单独连通。改好参数后重新测试。")}</div>
+            <button className="btn small" style={{ marginTop: 6 }} onClick={() => void test()} data-testid="connection-test-retry">
+              {tr(" 重新测试 ")}
+            </button>
+          </div>
+        ) : null}
+
         {engine !== 'sqlite' ? (
           <div className="setting-card">
             <label className="checkbox" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>

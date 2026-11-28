@@ -28,7 +28,7 @@ import { useApp, type Tab } from '../store';
 import { DataGrid } from './DataGrid';
 import { askConfirm } from './AskDialog';
 import { LineProtocolPanel } from './LineProtocolPanel';
-import { EmptyState, Modal, Option, Select, Spinner } from './ui';
+import { EmptyState, ErrorState, LoadingState, Modal, Option, Select, Spinner } from './ui';
 import { formatDuration } from '../lib/format';
 import { jsonToCsv, xmlToCsv } from '../lib/importConvert';
 import { xlsxToCsv } from '../lib/xlsx';
@@ -893,15 +893,11 @@ export function DataView({ tab }: { tab: DataTab }) {
       </div>
 
       {error ? (
-        <div className="empty-state">
-          <div>
-            <h3>{t('error')}</h3>
-            <p className="mono" style={{ color: 'var(--danger)' }}>{error}</p>
-            <button className="btn" style={{ marginTop: 10 }} onClick={() => void load()}>
-              <RefreshCw size={12} /> {t('retry')}
-            </button>
-          </div>
-        </div>
+        <ErrorState
+          detail={error}
+          hint={tr("检查连接是否在线、表结构是否存在，或放宽筛选后重试。")}
+          actions={[{ label: t('retry'), onClick: () => void load(), primary: true, icon: <RefreshCw size={12} /> }]}
+        />
       ) : page && rows.length ? (
         formMode ? (
           <div style={{ padding: 12, overflow: 'auto' }} data-testid="data-form-view">
@@ -956,11 +952,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         />
         )
       ) : loading ? (
-        <div className="empty-state">
-          <div className="loading-inline">
-            <span className="spinner" /> {t('loading')}
-          </div>
-        </div>
+        <LoadingState label={tr("正在读取这张表的数据…")} />
       ) : (
         <EmptyState icon={<Table2 size={20} />} title={t('noResults')}>
           {!writable ? tr("只读连接，当前以只读方式展示。") : canEdit ? tr("这张表还没有数据，点击“新增行”开始。") : tr("该表没有主键，当前以只读方式展示。")}
