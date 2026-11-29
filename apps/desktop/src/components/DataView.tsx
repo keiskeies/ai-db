@@ -540,19 +540,19 @@ export function DataView({ tab }: { tab: DataTab }) {
     setFilterOpen(false);
   };
 
-  const updateCell = async (rowIndex: number, colIndex: number, value: string) => {
+  const updateCell = async (rowIndex: number, colIndex: number, value: string): Promise<string | null> => {
     const key = rowKey(rowIndex);
     if (!key) {
       notify('warning', tr("该表没有主键，无法安全更新"));
-      return;
+      return null;
     }
     const column = columns[colIndex]?.name;
-    if (!column) return;
+    if (!column) return null;
     // 空输入框统一视为「不改」：服务端对空串按列类型转换（日期/数字→NULL）会
     // 静默改写用户数据，抑制掉这张直觉错误。真要清空请用删除/置 NULL 操作。
     if (value.trim() === '') {
       notify('info', tr("空值未提交：请用删除操作清空该单元格"));
-      return;
+      return null;
     }
     // docs/28 B4.2 单元格撤销：记住写入前的原值（含 null），成功后挂一条 5s 内可点的「撤销」。
     const original: unknown = rows[rowIndex]?.[colIndex];
@@ -583,8 +583,14 @@ export function DataView({ tab }: { tab: DataTab }) {
       });
       notify('success', tr("已更新 1 行"), column, { label: tr("撤销更改"), testId: 'cell-undo', onClick: () => void undo() });
       setRefreshKey((k) => k + 1);
+      return null;
     } catch (err: any) {
-      notify('error', tr("更新失败"), err?.message);
+      // docs/28 B4.5：保留原始错误 + 一句列类型/长度建议，交回给 DataGrid 原地显示，不弹全局 toast、不整表刷新。
+      const type = columns[colIndex]?.type;
+      const hint = type
+        ? tr("列 {0} 类型 {1}，请检查取值/长度", [column, type])
+        : tr("请检查取值与长度", [column]);
+      return `${err?.message ?? String(err)}\n${hint}`;
     }
   };
 

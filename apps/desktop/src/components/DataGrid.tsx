@@ -12,7 +12,8 @@ export interface DataGridProps {
   orderDir?: 'asc' | 'desc';
   onSort?: (column: string) => void;
   editable?: boolean;
-  onCellEdit?: (rowIndex: number, columnIndex: number, value: string) => Promise<void> | void;
+  /** 提交单元格编辑。docs/28 B4.5：失败时返回错误串（保留编辑态、原地显示错误），成功返回 null。 */
+  onCellEdit?: (rowIndex: number, columnIndex: number, value: string) => Promise<string | null> | string | null;
   onRowDelete?: (rowIndex: number) => void;
   newRowValues?: Record<number, string>;
   onNewRowChange?: (columnIndex: number, value: string) => void;
@@ -40,6 +41,8 @@ interface EditState {
   col: number;
   value: string;
   original: string;
+  /** docs/28 B4.5：提交失败后原地保留的错误，不再整表刷新；配 type/length/外键建议。 */
+  error?: string;
 }
 
 export function DataGrid({
@@ -226,9 +229,17 @@ export function DataGrid({
   const commit = async () => {
     if (!edit) return;
     const current = edit;
-    setEdit(null);
-    if (!onCellEdit || current.value === current.original) return;
-    await onCellEdit(current.row, current.col, current.value);
+    if (!onCellEdit || (current.value === current.original && !current.error)) {
+      setEdit(null);
+      return;
+    }
+    try {
+      const error = await onCellEdit(current.row, current.col, current.value);
+      // 成功：清除编辑态；失败：原地保留编辑态并展示原始错误，不整表刷新（B4.5）。
+      setEdit(error ? { ...current, error } : null);
+    } catch (err: any) {
+      setEdit({ ...current, error: err?.message ?? String(err) });
+    }
   };
 
   return (
@@ -366,16 +377,19 @@ export function DataGrid({
                     }}
                   >
                     {editing ? (
-                      <input
-                        ref={inputRef}
-                        value={edit.value}
-                        onChange={(e) => setEdit({ ...edit, value: e.target.value })}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void commit();
-                          if (e.key === 'Escape') setEdit(null);
-                        }}
-                        onBlur={() => void commit()}
-                      />
+                      <div className={`cell-editor${edit.error ? ' cell-error' : ''}`}>
+                        <input
+                          ref={inputRef}
+                          value={edit.value}
+                          onChange={(e) => setEdit({ ...edit, value: e.target.value, error: undefined })}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void commit();
+                            if (e.key === 'Escape') setEdit(null);
+                          }}
+                          onBlur={() => void commit()}
+                        />
+                        {edit.error ? <div className="cell-error-hint">{edit.error}</div> : null}
+                      </div>
                     ) : (
                       display
                     )}
