@@ -269,6 +269,12 @@ export interface DataPage {
   limit: number;
   offset: number;
   sql: string;
+  /** docs/28 B4.1：该表是否可用键集游标深分页（有主键）。 */
+  keyset?: boolean;
+  /** 主键列名，用于构造下一页 after 游标。 */
+  pkColumns?: string[];
+  /** 本页满页且可能还有后续 → 「加载更多」。 */
+  hasMore?: boolean;
 }
 
 export type { TurnPayload };
@@ -845,9 +851,14 @@ export const api = {
     ),
   feedbackDelete: (body: { connectionId: string; database?: string; ids: string[] }) =>
     request<{ deleted: number; feedback: AnswerFeedback[]; unconverted: number }>('/feedback/delete', { method: 'POST', body: JSON.stringify(body) }),
-  data: (params: { connectionId: string; table: string; database?: string; limit?: number; offset?: number; orderBy?: string; orderDir?: string; where?: string }) => {
+  data: (params: { connectionId: string; table: string; database?: string; limit?: number; offset?: number; orderBy?: string; orderDir?: string; where?: string; after?: Record<string, unknown> }) => {
     const q = new URLSearchParams();
-    for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null && value !== '') q.set(key, String(value));
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === null || value === '') continue;
+      // after 游标是对象，网关按 JSON 解析；其余是标量直接字符串化。
+      if (key === 'after') q.set(key, JSON.stringify(value));
+      else q.set(key, String(value));
+    }
     return request<DataPage>(`/data?${q.toString()}`);
   },
   rows: (body: Record<string, unknown>) => request<{ result: QueryResult }>('/rows', { method: 'POST', body: JSON.stringify(body) }, QUERY_REQUEST_TIMEOUT_MS),

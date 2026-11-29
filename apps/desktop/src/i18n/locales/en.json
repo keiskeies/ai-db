@@ -1361,6 +1361,8 @@
   "已撤销 {0}": "Reverted {0}",
   "列 {0} 类型 {1}，请检查取值/长度": "Column {0} is type {1}; check the value/length.",
   "请检查取值与长度": "Check the value and its length.",
+  "加载更多": "Load more",
+  "加载更多（按主键续读）": "Load more (keyset by primary key)",
   "全部禁用": "Disable all",
   "全量替换": "Full replacement",
   "公共实例（含 searx.be）一律禁用 format=json，只回 HTML，必须自建：docker run -d -p 8080:8080 searxng/searxng，并在 settings.yml 里启用 search.formats: [json]。本机实例直接填 http://127.0.0.1:8888 这类地址即可。": "Public instances (including searx.be) always disable format=json and only return HTML. You must build it yourself: docker run -d -p 8080:8080 searxng/searxng, and enable search.formats: [json] in settings.yml. For local instances, just fill in the address http://127.0.0.1:8888.",

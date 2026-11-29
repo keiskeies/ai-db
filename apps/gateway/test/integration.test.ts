@@ -160,6 +160,36 @@ test('query, pagination, sorting and readonly enforcement', async () => {
   const filteredTotalIndex = filtered.body.batch.sets[0].columns.findIndex((column) => column.name === 'total_cents');
   for (const row of filtered.body.batch.sets[0].rows) assert.ok(Number(row[filteredTotalIndex]) > 50000);
 
+  // docs/28 B4.1 键集深分页：无主键/自定义排序时走 after 游标，不整表 OFFSET 扫描。
+  const first = await api<{ keyset: boolean; pkColumns: string[]; hasMore: boolean; batch: { sets: Array<{ rows: unknown[][]; columns: Array<{ name: string }> }> } }>(
+    `/data?connectionId=${demo.id}&table=orders&limit=5&offset=0`,
+  );
+  assert.equal(first.status, 200);
+  assert.equal(first.body.keyset, true, 'orders 有主键应启用键集');
+  assert.deepEqual(first.body.pkColumns, ['id']);
+  assert.equal(first.body.hasMore, true);
+  const colIndex = (name: string, set: Array<{ name: string }>) => set.findIndex((c) => c.name === name);
+  const idIdx = colIndex('id', first.body.batch.sets[0].columns);
+  const firstIds = first.body.batch.sets[0].rows.map((row) => Number(row[idIdx]));
+  // 用末行主键做 after 游标取下一页，应与 offset=5 的结果一致（顺序、行数）。
+  const cursor = { id: firstIds[firstIds.length - 1] };
+  const byCursor = await api<{ keyset: boolean; sql: string; batch: { sets: Array<{ rows: unknown[][]; columns: Array<{ name: string }> }> } }>(
+    `/data?connectionId=${demo.id}&table=orders&limit=5&offset=0&after=${encodeURIComponent(JSON.stringify(cursor))}`,
+  );
+  assert.equal(byCursor.status, 200);
+  assert.equal(byCursor.body.keyset, true);
+  assert.match(byCursor.body.sql, /WHERE .*"id" > .*LIMIT 5/i, '键集分页应生成 WHERE id > ? 而非 OFFSET');
+  const nextIdx = colIndex('id', byCursor.body.batch.sets[0].columns);
+  const cursorIds = byCursor.body.batch.sets[0].rows.map((row) => Number(row[nextIdx]));
+  const viaOffset = await api<{ batch: { sets: Array<{ rows: unknown[][]; columns: Array<{ name: string }> }> } }>(
+    `/data?connectionId=${demo.id}&table=orders&limit=5&offset=5`,
+  );
+  const offIdx = colIndex('id', viaOffset.body.batch.sets[0].columns);
+  assert.deepEqual(cursorIds, viaOffset.body.batch.sets[0].rows.map((row) => Number(row[offIdx])), '键集游标结果应与 OFFSET 一致');
+  // 自定义排序不启用键集（游标只适用于默认主键序）。
+  const sorted = await api<{ keyset: boolean }>(`/data?connectionId=${demo.id}&table=orders&limit=5&orderBy=total_cents&orderDir=desc`);
+  assert.equal(sorted.body.keyset, true, '有主键即报告 keyset，但客户端仅在无排序时用 after');
+
   const readonly = await api<{ connection: ConnectionConfig }>('/connections', {
     method: 'POST',
     body: JSON.stringify({ name: 'Readonly demo', engine: 'sqlite', database: demo.database, readonly: true }),

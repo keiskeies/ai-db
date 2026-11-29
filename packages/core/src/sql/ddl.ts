@@ -1,6 +1,6 @@
 import { dialectOf } from '../engines';
 import type { DialectId, Engine, ForeignKeyInfo } from '../types';
-import { placeholder, quoteIdent, quoteQualified, sanitizeDefaultLiteral } from './ident';
+import { placeholder, quoteIdent, quoteLiteral, quoteQualified, sanitizeDefaultLiteral } from './ident';
 import { classifyStatement, splitStatements } from './classify';
 
 export interface ColumnDef {
@@ -343,6 +343,37 @@ export function buildSelectTable(
 export function buildCount(engine: Engine, table: string, schema?: string, where?: string): string {
   const filter = where ? ` WHERE ${where}` : '';
   return `SELECT COUNT(*) AS ${quoteIdent('count', engine)} FROM ${quoteQualified([schema, table], engine)}${filter}`;
+}
+
+/**
+ * 键集分页（docs/28 B4.1）：按上一行末键值构造「游标」条件，避免深分页 OFFSET 全表扫描。
+ * 仅用于「有主键、默认按主键排序」的表格数据浏览。
+ *
+ * columns 为主键列名（按序），directions 为每列排序方向，lastValues 为上一页最后一行
+ * 各键值（按同序）。单列：`col > v` / `col < v`；多列按行值展开成 (c1=v1 AND c2>v2) OR ...
+ * 值统一按字面量内联（本场景是只读浏览，不做参数化绑定），NULL 用 IS NULL。
+ */
+export function buildKeysetWhere(
+  engine: Engine,
+  columns: string[],
+  directions: Array<'asc' | 'desc'>,
+  lastValues: Array<string | number | null>,
+): string {
+  const n = columns.length;
+  const literal = (value: string | number | null): string =>
+    value === null ? 'NULL' : typeof value === 'number' ? String(value) : quoteLiteral(String(value));
+  const term = (upTo: number): string => {
+    const parts: string[] = [];
+    for (let k = 0; k < upTo; k++) {
+      parts.push(`${quoteIdent(columns[k], engine)} = ${literal(lastValues[k] ?? null)}`);
+    }
+    const op = directions[upTo] === 'desc' ? '<' : '>';
+    parts.push(`${quoteIdent(columns[upTo], engine)} ${op} ${literal(lastValues[upTo] ?? null)}`);
+    // 多段条件套上括号，避免依赖 AND/OR 结合优先级，语义更稳更好读。
+    return parts.length === 1 ? parts[0] : `(${parts.join(' AND ')})`;
+  };
+  const clause = Array.from({ length: n }, (_, i) => term(i)).join(' OR ');
+  return n === 1 ? clause : `( ${clause} )`;
 }
 
 export function buildInsert(engine: Engine, table: string, columns: string[], rows: number, schema?: string): string {

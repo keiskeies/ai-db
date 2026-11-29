@@ -121,6 +121,33 @@ export function DataView({ tab }: { tab: DataTab }) {
   const [sorts, setSorts] = useState<Array<{ column: string; dir: 'asc' | 'desc' }>>([]);
   const persistFilterState = useApp((s) => s.setFilterState);
 
+  // docs/28 B4.1：深表（≥10 万行、有主键、无自定义排序）用键集「加载更多」累积后续页。
+  // baseRows 永远是当前基础页，moreRows 是后续追加的页；游标随前进累加。
+  const [moreRows, setMoreRows] = useState<unknown[][]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const moreSeq = useRef(0);
+
+  // docs/28 B4.1：从某页结果取「末行主键」作为下一页的 after 游标。
+  const pkOfLastRow = (result: DataPage): Record<string, unknown> | null => {
+    const pks = result.pkColumns;
+    if (!pks?.length) return null;
+    const columns = result.batch.sets[0]?.columns ?? [];
+    const last = result.batch.sets[0]?.rows.at(-1);
+    if (!last) return null;
+    const cursor: Record<string, unknown> = {};
+    for (const pk of pks) {
+      const idx = columns.findIndex((c) => c.name === pk);
+      if (idx === -1) return null;
+      cursor[pk] = last[idx];
+    }
+    return cursor;
+  };
+
+  // docs/28 B4.1：键集深分页。有主键且无自定义排序时，「下一页」用 after 游标
+  // （WHERE pk > :last），深页只扫 limit 行；回退/首页/排序变化仍走 OFFSET。
+  // 游标是每页起点，随前进累加，故用 ref 而非 state，避免 load/effect 循环。
+  const cursorRef = useRef<Record<string, unknown> | null>(null);
+
   const [whereInput, setWhereInput] = useState(() => useApp.getState().filterStates[columnKey]?.draft ?? '');
   const [where, setWhere] = useState(() => useApp.getState().filterStates[columnKey]?.applied ?? '');
   const [filterStatus, setFilterStatus] = useState<'idle' | 'dirty' | 'applying' | 'error'>('idle');
@@ -166,6 +193,8 @@ export function DataView({ tab }: { tab: DataTab }) {
     const seq = ++loadSeq.current;
     setLoading(true);
     setError(null);
+    setMoreRows([]);
+    cursorRef.current = null;
     try {
       const result = await api.data({
         connectionId: tab.connectionId,
@@ -179,6 +208,10 @@ export function DataView({ tab }: { tab: DataTab }) {
       });
       if (seq !== loadSeq.current) return;
       setPage(result);
+      // 首屏用 OFFSET，但键集深分页前进时改用游标（loadMore）。首屏游标 = 本页末行主键。
+      if (result.keyset && result.pkColumns?.length && result.batch.sets[0]?.rows.length) {
+        cursorRef.current = pkOfLastRow(result);
+      }
     } catch (err: any) {
       if (seq !== loadSeq.current) return;
       setError(err?.message ?? tr("加载失败"));
@@ -187,6 +220,40 @@ export function DataView({ tab }: { tab: DataTab }) {
       if (seq === loadSeq.current) setLoading(false);
     }
   }, [tab.connectionId, tab.table, tab.database, limit, offset, sorts, where]);
+
+  // docs/28 B4.1：键集「加载更多」。从上一页末行主键继续，只扫 limit 行；累积到 moreRows。
+  const loadMore = useCallback(async () => {
+    const cursor = cursorRef.current;
+    if (!cursor || loadingMore) return;
+    const seq = ++moreSeq.current;
+    setLoadingMore(true);
+    try {
+      const result = await api.data({
+        connectionId: tab.connectionId,
+        table: tab.table,
+        database: tab.database,
+        limit,
+        orderBy: undefined,
+        orderDir: undefined,
+        where: where || undefined,
+        after: cursor,
+      });
+      if (seq !== moreSeq.current) return;
+      const pageRows = result.batch.sets[0]?.rows ?? [];
+      setMoreRows((prev) => [...prev, ...pageRows]);
+      const nextCursor = pkOfLastRow(result);
+      if (pageRows.length === 0 || !nextCursor) {
+        cursorRef.current = null; // 到尽头，禁止再加载
+      } else {
+        cursorRef.current = nextCursor;
+      }
+    } catch {
+      // 追加失败不破坏已显示数据；保持游标，允许再次点「加载更多」。
+      moreSeq.current -= 1;
+    } finally {
+      if (seq === moreSeq.current) setLoadingMore(false);
+    }
+  }, [tab.connectionId, tab.table, tab.database, limit, where, loadingMore]);
 
   useEffect(() => {
     void load();
@@ -216,6 +283,8 @@ export function DataView({ tab }: { tab: DataTab }) {
       if (seq !== filterReqSeqRef.current) return;
       setWhere(next);
       setPage(result);
+      setMoreRows([]);
+      cursorRef.current = result.keyset && result.pkColumns?.length && result.batch.sets[0]?.rows.length ? pkOfLastRow(result) : null;
       setFilterStatus('idle');
       if (offset !== 0) setOffset(0);
     } catch (err: any) {
@@ -259,8 +328,16 @@ export function DataView({ tab }: { tab: DataTab }) {
   const columns = page?.batch.sets[0]?.columns ?? [];
   const orderBy = sorts[0]?.column;
   const orderDir = sorts[0]?.dir ?? 'asc';
-  const rows = page?.batch.sets[0]?.rows ?? [];
+  const baseRows = page?.batch.sets[0]?.rows ?? [];
   const total = page?.total ?? 0;
+  const rows = useMemo(
+    () => (moreRows.length ? [...baseRows, ...moreRows] : baseRows),
+    [baseRows, moreRows],
+  );
+  // 键集深分页开关：主键表且无自定义排序时启用；仅对真正深表（≥10 万行）改默认交互。
+  const keysetActive = !!(page?.keyset) && sorts.length === 0;
+  const useLoadMore = keysetActive && total >= 100000;
+  const totalRows = rows.length;
   const printHtml = useMemo(() => {
     const sourceRows = printRows ?? rows;
     const sourceTotal = printTotal || total;
@@ -347,7 +424,7 @@ export function DataView({ tab }: { tab: DataTab }) {
 
   const rowKey = (rowIndex: number): Record<string, unknown> | null => {
     if (!canEdit || !page) return null;
-    const values = page.batch.sets[0]?.rows[rowIndex];
+    const values = rows[rowIndex];
     if (!values) return null;
     const names = page.batch.sets[0].columns.map((c) => c.name);
     const key: Record<string, unknown> = {};
@@ -1028,21 +1105,33 @@ export function DataView({ tab }: { tab: DataTab }) {
         </span>
         {page?.batch.sets[0]?.truncated ? <span className="badge write">{tr("结果已截断")}</span> : null}
         <div className="pager">
-          <Select className="select" style={{ height: 24, fontSize: 11 }} value={limit} onChange={(e) => { setLimit(Number(e.target.value)); setOffset(0); }} data-testid="data-page-size">
+          <Select className="select" style={{ height: 24, fontSize: 11 }} value={limit} onChange={(e) => { setLimit(Number(e.target.value)); setOffset(0); setMoreRows([]); }} data-testid="data-page-size">
             {[50, 100, 200, 500].map((n) => (
               <Option key={n} value={n}>
                 {n}{tr(" / 页 ")}</Option>
             ))}
           </Select>
-          <button className="btn ghost" disabled={offset <= 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
+          <button className="btn ghost" disabled={offset <= 0} onClick={() => { setOffset(Math.max(0, offset - limit)); setMoreRows([]); }}>
             ‹
           </button>
           <span style={{ minWidth: 54, textAlign: 'center' }}>
-            {currentPage} / {totalPages}
+            {useLoadMore ? `${totalRows.toLocaleString()} / ${total.toLocaleString()}` : `${currentPage} / ${totalPages}`}
           </span>
-          <button className="btn ghost" disabled={currentPage >= totalPages} onClick={() => setOffset(offset + limit)}>
-            ›
-          </button>
+          {useLoadMore ? (
+            <button
+              className="btn ghost"
+              data-testid="load-more"
+              disabled={loadingMore || cursorRef.current === null}
+              onClick={() => void loadMore()}
+              title={tr("加载更多（按主键续读）")}
+            >
+              {loadingMore ? tr("加载中…") : tr("加载更多")}
+            </button>
+          ) : (
+            <button className="btn ghost" disabled={currentPage >= totalPages} onClick={() => { setOffset(offset + limit); setMoreRows([]); }}>
+              ›
+            </button>
+          )}
         </div>
       </div>
 

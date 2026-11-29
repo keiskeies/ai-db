@@ -12,6 +12,7 @@ import {
   buildDeleteMany,
   buildInsert,
   buildSelectTable,
+  buildKeysetWhere,
   buildUpdate,
   quoteIdent,
   maskByConnection,
@@ -217,12 +218,30 @@ export function createQueryRouter(deps: ApiDeps): Router {
         .filter((column) => column.primaryKey)
         .map((column) => `${quoteIdent(column.name, conn.engine)} ASC`);
       const orderBy = orderParts.length ? orderParts.join(', ') : fallbackOrder.length ? fallbackOrder.join(', ') : undefined;
+      const pkCols = (table.columns ?? []).filter((column) => column.primaryKey);
+      // docs/28 B4.1 键集分页：有主键、无自定义排序、且带 after 游标时，改用
+      // `WHERE (pk 游标)` + LIMIT，不扫全表，深页耗时稳定。offset 仅作兼容保留。
+      let keysetWhere: string | undefined;
+      const afterRaw = str(req.query.after);
+      if (afterRaw && pkCols.length && !orderCols.length) {
+        try {
+          const after = JSON.parse(afterRaw) as Record<string, unknown>;
+          if (pkCols.every((c) => after[c.name] !== undefined)) {
+            keysetWhere = buildKeysetWhere(conn.engine, pkCols.map((c) => c.name), pkCols.map(() => 'asc'), pkCols.map((c) => after[c.name] as string | number | null));
+          }
+        } catch {
+          keysetWhere = undefined;
+        }
+      }
+      const userWhere = str(req.query.where);
+      const effectiveWhere = keysetWhere ? (userWhere ? `${userWhere} AND ${keysetWhere}` : keysetWhere) : userWhere;
+      const effectiveOffset = keysetWhere ? 0 : offset;
       const sql = buildSelectTable(conn.engine, table.name, {
         schema: engineUsesSchema(conn.engine) ? table.schema : undefined,
-        where: str(req.query.where),
+        where: effectiveWhere,
         orderBy,
         limit,
-        offset,
+        offset: effectiveOffset,
       });
       const batch = await manager.query(connectionId, sql, {
         database,
@@ -234,6 +253,7 @@ export function createQueryRouter(deps: ApiDeps): Router {
       });
       const countSql = buildCount(conn.engine, table.name, engineUsesSchema(conn.engine) ? table.schema : undefined, str(req.query.where));
       const countBatch = await manager.query(connectionId, countSql, { database, maxRows: 1, allowMulti: false, autoLimit: false, actor: 'user' });
+      const dataRows = batch.sets[0]?.rows ?? [];
       // B4.3：敏感列在返回前脱敏，网格看到的值与导出、Agent 结果一致。
       res.json({
         batch: maskBatch(conn, batch),
@@ -242,6 +262,10 @@ export function createQueryRouter(deps: ApiDeps): Router {
         limit,
         offset,
         sql,
+        // B4.1：告诉客户端该表可走键集游标及主键列，末行满页即「还有更多」。
+        keyset: pkCols.length > 0,
+        pkColumns: pkCols.map((c) => c.name),
+        hasMore: dataRows.length === limit,
       });
     }),
   );

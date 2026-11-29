@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildAlterTable, buildCount, buildCreateTable, buildDeleteMany, buildExplain, buildInsert, buildMonthlySeriesExpr, buildRenameTable, buildSelectTable, buildTableMaintenance } from '../src/sql/ddl';
+import { buildAlterTable, buildCount, buildCreateTable, buildDeleteMany, buildExplain, buildInsert, buildKeysetWhere, buildMonthlySeriesExpr, buildRenameTable, buildSelectTable, buildTableMaintenance } from '../src/sql/ddl';
 import { ENGINES } from '../src/engines';
 import type { DialectId } from '../src/types';
 
@@ -187,6 +187,22 @@ test('count reuses the grid filter so totals and paging agree', () => {
   assert.equal(
     buildCount('mysql', 'orders', 'shop', "status = 'PAID'"),
     "SELECT COUNT(*) AS `count` FROM `shop`.`orders` WHERE status = 'PAID'",
+  );
+});
+
+test('buildKeysetWhere emits single- and multi-column cursors per dialect', () => {
+  // 单列主键、asc：id > 9（mysql 反引号）
+  assert.equal(buildKeysetWhere('mysql', ['id'], ['asc'], [9]), '`id` > 9');
+  // 单列、desc：id < 9（postgresql 双引号）
+  assert.equal(buildKeysetWhere('postgresql', ['id'], ['desc'], [9]), '"id" < 9');
+  // 字符串键值加引号，单引号翻倍转义
+  assert.equal(buildKeysetWhere('mysql', ['name'], ['asc'], ["O'Brien"]), "`name` > 'O''Brien'");
+  // NULL 键值 → IS NULL 比较
+  assert.equal(buildKeysetWhere('sqlite', ['id'], ['asc'], [null]), '"id" > NULL');
+  // 复合主键 (region, id) 升序：行值游标展开成 OR 组（term0 先，term1 后）
+  assert.equal(
+    buildKeysetWhere('mysql', ['region', 'id'], ['asc', 'asc'], ['AP', 7]),
+    "( `region` > 'AP' OR (`region` = 'AP' AND `id` > 7) )",
   );
 });
 
