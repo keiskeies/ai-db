@@ -69,6 +69,8 @@ export function SettingsModal() {
   const settingsTab = useApp((s) => s.settingsTab);
   const settings = useApp((s) => s.settings);
   const t = useApp((s) => s.t);
+  const density = useApp((s) => s.density);
+  const setDensity = useApp((s) => s.setDensity);
   const setOpen = useApp((s) => s.setSettingsOpen);
   const saveSettings = useApp((s) => s.saveSettings);
   const notify = useApp((s) => s.notify);
@@ -753,6 +755,17 @@ export function SettingsModal() {
                       <Option value="dark">{t('dark')}</Option>
                       <Option value="light">{t('light')}</Option>
                       <Option value="system">{tr("跟随系统")}</Option>
+                    </Select>
+                  </div>
+                  <div className="field">
+                    <label>{tr("密度")}</label>
+                    <Select
+                      className="select"
+                      value={density}
+                      onChange={(e) => setDensity(e.target.value as 'compact' | 'comfortable')}
+                    >
+                      <Option value="compact">{tr("紧凑")}</Option>
+                      <Option value="comfortable">{tr("舒适")}</Option>
                     </Select>
                   </div>
                   <div className="field">

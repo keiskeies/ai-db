@@ -190,6 +190,7 @@ export default function App() {
   const setAgentOpen = useApp((s) => s.setAgentOpen);
   const sidebarOpen = useApp((s) => s.sidebarOpen);
   const toggleSidebar = useApp((s) => s.toggleSidebar);
+  const density = useApp((s) => s.density);
   const sidebarWidth = useApp((s) => s.sidebarWidth);
   const setSidebarWidth = useApp((s) => s.setSidebarWidth);
   const agentWidth = useApp((s) => s.agentWidth);
@@ -234,6 +235,10 @@ export default function App() {
     const dark = settings.theme === 'dark' || (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   }, [settings.theme]);
+
+  useEffect(() => {
+    document.documentElement.dataset.density = density;
+  }, [density]);
 
   useEffect(() => {
     // 原生菜单（macOS 走屏幕顶部，Windows / Linux 排在标题栏下方）。文案由 tr() 生成，
