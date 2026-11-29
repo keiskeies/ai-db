@@ -588,6 +588,7 @@ export function Toasts() {
             </div>
             {t.detail ? <div className="t-detail">{t.detail}</div> : null}
           </div>
+          {t.action ? <button className="t-action" data-testid={t.action.testId ?? 'toast-action'} onClick={() => { t.action!.onClick(); dismiss(t.id); }}>{t.action.label}</button> : null}
           <button className="icon-btn" onClick={() => dismiss(t.id)}>
             <X size={12} />
           </button>

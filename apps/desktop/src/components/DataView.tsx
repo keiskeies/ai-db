@@ -554,6 +554,24 @@ export function DataView({ tab }: { tab: DataTab }) {
       notify('info', tr("空值未提交：请用删除操作清空该单元格"));
       return;
     }
+    // docs/28 B4.2 单元格撤销：记住写入前的原值（含 null），成功后挂一条 5s 内可点的「撤销」。
+    const original: unknown = rows[rowIndex]?.[colIndex];
+    const undo = async () => {
+      try {
+        await api.rows({
+          connectionId: tab.connectionId,
+          database: tab.database,
+          table: tab.table,
+          op: 'update',
+          values: { [column]: original },
+          key,
+        });
+        notify('success', tr("已撤销 {0}", [column]));
+        setRefreshKey((k) => k + 1);
+      } catch (err: any) {
+        notify('error', tr("撤销失败"), err?.message);
+      }
+    };
     try {
       await api.rows({
         connectionId: tab.connectionId,
@@ -563,7 +581,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         values: { [column]: value },
         key,
       });
-      notify('success', tr("已更新 1 行"), column);
+      notify('success', tr("已更新 1 行"), column, { label: tr("撤销更改"), testId: 'cell-undo', onClick: () => void undo() });
       setRefreshKey((k) => k + 1);
     } catch (err: any) {
       notify('error', tr("更新失败"), err?.message);
@@ -589,6 +607,28 @@ export function DataView({ tab }: { tab: DataTab }) {
       notify('info', tr("没有改动"));
       return;
     }
+    // docs/28 B4.2：记录改动前各列原值（含 null），保存成功后一次性撤销整批改动。
+    const rawRow = rows[formRow] ?? [];
+    const originals: Record<string, unknown> = {};
+    columns.forEach((column, index) => {
+      if (changes[column.name] !== undefined) originals[column.name] = rawRow[index];
+    });
+    const undo = async () => {
+      try {
+        await api.rows({
+          connectionId: tab.connectionId,
+          database: tab.database,
+          table: tab.table,
+          op: 'update',
+          values: originals,
+          key,
+        });
+        notify('success', tr("已撤销 {0}", [Object.keys(changes).join(', ')]));
+        setRefreshKey((value) => value + 1);
+      } catch (err: any) {
+        notify('error', tr("撤销失败"), err?.message);
+      }
+    };
     setFormSaving(true);
     try {
       await api.rows({
@@ -599,7 +639,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         values: changes,
         key,
       });
-      notify('success', tr("已更新 1 行"), Object.keys(changes).join(', '));
+      notify('success', tr("已更新 1 行"), Object.keys(changes).join(', '), { label: tr("撤销更改"), testId: 'form-undo', onClick: () => void undo() });
       setRefreshKey((value) => value + 1);
     } catch (err: any) {
       notify('error', tr("更新失败"), err?.message);

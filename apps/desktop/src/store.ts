@@ -137,6 +137,8 @@ export interface Toast {
   detail?: string;
   /** 同文案合并计数（成功类去重：1.5s 窗口内合并显示 ×N） */
   count?: number;
+  /** 可选的次级动作（docs/28 B4.2 撤销）：随 toast 一起显示，点击后自动关闭本条 */
+  action?: { label: string; onClick: () => void; testId?: string };
 }
 
 export interface ConnectionEditorState {
@@ -322,7 +324,7 @@ interface AppStore {
 
   boot: () => Promise<void>;
   t: (key: I18nKey | string, vars?: I18nVars) => string;
-  notify: (kind: Toast['kind'], message: string, detail?: string) => void;
+  notify: (kind: Toast['kind'], message: string, detail?: string, action?: Toast['action']) => void;
   dismissToast: (id: string) => void;
 
   loadSchema: (connectionId: string, refresh?: boolean, database?: string) => Promise<void>;
@@ -440,7 +442,7 @@ let currentAbort: AbortController | undefined;
 const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const dedupeKey = (message: string, detail?: string) => `${message}\u0000${detail ?? ''}`;
 /** 去重窗口：成功 1.5s、错误 5s；窗口结束只解除去重，不负责 toast 消失。 */
-const toastDedupe = new Map<string, { id: string; count: number; windowTimer: ReturnType<typeof setTimeout> }>();
+const toastDedupe = new Map<string, { id: string; count: number; windowTimer: ReturnType<typeof setTimeout>; action?: Toast['action'] }>();
 const SUCCESS_TOAST_MS = 4200;
 const SUCCESS_DEDUPE_MS = 1500;
 const ERROR_DEDUPE_MS = 5000;
@@ -718,7 +720,7 @@ export const useApp = create<AppStore>((set, get) => ({
 
   t: (key, vars) => translate(get().settings.locale, key, vars),
 
-  notify: (kind, message, detail) => {
+  notify: (kind, message, detail, action) => {
     const key = dedupeKey(message, detail);
     const existing = toastDedupe.get(key);
     // 去重表按 id 索引 toasts：toast 被手动关闭或超过 3 条被挤掉后，条目可能已经不在列表里。
@@ -728,9 +730,11 @@ export const useApp = create<AppStore>((set, get) => ({
       const nextCount = kind === 'error' ? existing.count : existing.count + 1;
       clearTimeout(existing.windowTimer);
       const windowTimer = setTimeout(() => toastDedupe.delete(key), kind === 'error' ? ERROR_DEDUPE_MS : SUCCESS_DEDUPE_MS);
-      toastDedupe.set(key, { ...existing, count: nextCount, windowTimer });
+      // 合并时刷新动作（撤销要指向最新一次改动），未提供则保留原动作
+      const mergedAction = action ?? existing.action;
+      toastDedupe.set(key, { ...existing, count: nextCount, windowTimer, action: mergedAction });
       set((s) => ({
-        toasts: s.toasts.map((t) => (t.id === existing.id ? { ...t, count: nextCount } : t)),
+        toasts: s.toasts.map((t) => (t.id === existing.id ? { ...t, count: nextCount, action: mergedAction } : t)),
       }));
       return;
     }
@@ -741,11 +745,11 @@ export const useApp = create<AppStore>((set, get) => ({
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     set((s) => {
       // 最多显示 3 条，超出时最早的自动收起
-      const next = [...s.toasts, { id, kind, message, detail, count: 1 }];
+      const next = [...s.toasts, { id, kind, message, detail, count: 1, action }];
       return { toasts: next.length > 3 ? next.slice(next.length - 3) : next };
     });
     const windowTimer = setTimeout(() => toastDedupe.delete(key), kind === 'error' ? ERROR_DEDUPE_MS : SUCCESS_DEDUPE_MS);
-    toastDedupe.set(key, { id, count: 1, windowTimer });
+    toastDedupe.set(key, { id, count: 1, windowTimer, action });
     // 错误 toast 不自动消失，需手动关闭；成功/信息按固定时长收起
     if (kind !== 'error') {
       const timer = setTimeout(() => get().dismissToast(id), SUCCESS_TOAST_MS);
