@@ -146,6 +146,18 @@ export function SettingsModal() {
   }, [open, settings, loadDevices]);
 
   useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, setOpen]);
+
+  useEffect(() => {
     if (!open || tab !== 'data') return;
     setDataLoading(true);
     Promise.all([api.audit({ limit: 40 }), api.backups()])

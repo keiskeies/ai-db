@@ -1,4 +1,4 @@
-import { createElement, lazy, Suspense, useState } from 'react';
+import { createElement, lazy, Suspense, useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   BarChart3,
@@ -62,6 +62,15 @@ export function ToolsHub() {
   const openTools = useApp((s) => s.openTools);
   const close = useApp((s) => s.closeTools);
   const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') close();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, close]);
 
   if (!open) return null;
   const visible = TOOL_LIST.filter((tool) => !query || `${tool.label}${tool.desc}`.toLowerCase().includes(query.toLowerCase()));

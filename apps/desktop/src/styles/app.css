@@ -1333,6 +1333,16 @@ details[open] > summary::before { transform: rotate(45deg); opacity: .7; }
 @keyframes slideIn { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
 @keyframes dropIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 
+/* 尊重系统「减少动态效果」：关掉所有动画与过渡（docs/28 B6），保留终态样式 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 @media (max-width: 1240px) {
   /* 欢迎页的响应式规则见 home.css */
 }

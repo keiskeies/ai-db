@@ -203,6 +203,15 @@ export function ChartView({ chart, onOpenEditor, typeOverride, maxPoints = 12, z
   const [hover, setHover] = useState<{ x: number; y: number; text: string } | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!zoomOpen) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setZoomOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [zoomOpen]);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [fillHeight, setFillHeight] = useState<number | undefined>(undefined);
   const dark = useDocumentDark();
