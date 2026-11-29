@@ -1370,13 +1370,17 @@ details[open] > summary::before { transform: rotate(45deg); opacity: .7; }
   .statusbar .count, .statusbar .version { display: none; }
 }
 
-[data-density='comfortable'] .data-grid td { height: 34px; }
+[data-density='comfortable'] .data-grid td { height: 34px; font-size: 12px; }
+[data-density='comfortable'] .data-grid td.editing input,
+[data-density='comfortable'] .data-grid td.editing .cell-editor input { font-size: 12px; }
 [data-density='comfortable'] .tree-node { height: 29px; }
 [data-density='comfortable'] .conn-row { height: 34px; }
 /* 舒适密度：放大长会话/阅读型区块的行高，降低密集阅读成本（docs/28 B6） */
 [data-density='comfortable'] .bubble { padding: 8px 12px; }
-[data-density='comfortable'] .bubble p { line-height: 1.7; }
-[data-density='comfortable'] .data-grid td.editing { height: 34px; }
+[data-density='comfortable'] .bubble p { line-height: 1.7; font-size: 12px; }
+[data-density='comfortable'] table.designer-grid { font-size: 12px; }
+[data-density='comfortable'] .messages-panel { font-size: 12px; }
+[data-density='comfortable'] .history-item .sql { font-size: 12px; }
 
 /* ---------- ER / relationships ---------- */
 /* 图视图：以前整块靠内联样式，且引用了不存在的 --border/--surface，等于没底色 */
