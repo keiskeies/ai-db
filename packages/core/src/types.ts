@@ -648,6 +648,8 @@ export interface FeatureSettings {
   pipelines: boolean;
   /** 允许流水线里的 JS/Python 脚本步骤。脚本以子进程执行用户代码，默认关闭。 */
   pipelineScripts: boolean;
+  /** 允许 CLI 配对（aidb CLI / CI 集成）；关闭后 /pair/cli/* 拒绝创建新的只读凭据。 */
+  cli: boolean;
 }
 
 export type SearchBackendId =
@@ -790,7 +792,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     baseUrl: 'https://api.openai.com/v1',
     model: 'text-embedding-3-small',
   },
-  features: { skills: true, reportDeck: true, mcp: true, pipelines: true, pipelineScripts: false },
+  features: { skills: true, reportDeck: true, mcp: true, pipelines: true, pipelineScripts: false, cli: true },
   search: {
     /** 只默认启用实测可达的免密钥后端；DuckDuckGo/SearXNG 需代理或自建，改为手动开启。 */
     enabled: ['exa', 'parallel', 'bing'],
@@ -937,7 +939,7 @@ export interface BackupInfo {
   createdAt: string;
 }
 
-export type DeviceScope = 'admin' | 'device' | 'mcp:readonly';
+export type DeviceScope = 'admin' | 'device' | 'mcp:readonly' | 'cli:readonly';
 
 export interface DeviceConnectionPermission {
   deviceId: string;

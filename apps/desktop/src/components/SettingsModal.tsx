@@ -22,6 +22,7 @@ import {
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import type { AgentModelConfig, AgentModelEntry, AppSettings, AuditEntry, BackupInfo, ModelInputModality, ModelPricing, ModelProfile, ModelReasoningTier, ModelTrait, ProviderKind, ProviderPreset } from '@aidb/core';
@@ -78,13 +79,16 @@ export function SettingsModal() {
   const notify = useApp((s) => s.notify);
   const pairing = useApp((s) => s.pairing);
   const mcpPairing = useApp((s) => s.mcpPairing);
+  const cliPairing = useApp((s) => s.cliPairing);
   const devices = useApp((s) => s.devices);
   const startPairing = useApp((s) => s.startPairing);
   const startMcpPairing = useApp((s) => s.startMcpPairing);
-  // 移动端与 MCP 两张卡片共用一个 60 秒倒计时：任一配对码存在时每秒刷新，归零后显示过期。
-  const now = useNow(Boolean(pairing || mcpPairing));
+  const startCliPairing = useApp((s) => s.startCliPairing);
+  // 移动端、MCP 与 CLI 三张配对卡片各自独立 60 秒倒计时：任一配对码存在时每秒刷新，归零后显示过期。
+  const now = useNow(Boolean(pairing || mcpPairing || cliPairing));
   const mobileSecondsLeft = pairing ? secondsLeft(pairing.createdAt, pairing.expiresIn, now) : 0;
   const mcpSecondsLeft = mcpPairing ? secondsLeft(mcpPairing.createdAt, mcpPairing.expiresIn, now) : 0;
+  const cliSecondsLeft = cliPairing ? secondsLeft(cliPairing.createdAt, cliPairing.expiresIn, now) : 0;
   const loadDevices = useApp((s) => s.loadDevices);
   const revokeDevice = useApp((s) => s.revokeDevice);
 
@@ -1170,6 +1174,36 @@ export function SettingsModal() {
                     <p className="hint" style={{ marginTop: 8 }}>{t('mcpPairHint')}</p>
                   )}
                 </div>
+                <div className="setting-card">
+                  <div className="row">
+                    <Terminal size={14} />
+                    <strong style={{ fontSize: 12 }}>{t('cliPairing')}</strong>
+                    <div className="spacer" />
+                    <button className="btn small" onClick={() => void startCliPairing()}>
+                      <RefreshCw size={11} /> {t('startCliPairing')}
+                    </button>
+                  </div>
+                  {cliPairing ? (
+                    <div className="pair-panel">
+                      <div className="pair-info">
+                        <div className="row">
+                          <span className="mono" style={{ fontSize: 26, letterSpacing: 8, color: 'var(--agent)' }}>{cliPairing.code}</span>
+                          <span className={cliSecondsLeft > 0 ? 'badge write' : 'badge destructive'} data-testid="cli-pair-countdown">
+                            {cliSecondsLeft > 0 ? tr("剩余 {0} 秒", { 0: cliSecondsLeft }) : tr("配对码已过期")}
+                          </span>
+                          <div className="spacer" />
+                          <button className="icon-btn" title={tr("复制配对码")} onClick={() => void navigator.clipboard.writeText(cliPairing.code)}>
+                            <ShieldCheck size={14} />
+                          </button>
+                        </div>
+                        <p className="hint">{t('cliPairHint')}</p>
+                        <p className="hint">{tr("Bridge 地址：")}{cliPairing.url ?? `${cliPairing.host}:${cliPairing.port}`}</p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="hint" style={{ marginTop: 8 }}>{t('cliPairHint')}</p>
+                  )}
+                </div>
                 <div>
                   <h3 style={{ marginBottom: 8 }}>{t('devices')}</h3>
                   {devices.length ? (
@@ -1177,6 +1211,7 @@ export function SettingsModal() {
                       <div key={device.id} className="setting-card row" style={{ marginBottom: 6 }}>
                         <span className="badge">{device.platform}</span>
                         {device.scope === 'mcp:readonly' && <span className="badge">{tr("只读 MCP")}</span>}
+                        {device.scope === 'cli:readonly' && <span className="badge">{tr("只读 CLI")}</span>}
                         <div style={{ flex: 1 }}>
                           <div style={{ fontSize: 12 }}>{device.name}</div>
                           <div className="muted" style={{ fontSize: 10 }}>{tr("配对于 ")}{formatRelative(device.pairedAt)}</div>

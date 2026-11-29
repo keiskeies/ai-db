@@ -36,6 +36,8 @@ export interface ApiDeps {
   pairCodes: Map<string, { expiresAt: number }>;
   /** MCP 配对专用码池，与移动端 pairCodes 完全隔离，防止跨端点铸造凭据。 */
   mcpPairCodes: Map<string, { expiresAt: number }>;
+  /** CLI 配对专用码池，与移动端/MCP 码池隔离；scope 由服务端固定为 cli:readonly。 */
+  cliPairCodes: Map<string, { expiresAt: number }>;
   scheduler: JobScheduler;
   events: GatewayEvents;
   commands: CommandRunner;

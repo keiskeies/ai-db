@@ -78,7 +78,7 @@ export function createPairingRouter(deps: ApiDeps): Router {
     });
   }
 
-  function claimPair(pool: Map<string, PairEntry>, bucket: string, scope: 'device' | 'mcp:readonly', defaultName: string) {
+  function claimPair(pool: Map<string, PairEntry>, bucket: string, scope: 'device' | 'mcp:readonly' | 'cli:readonly', defaultName: string) {
     return ah(async (req, res) => {
       if (!allowPairHit(bucket, req, 10, 5 * 60_000)) {
         pairRateLimited(res, 300);
@@ -112,6 +112,12 @@ export function createPairingRouter(deps: ApiDeps): Router {
     return false;
   };
 
+  const cliPairingEnabled = (res: Response): boolean => {
+    if (store.getSettings().features.cli) return true;
+    res.status(403).json({ error: { code: 'FEATURE_DISABLED', message: 'CLI 已在设置中关闭' } });
+    return false;
+  };
+
   router.post('/pair/start', startPair(deps.pairCodes, 'start', true));
   router.post('/pair/claim', claimPair(deps.pairCodes, 'claim', 'device', '移动设备'));
 
@@ -123,6 +129,17 @@ export function createPairingRouter(deps: ApiDeps): Router {
     if (!mcpPairingEnabled(res)) return;
     next();
   }, claimPair(deps.mcpPairCodes, 'mcp-claim', 'mcp:readonly', 'MCP Client'));
+
+  // CLI 配对：与移动端/MCP 完全隔离的码池，scope 服务端固定为 cli:readonly（默认只读）。
+  // 出站凭据只能走只读数据接口；写操作在 /query 用 splitStatements + readonlyViolation 复查（见 routes.ts）。
+  router.post('/pair/cli/start', (req, res, next) => {
+    if (!cliPairingEnabled(res)) return;
+    next();
+  }, startPair(deps.cliPairCodes, 'cli-start', false, true));
+  router.post('/pair/cli/claim', (req, res, next) => {
+    if (!cliPairingEnabled(res)) return;
+    next();
+  }, claimPair(deps.cliPairCodes, 'cli-claim', 'cli:readonly', 'CLI Client'));
 
   const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
     if (res.locals.device && res.locals.device.scope !== 'admin') {

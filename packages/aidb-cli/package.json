@@ -1,0 +1,22 @@
+{
+  "name": "@aidb-studio/cli",
+  "version": "0.1.0",
+  "description": "AiDB Studio CLI — run read-only queries, schema and exports from scripts and CI",
+  "type": "module",
+  "bin": {
+    "aidb": "bin/aidb.mjs"
+  },
+  "exports": {
+    ".": "./bin/index.mjs"
+  },
+  "files": [
+    "bin"
+  ],
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT"
+}

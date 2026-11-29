@@ -359,9 +359,11 @@ export interface QueryResult {
 | POST | `/pair/claim` | 移动端兑换：`{code, deviceName, platform}` → `{token, device, bridge}`；`scope` 服务端硬编码 `device`，忽略请求体，连接访问需管理员授权 |
 | POST | `/pair/mcp/start` | 桌面发起**MCP 客户端**配对：`{code, expiresIn=60, host, port, url}`；`url` 为网关自身监听地址（不受请求 Host 影响）；需主令牌；`features.mcp=false` 时 403 |
 | POST | `/pair/mcp/claim` | MCP 兑换：`{code, deviceName, platform}` → `{token, device, bridge}`；`scope` 服务端硬编码 `mcp:readonly`，忽略请求体 |
+| POST | `/pair/cli/start` | 桌面发起 **CLI** 配对：`{code, expiresIn=60}`；需主令牌；`features.cli=false` 时 403 |
+| POST | `/pair/cli/claim` | CLI 兑换：`{code, deviceName, platform}` → `{token, device}`；`scope` 服务端硬编码 `cli:readonly`，忽略请求体；仅凭码即可兑换（该端点开放） |
 | GET | `/devices` · DELETE `/devices/:id` | 设备管理（返回 `scope`）；吊销后 token 立即失效 |
 
-移动端与 MCP 是**两条隔离链路**：各自独立端点、独立码池（`pairCodes` / `mcpPairCodes`）、
+移动端、MCP 与 CLI 是**三条隔离链路**：各自独立端点、独立码池（`pairCodes` / `mcpPairCodes` / `cliPairCodes`）、
 各自独立的限流桶，码不能跨端点兑换（跨池一律 `401 PAIR_INVALID`）。`scope` 不再来自请求体，
 调用方无法铸造另一种凭据。
 
@@ -377,6 +379,7 @@ export interface QueryResult {
 ### 3.1 认证
 - 桌面：Electron 主进程启动内嵌 Bridge 并注入随机会话 token，仅经 IPC 传给渲染层内存；浏览器访问需显式配置 Bearer token。请求头均为 `Authorization: Bearer`。
 - 移动：配对得到的设备 token（数据库仅存 SHA-256）；桥重启仍有效；可吊销。默认无连接访问权，管理员需在设备权限中逐项授权；Agent 仅允许 `readonly` / `ask` 模式。
+- CLI（`cli:readonly`）：配对流程同移动端但独立码池；连接列表只回脱敏视图（无 host/凭据/SSH），只能读 schema/表结构与数据，凡带 `body.sql` 的 `/query` `/export` 均逐条校验，写语句直接 `403 READONLY`（含 `--allow-write` 后仍被服务端拒绝）。面向脚本/CI 的凭据永久只读，写能力留给后续受控写 scope。
 - 所有请求写审计（读操作仅记录 query 类）。
 
 ### 3.2 SSH 主机信任

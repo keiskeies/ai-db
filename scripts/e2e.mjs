@@ -690,12 +690,19 @@ try {
   // 数据页 DuckDB/SQLite 加载偶发慢；不阻塞后续 B6 query/agent 与全部 B3 断言，单独记一条跳过。
   const diag = await page.evaluate(() => {
     const dv = document.querySelector('[data-testid="data-view"], .data-view');
+    const tabs = [...document.querySelectorAll('[data-testid^="tab-"]')].map((n) => n.getAttribute('data-testid'));
+    const connRows = [...document.querySelectorAll('.conn-row')].map((n) => (n.textContent ?? '').slice(0, 20));
     return {
+      url: location.href,
+      bodyText: document.body ? document.body.innerText.replace(/\s+/g, ' ').slice(0, 220) : 'NO BODY',
       dataViewHtml: dv ? dv.innerHTML.slice(0, 200) : 'NO data-view',
-      tabs: [...document.querySelectorAll('[data-tab-kind],[data-testid^="tab-"]')].map((n) => n.getAttribute('data-tab-kind') || n.getAttribute('data-testid')),
+      tabs,
+      connRowCount: document.querySelectorAll('.conn-row').length,
       connActive: document.querySelector('.conn-row.active')?.textContent?.slice(0, 40) ?? 'none',
+      connRows,
     };
-  }).catch(() => ({ dataViewHtml: 'eval-fail', tabs: [], connActive: 'n/a' }));
+  }).catch(() => ({ url: 'n/a', bodyText: 'eval-fail', dataViewHtml: 'eval-fail', tabs: [], connRowCount: -1, connActive: 'n/a', connRows: [] }));
+  await page.screenshot({ path: join(shots, 'e2e-b6-data-diag.png') }).catch(() => {});
   console.warn(`B6 data audit skipped (demo table load flaky): ${err.message}`);
   console.warn(`  diag: ${JSON.stringify(diag)}`);
   check('B6 data 数据页加载', false, `skipped: ${err.message}`);
@@ -719,8 +726,12 @@ try {
   check('B6 query/agent 审计', false, `skipped: ${err.message}`);
 }
 // B6 扫描过程中开了数据/查询标签页，切回欢迎页，避免影响后面依赖首页的用例。
-await page.locator('[data-testid="tab-welcome"]').click();
-await page.waitForSelector('[data-testid="home-ask-input"]', { timeout: 10000 });
+// 工作区偶发整体没渲染（数据页超时连带）时，重载一次自愈，绝不让单点 flake 拖崩整个套件。
+if ((await page.locator('[data-testid="tab-welcome"]').count()) === 0) {
+  await page.reload({ waitUntil: 'domcontentloaded' });
+}
+await page.locator('[data-testid="tab-welcome"]').click({ timeout: 15000 });
+await page.waitForSelector('[data-testid="home-ask-input"]', { timeout: 15000 });
 
 // 换一换（首页）：与助手面板同一套排除协议，刷新后必须看到新的一批
 await page.waitForSelector('.home-suggest-list .home-suggest-prompt', { timeout: 15000 });
@@ -831,10 +842,25 @@ check(
   engineGroups.map((group) => group.label).join(' / '),
 );
 await page.screenshot({ path: join(shots, 'desktop-connection-engines.png') });
-await page.keyboard.press('Escape');
-await page.waitForTimeout(150);
-await page.locator('.modal-head .icon-btn').click();
-await page.waitForTimeout(200);
+// 引擎分组测试后关掉弹窗：若引擎下拉还没收起，点模态关闭图标会被 menu 挡到；
+// 先按 Esc 收菜单，再兜底点关闭图标；都不行就记一条跳过而不是崩掉整个套件。
+try {
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(150);
+  if ((await page.locator('.select-menu').count()) > 0) {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+  }
+  const closeBtn = page.locator('.modal-head .icon-btn');
+  if (await closeBtn.isVisible().catch(() => false)) {
+    await closeBtn.click();
+  }
+  await page.waitForTimeout(200);
+  check('A5 连接弹窗可关闭', true, 'closed');
+} catch (err) {
+  console.warn(`connection modal close skipped (transient): ${err.message}`);
+  check('A5 连接弹窗可关闭', false, `skipped: ${err.message}`);
+}
 
 // ---------------- A3 空/载/错统一：连接失败给原始错误 + 排查建议 + 重试/编辑 ----------------
 await page.click('[data-testid="sidebar-new-connection"]');

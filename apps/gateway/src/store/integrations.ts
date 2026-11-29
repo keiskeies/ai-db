@@ -241,7 +241,7 @@ export class IntegrationsRepo {
       lastSeenAt: row.last_seen_at ?? undefined,
       revoked: Boolean(row.revoked) || deviceExpired(row.expires_at),
       // 未知/损坏 scope 按最小权限处理；只有明确保存的 admin 才提升权限。
-      scope: row.scope === 'admin' || row.scope === 'mcp:readonly' ? row.scope : 'device',
+      scope: row.scope === 'admin' || row.scope === 'mcp:readonly' || row.scope === 'cli:readonly' ? row.scope : 'device',
       connectionIds: this.listDeviceConnectionPermissions(row.id),
     };
   }

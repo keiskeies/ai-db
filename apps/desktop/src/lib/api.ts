@@ -1047,6 +1047,7 @@ export const api = {
 
   pairStart: (connectionIds: string[]) => request<{ code: string; expiresIn: number; qrPayload: string; host: string; port: number; url: string }>('/pair/start', { method: 'POST', body: JSON.stringify({ connectionIds }) }),
   pairMcpStart: () => request<{ code: string; expiresIn: number; host: string; port: number; url: string }>('/pair/mcp/start', { method: 'POST' }),
+  pairCliStart: () => request<{ code: string; expiresIn: number; host: string; port: number; url: string }>('/pair/cli/start', { method: 'POST' }),
   devices: () => request<{ devices: DeviceInfo[] }>('/devices'),
   revokeDevice: (id: string) => request<void>(`/devices/${id}`, { method: 'DELETE' }),
 };

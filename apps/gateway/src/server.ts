@@ -348,6 +348,7 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
 
   const pairCodes = new Map<string, { expiresAt: number }>();
   const mcpPairCodes = new Map<string, { expiresAt: number }>();
+  const cliPairCodes = new Map<string, { expiresAt: number }>();
   app.use(
     '/api',
     createApiRouter({
@@ -362,6 +363,7 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
       skillRunner,
       pairCodes,
       mcpPairCodes,
+      cliPairCodes,
       scheduler,
       events,
       metrics,
@@ -428,7 +430,7 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
     if (!token) return null;
     if (safeEqual(token, config.token)) return { scope: 'admin', connectionIds: [] };
     const device = store.findDeviceByTokenHash(hashToken(token));
-    if (!device || device.scope === 'mcp:readonly') return null;
+    if (!device || device.scope === 'mcp:readonly' || device.scope === 'cli:readonly') return null;
     if (device.scope === 'admin') return { scope: 'admin', connectionIds: [] };
     return { scope: 'device', deviceId: device.id, connectionIds: store.listDeviceConnectionPermissions(device.id) };
   };

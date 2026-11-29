@@ -2,6 +2,8 @@ import { Router, type Request, type Response } from 'express';
 import {
   TOOLS,
   isDevicePermissionMode,
+  readonlyViolation,
+  splitStatements,
   type AppSettings,
   type ConnectionConfig,
   type DeviceInfo,
@@ -117,6 +119,7 @@ export function createApiRouter(deps: ApiDeps): Router {
       req.path === '/health' ||
       req.path === '/pair/claim' ||
       req.path === '/pair/mcp/claim' ||
+      req.path === '/pair/cli/claim' ||
       req.path.startsWith('/bots/');
     if (open) return next();
     const token = bearer(req);
@@ -141,6 +144,39 @@ export function createApiRouter(deps: ApiDeps): Router {
         }
         res.locals.mcpReadonly = true;
         return next();
+      }
+      // CLI 只读凭据：默认拒绝写。与 mcp:readonly 不同，CLI 面向脚本/CI，需要数据
+      // 与导出接口；凡携带 body.sql 的请求都要逐条校验可读，写语句直接 403（见下）。
+      if (device.scope === 'cli:readonly') {
+        const p = req.path;
+        const connectionRead = /^\/connections\/([^/]+)\/(databases|schema|tables)$/.exec(p);
+        // 连接列表只回脱敏视图：CLI 能看名字/引擎/环境做选择，绝不把 host/凭据/SSH 带出网关。
+        if (req.method === 'GET' && p === '/connections') {
+          const requested = typeof req.query.connectionId === 'string' ? req.query.connectionId : undefined;
+          res.json({
+            connections: store
+              .listConnections()
+              .filter((connection) => !requested || connection.id === requested)
+              .map(deviceConnectionView),
+          });
+          return;
+        }
+        const readOnlyGet = req.method === 'GET' && ((p === '/health') || !!connectionRead || p === '/export/file');
+        if (readOnlyGet) return next();
+        if (req.method === 'POST' && (p === '/query' || p === '/export')) {
+          const sql = req.body && typeof req.body === 'object' ? String((req.body as Record<string, unknown>).sql ?? '') : '';
+          if (sql) {
+            const statements = splitStatements(sql);
+            const violation = statements.map((statement) => readonlyViolation(statement)).find(Boolean);
+            if (violation) {
+              res.status(403).json({ error: { code: 'READONLY', message: `CLI 凭据为只读：${violation}` } });
+              return;
+            }
+          }
+          return next();
+        }
+        res.status(403).json({ error: { code: 'SCOPE_DENIED', message: '只读 CLI 凭据不能访问该接口' } });
+        return;
       }
       if (device.scope === 'admin') return next();
       const access: AgentAccessContext = {
