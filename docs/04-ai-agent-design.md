@@ -1,6 +1,6 @@
 # AiDB Studio — AI Agent 设计
 
-> 版本：v0.4-dev · 关联：[UI/UX](./03-ui-ux-design.md) · [数据模型](./05-data-and-api.md)
+> 版本：v0.4-dev（对应应用 0.0.11） · 关联：[UI/UX](./03-ui-ux-design.md) · [数据模型](./05-data-and-api.md) · [发布记录](./CHANGELOG.md)
 
 ## 1. 目标与边界
 

@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Un banco de trabajo para bases de datos. También un agente de bases de datos.</strong></p>
+<p align="center"><strong>Completa una revisión de tu base de datos en 10 minutos y genera un plan de corrección.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Un poste de travail pour bases de données. Aussi un agent de base de données.</strong></p>
+<p align="center"><strong>Réalisez un diagnostic de votre base de données en 10 minutes et générez un plan de correction.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

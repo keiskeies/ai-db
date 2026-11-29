@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Workbench basis data, sekaligus agen basis data.</strong></p>
+<p align="center"><strong>Selesaikan pemeriksaan database dalam 10 menit dan hasilkan rencana perbaikan.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

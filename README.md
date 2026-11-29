@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>A database workbench. Also a database agent.</strong></p>
+<p align="center"><strong>10 分钟完成一次数据库体检并生成修复计划。</strong></p>
 
 <p align="center">
   <strong>English</strong> ·
@@ -46,7 +46,7 @@
   <a href="https://github.com/keiskeies/ai-db"><img alt="GitHub stars" src="https://img.shields.io/github/stars/keiskeies/ai-db?style=flat-square&logo=github&label=Stars&color=E0AF63" /></a>
 </p>
 
-AiDB is not a chat box bolted onto a database client. It treats the Agent as the primary entry point, unifying connections, schema, SQL, data, dashboards, reports, and audit into one executable context. You start with a business goal; the Agent investigates, executes, verifies, and delivers using the same tools a human would.
+AiDB is not a chat box bolted onto a database client. It treats the Agent as the primary entry point, unifying connections, schema, SQL, data, dashboards, reports, and audit into one executable context. You start with a business goal — a health check, a data-quality pass, a report — and the Agent investigates, executes, verifies, and delivers using the same tools a human would. The health check (主键/外键索引/重复索引/空表) ends with fix SQL you can apply, not a pile of raw timestamps.
 
 From 41 database engines to 14 productivity modules, from 55 tools to 6 command workflows, every capability follows one principle: **what the Agent can do must be visible, controllable, and auditable; what it cannot do, it must never pretend to do.**
 
@@ -128,6 +128,8 @@ AiDB puts the Agent on the main path of the task, not in a sidebar. Here, the Ag
 - [Security model](#security-model)
 - [Design boundaries](#design-boundaries)
 - [Design documents](#design-documents)
+- [Installers](#installers)
+- [Release notes](#release-notes)
 
 ## Quick start
 
@@ -598,6 +600,8 @@ Result URLs are deduplicated and relevance-reranked; failures are isolated per b
 
 ## Installers
 
+**当前是未签名构建**：签名需要每年购买的代码签名证书（Authenticode / Developer ID），本周期未购买，发布说明与下载页都如实写明而非假装签名。安装时系统会出一次「未知发布者」提示，属预期；放行步骤与校验和验证见下。每个安装器只带自己架构的原生绑定（DuckDB、node-oracledb），CI 逐包断言；两个例外见引擎章节。
+
 Releases are published per operating system and architecture — six desktop combinations:
 
 | System | Architecture | Files |
@@ -613,6 +617,22 @@ Releases are published per operating system and architecture — six desktop com
 - Linux filenames follow distribution conventions (x64 shows up as `amd64` or `x86_64`, arm64 as `aarch64`). deb and rpm install through the package manager; the AppImage is portable but needs FUSE 2 — otherwise run it with `--appimage-extract-and-run`. A graphical session is required either way; WSL2 needs WSLg.
 - Each installer carries only its own architecture's native bindings (DuckDB, node-oracledb), asserted per build in CI; the two exceptions are described in the engine section above.
 - Desktop installers are currently **not code-signed**: the release environment holds no Authenticode or Developer ID certificate, and the workflow says so out loud instead of faking a signature. `WINDOWS_SIGNING.txt` / `MACOS_SIGNING.txt` state the SmartScreen ("More info" → "Run anyway") and Gatekeeper (right-click → Open, or `xattr -dr com.apple.quarantine`) steps, `signing-<platform>.json` records the policy, and every release ships `SHA256SUMS-<platform>` plus build-provenance attestations. Linux packages are never platform-code-signed; repository maintainers must re-sign deb/rpm packages. Injecting `WINDOWS_CSC_LINK_BASE64` / `APPLE_CSC_LINK_BASE64` (and the matching key, ID and notarization secrets) makes electron-builder sign again; flip `forceCodeSigning` back on at the same time.
+
+**Verify a download** (the release page links each SHA256SUMS file; run the command in the folder where you saved the installer):
+
+- Windows (PowerShell): `Get-FileHash AiDB-Studio-<version>-x64-setup.exe -Algorithm SHA256`, compare against the matching line in `SHA256SUMS-windows`.
+- macOS (Terminal): `shasum -a 256 -c SHA256SUMS-macos`.
+- Linux: `sha256sum -c SHA256SUMS-linux`.
+- Any platform: `gh attestation verify <file> --repo keiskeies/ai-db`.
+
+**First launch on macOS** (unsigned, Gatekeeper will block it once): right-click the app → **Open** → **Open**, or System Settings → Privacy & Security → **Open Anyway** (macOS 15+). Do NOT run `spctl --master-disable`. **First launch on Windows**: SmartScreen shows "Unknown publisher" → **More info** → **Run anyway**. The unsigned warning is expected, not a corrupt installer.
+
+**macOS updates are manual** for unsigned builds: Settings → About → 版本更新, then download the new `.dmg` and re-open it; there is no in-place auto-update.
+
+## Release notes
+
+每个版本的用户可见变化按「用户能感知的变化」组织在 [docs/CHANGELOG.md](./docs/CHANGELOG.md)，不是 commit 罗列：例如「现在 Agent 能帮你新建连接并探测引擎」「单手即可核对安装包校验和」。发布流水线会把对应版本的小节自动注入 GitHub Release Notes，缺该小节时发版直接失败。
+
 - Android ships as a universal `AiDB-Studio-<version>-android.apk`, built in CI with Gradle from `apps/mobile/android`. Without the five `ANDROID_*` release secrets, CI signs it with the standard Android debug key tracked at `apps/mobile/android/app/debug.keystore` — sideload and tester updates only, not a Google Play upload, and existing installs must be reinstalled once a real upload key arrives. All five secrets are read together or not at all; with them, CI rejects the debug alias, requires a non-debuggable APK, and verifies the single signer certificate fingerprint.
 - iOS is built through the EAS `preview` profile (internal distribution) and attached to the release only after CI verifies the bundle/version, the Apple certificate signature, the embedded provisioning profile, and the signed entitlements. The 2026-11-26 build showed the EAS-managed certificate is **`iPhone Distribution`** (the legacy Distribution name), so CI now accepts the old and new Distribution/Development names and reads the actual provisioning type (Ad Hoc device-limited vs. App Store) out of the embedded profile, recording it in `signing-ios.json` and `IOS_DISTRIBUTION.txt`. The IPA is built with `distribution: internal`, so it is **not notarized**; install it on registered devices (or submit it to App Store Connect with `eas submit -p ios`). EAS will not use an unvalidated Distribution certificate in non-interactive mode, so `--profile production` still needs an App Store Connect API key. Missing `EXPO_TOKEN` or invalid signing fails the release instead of silently skipping it.
 

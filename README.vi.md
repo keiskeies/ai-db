@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Bàn làm việc cơ sở dữ liệu, đồng thời là một tác nhân cơ sở dữ liệu.</strong></p>
+<p align="center"><strong>Hoàn thành kiểm tra sức khỏe cơ sở dữ liệu trong 10 phút và tạo kế hoạch sửa chữa.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

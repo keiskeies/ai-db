@@ -1,6 +1,6 @@
 # AiDB Studio — 开发计划与验证方案
 
-> 版本：v0.3 · 关联：[架构](./01-tech-architecture.md)
+> 版本：v0.3（对应应用 0.0.11） · 关联：[架构](./01-tech-architecture.md) · [发布记录](./CHANGELOG.md)
 
 ## 1. 里程碑
 
@@ -78,6 +78,7 @@ npm --workspace apps/mobile run start
 - 测试：`typecheck`、`test`、`build`、`e2e`、`verify:docs` 全绿。
 - 多端：桌面打包配置齐全；移动工程可启动、可类型检查、核心页面可渲染；Bridge 可独立部署。
 - 报告：未验证项（如真机 iOS/Android、真实云模型、SSH 隧道实连）明确列出，不隐瞒。
+- 发布：每次发版前在 [发布记录](./CHANGELOG.md) 补齐对应版本的「用户能感知的变化」小节（按用户结果组织，不列 commit），发布流水线会把它注入 GitHub Release Notes；缺该小节时发版直接失败。
 
 ## 7. 实际验证结果（2026-10-27，v0.3）
 

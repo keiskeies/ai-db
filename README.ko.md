@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>데이터베이스 워크벤치이자 데이터베이스 에이전트.</strong></p>
+<p align="center"><strong>10분 만에 데이터베이스 진단을 마치고 수리 계획을 생성합니다.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

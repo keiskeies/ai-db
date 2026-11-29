@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>数据库工作台，也是数据库 Agent。</strong></p>
+<p align="center"><strong>10 分钟完成一次数据库体检并生成修复计划。</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·
@@ -46,7 +46,7 @@
   <a href="https://github.com/keiskeies/ai-db"><img alt="GitHub stars" src="https://img.shields.io/github/stars/keiskeies/ai-db?style=flat-square&logo=github&label=Stars&color=E0AF63" /></a>
 </p>
 
-AiDB 不是把聊天框嵌进数据库客户端。它以 Agent 为第一入口，把连接、结构、SQL、数据、仪表板、报告与审计统一成一套可执行的上下文。你用一句业务目标发起任务，Agent 用与人类相同的工具去查证、执行、验证和交付。
+AiDB 不是把聊天框嵌进数据库客户端。它以 Agent 为第一入口，把连接、结构、SQL、数据、仪表板、报告与审计统一成一套可执行的上下文。你用一句业务目标发起任务——体检、数据质量排查、一份报告——Agent 用与人类相同的工具去查证、执行、验证和交付。体检结束给出的是可以直接用的修复 SQL，不是一堆原始时间戳。
 
 从 41 种数据库引擎到 14 个生产力模块，从 55 个工具到 6 个命令工作流，所有能力都围绕一个原则构建：**Agent 能做的，必须可见、可控、可审计；Agent 不能做的，绝不假装能做。**
 

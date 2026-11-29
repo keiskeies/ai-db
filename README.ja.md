@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>データベース・ワークベンチ、そしてデータベース・エージェント。</strong></p>
+<p align="center"><strong>10分でデータベースのヘルスチェックを完了し、修復計画を作成。</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

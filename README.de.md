@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Eine Datenbank-Workbench. Und ein Datenbank-Agent.</strong></p>
+<p align="center"><strong>In 10 Minuten einen Datenbank-Check abschließen und einen Reparaturplan erhalten.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

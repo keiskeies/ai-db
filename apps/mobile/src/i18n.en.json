@@ -352,10 +352,24 @@
   "模式 · @ 引用表 · 图片随消息发送": " mode · @ references a table · images send with the message",
   "当前库的数据库工具": "Database tools for the current connection",
   "需要数据源或参数？打开命令工作流": "Need a data source or parameters? Open command workflows",
-  "离线演示模型没有远程模型列表": "The offline demo model has no remote model list.",
+  "离线演示模型没有远程模型列表": "The offline demo model has no remote model list.",
   "已到达 token 预算": "Token budget reached",
   "已用 {0} / 预算 {1} token": "{0} used of a {1} token budget",
   "预算只统计 token 数量，不读取你的问题与查询结果。": "The budget only counts tokens. Your questions and query results are never read.",
   "停止本回合": "Stop this turn",
-  "继续本回合": "Continue this turn"
+  "继续本回合": "Continue this turn",
+  "按你说的算：": "Count as you said:",
+  "都不是？直接说按什么算": "None of the above? Tell me how to count it",
+  "按这个算": "Count this way",
+  "记进术语词典（以后这个词都按它算）": "Save to the glossary (this term will always use it)",
+  "不选，按你的判断": "Skip — use your judgment",
+  "来自术语词典": "From the glossary",
+  "本会话内沿用": "Kept for this session",
+  "未选定口径，按模型判断执行": "No definition selected, run by model judgment",
+  "口径没能应用，按模型判断执行": "Definition not applied, run by model judgment",
+  "选择口径": "Choose the definition",
+  "不选就按模型判断执行，但数字会顶着那个口径。": "Skipping means the model decides, but every number will carry that definition.",
+  "口径未送达": "Definition not delivered",
+  "这个口径还没生效，请重试。": "The definition is not active yet. Please retry.",
+  "等待确认口径…": "Waiting for the definition to be confirmed…"
 }

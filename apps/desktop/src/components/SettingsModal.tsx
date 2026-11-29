@@ -1304,6 +1304,9 @@ export function SettingsModal() {
                     <div>
                       <div style={{ fontWeight: 650 }}>AiDB Studio v{__APP_VERSION__}</div>
                       <div className="muted" style={{ fontSize: 11 }}>AI-native, cross-platform database studio</div>
+                      {Number(__APP_VERSION__.split('.')[1]) >= 5 ? (
+                        <span className="badge" style={{ marginTop: 4 }}>Beta</span>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -1325,7 +1328,7 @@ export function SettingsModal() {
                   <span className="badge">CodeMirror 6</span>
                   <span className="badge">node:sqlite</span>
                   <span className="badge">Expo</span>
-                  <span className="badge agent">22 tools</span>
+                  <span className="badge agent">41 engines</span>
                   <span className="badge agent">4-layer memory</span>
                 </div>
                 <p className="hint">{tr("设计文档位于仓库 docs/（产品、架构、功能、UI/UX、Agent、数据模型、验证报告）。License: MIT。")}</p>

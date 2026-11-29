@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Робоче місце для баз даних. І водночас агент для роботи з базами даних.</strong></p>
+<p align="center"><strong>Пройдіть перевірку бази даних за 10 хвилин і отримайте план виправлень.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

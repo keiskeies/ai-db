@@ -1209,6 +1209,32 @@ jobs:
             *) echo "::error::release tag must start with v"; exit 1 ;;
           esac
 
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Extract user-facing changes for this release
+        id: user-changes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # D6：Release Notes 必须带「用户能感知的变化」。docs/CHANGELOG.md 是唯一事实来源，
+          # 按版本段切出当前 tag 的正文；版本号带预发布后缀（如 0.5.0-beta.1）时回退到主版本段。
+          main_version="${RELEASE_TAG#v}"
+          version="${main_version%%-*}"
+          section=$(awk -v v="$version" '
+            $0 ~ "^## v" v "（" { flag=1; next }
+            flag && /^## v/ { exit }
+            flag { print }
+          ' docs/CHANGELOG.md)
+          if [ -z "$section" ]; then
+            echo "::error::docs/CHANGELOG.md has no section for v${version} (tidied: ${RELEASE_TAG})"
+            exit 1
+          fi
+          echo "user-changes<<EOF" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$section" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: aidb-*
@@ -1481,6 +1507,10 @@ jobs:
             '',
             `Tested commit: \`${sha}\``,
             '',
+            '## 用户能感知的变化',
+            '',
+            process.env.USER_CHANGES,
+            '',
             ...firstLaunch,
             '## Verification and supply chain',
             '- Quality gate passed: install, typecheck, all workspace/MCP/Electron CJS tests, build, docs/controls/i18n, production npm audit and CycloneDX validation.',
@@ -1502,6 +1532,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           TESTED_SHA: ${{ needs.quality.outputs.sha }}
+          USER_CHANGES: ${{ steps.user-changes.outputs.user-changes }}
 
       - name: Create draft release
         uses: softprops/action-gh-release@72f2c25fcb47643c292f7107632f7a47c1df5cd8 # v2.3.2

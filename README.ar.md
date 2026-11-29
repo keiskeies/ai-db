@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>مساحة عمل لقواعد البيانات، ووكيل لقواعد البيانات أيضًا.</strong></p>
+<p align="center"><strong>أكمل فحصًا لقاعدة البيانات في 10 دقائق واحصل على خطة إصلاح.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

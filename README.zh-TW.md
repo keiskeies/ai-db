@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>資料庫工作台，也是資料庫 Agent。</strong></p>
+<p align="center"><strong>10 分鐘完成一次資料庫體檢並生成修復計畫。</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

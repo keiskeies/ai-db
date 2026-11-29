@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Bir veritabanı çalışma tezgâhı. Aynı zamanda bir veritabanı ajanı.</strong></p>
+<p align="center"><strong>10 dakikada veritabanı sağlık kontrolünü tamamlayın ve onarım planı oluşturun.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

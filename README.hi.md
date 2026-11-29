@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>डेटाबेस वर्कबेंच, और एक डेटाबेस एजेंट भी।</strong></p>
+<p align="center"><strong>10 मिनट में डेटाबेस स्वास्थ्य जांच पूरी करें और मरम्मत योजना बनाएं।</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>เวิร์กเบนช์ฐานข้อมูล และเป็นเอเจนต์ฐานข้อมูลด้วย</strong></p>
+<p align="center"><strong>ตรวจสุขภาพฐานข้อมูลให้เสร็จใน 10 นาที และรับแผนการแก้ไข</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

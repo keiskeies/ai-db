@@ -146,8 +146,27 @@ test('support matrix accounts for every external-instance gate and mocked bounda
   }
 });
 
-test('commercial governance policies exist without invented contacts or guarantees', () => {
-  const security = read('SECURITY.md');
+test('release notes carry user-facing changes from the changelog (D6 version narrative)', () => {
+  const rel = workflow('.github/workflows/release.yml');
+  const releaseJob = rel.jobs.release;
+  const stepNames = releaseJob.steps.map((s) => s.name || s.uses?.split('@')[0]);
+  assert.ok(stepNames.includes('actions/checkout'), 'release job must checkout the repo to read docs/CHANGELOG.md');
+  assert.ok(stepNames.includes('Extract user-facing changes for this release'), 'release job must extract the changelog section');
+  const extract = releaseJob.steps.find((s) => s.name === 'Extract user-facing changes for this release');
+  assert.ok(extract && /docs\/CHANGELOG\.md/.test(extract.run), 'extraction must read docs/CHANGELOG.md');
+  const notes = releaseJob.steps.find((s) => s.name === 'Generate release notes');
+  const notesRun = notes?.run ?? '';
+  assert.ok(notesRun.includes('用户能感知的变化'), 'generated release notes must include the user-facing section');
+  assert.ok(notesRun.includes('USER_CHANGES'), 'generated release notes must inject the extracted section');
+  const changelog = read('docs/CHANGELOG.md');
+  assert.ok(changelog.includes('## v0.0.11（'), 'changelog must document the latest release (v0.0.11)');
+  assert.ok(changelog.includes('用户能感知的变化') || changelog.includes('用户结果'), 'changelog must be organized around user-visible results');
+  for (const tag of ['v0.0.10', 'v0.0.9', 'v0.0.8', 'v0.0.7', 'v0.0.6', 'v0.0.5']) {
+    assert.ok(changelog.includes(`## ${tag}（`), `changelog must document ${tag}`);
+  }
+});
+
+test('commercial governance policies exist without invented contacts or guarantees', () => {  const security = read('SECURITY.md');
   const support = read('SUPPORT.md');
   const privacy = read('PRIVACY.md');
   for (const [name, text] of Object.entries({ SECURITY: security, SUPPORT: support, PRIVACY: privacy })) {

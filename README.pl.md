@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Warsztat pracy z bazami danych. A także agent bazodanowy.</strong></p>
+<p align="center"><strong>Ukończ przegląd bazy danych w 10 minut i wygeneruj plan naprawy.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·

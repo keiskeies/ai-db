@@ -4,7 +4,7 @@
 
 <h1 align="center">AiDB Studio</h1>
 
-<p align="center"><strong>Uma bancada de trabalho para bancos de dados. E também um agente de banco de dados.</strong></p>
+<p align="center"><strong>Complete uma verificação de saúde do banco de dados em 10 minutos e gere um plano de correção.</strong></p>
 
 <p align="center">
   <a href="./README.md">English</a> ·
