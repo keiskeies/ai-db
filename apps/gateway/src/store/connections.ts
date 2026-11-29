@@ -30,6 +30,7 @@ export interface ConnectionRow {
   ssh_json: string | null;
   readonly: number;
   note: string | null;
+  mask_columns_json: string | null;
   created_at: string;
   updated_at: string;
   last_used_at: string | null;
@@ -56,6 +57,7 @@ export interface ConnectionInput {
   ssh?: SshConfig;
   readonly?: boolean;
   note?: string;
+  maskColumns?: string[];
 }
 
 export interface DatabaseBriefRecord {
@@ -89,6 +91,15 @@ export class ConnectionsRepo {
         options = undefined;
       }
     }
+    let maskColumns: string[] | undefined;
+    if (row.mask_columns_json) {
+      try {
+        const parsed: unknown = JSON.parse(row.mask_columns_json);
+        if (Array.isArray(parsed)) maskColumns = parsed.filter((v): v is string => typeof v === 'string');
+      } catch {
+        maskColumns = undefined;
+      }
+    }
     return {
       id: row.id,
       name: row.name,
@@ -108,6 +119,7 @@ export class ConnectionsRepo {
       ssh,
       readonly: Boolean(row.readonly),
       note: row.note ?? undefined,
+      maskColumns,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       lastUsedAt: row.last_used_at ?? undefined,
@@ -145,8 +157,8 @@ export class ConnectionsRepo {
     if (sshPassphrase) secret.sshPassphrase = sshPassphrase;
     const ssh = input.ssh ? { ...input.ssh, password: undefined, passphrase: undefined } : undefined;
     this.db.exec(
-      `INSERT INTO connections (id,name,engine,color,environment,group_name,host,port,database,username,secret,ssl,ssl_insecure,auth_mode,options_json,ssh_json,readonly,note,created_at,updated_at,last_used_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`,
+      `INSERT INTO connections (id,name,engine,color,environment,group_name,host,port,database,username,secret,ssl,ssl_insecure,auth_mode,options_json,ssh_json,readonly,note,mask_columns_json,created_at,updated_at,last_used_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`,
       [
         id,
         input.name,
@@ -166,6 +178,7 @@ export class ConnectionsRepo {
         ssh ? JSON.stringify(ssh) : null,
         input.readonly ? 1 : 0,
         input.note ?? null,
+        input.maskColumns?.length ? JSON.stringify(input.maskColumns) : null,
         now,
         now,
       ],
@@ -208,10 +221,11 @@ export class ConnectionsRepo {
       optionsJson: patch.options !== undefined ? (patch.options ? JSON.stringify(patch.options) : null) : row.options_json,
       readonly: patch.readonly !== undefined ? (patch.readonly ? 1 : 0) : row.readonly,
       note: patch.note !== undefined ? patch.note : row.note,
+      maskColumns: patch.maskColumns !== undefined ? (patch.maskColumns?.length ? JSON.stringify(patch.maskColumns) : null) : row.mask_columns_json,
     };
     this.db.exec(
       `UPDATE connections SET name=?, engine=?, color=?, environment=?, group_name=?, host=?, port=?, database=?, username=?,
-        secret=?, ssl=?, ssl_insecure=?, auth_mode=?, options_json=?, ssh_json=?, readonly=?, note=?, updated_at=? WHERE id=?`,
+        secret=?, ssl=?, ssl_insecure=?, auth_mode=?, options_json=?, ssh_json=?, readonly=?, note=?, mask_columns_json=?, updated_at=? WHERE id=?`,
       [
         next.name,
         next.engine,
@@ -230,6 +244,7 @@ export class ConnectionsRepo {
         ssh,
         next.readonly,
         next.note ?? null,
+        next.maskColumns,
         iso(),
         id,
       ],

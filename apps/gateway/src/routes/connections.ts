@@ -12,6 +12,22 @@ import {
   type ApiDeps,
 } from './shared';
 
+/** maskColumns 只接受字符串数组，去重去空；非法值一律丢弃，避免把脏数据落库。 */
+function sanitizeMaskColumns(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    out.push(name);
+  }
+  return out;
+}
+
 export function createConnectionsRouter(deps: ApiDeps): Router {
   const { store, manager, host, events } = deps;
   const router = Router();
@@ -45,6 +61,7 @@ export function createConnectionsRouter(deps: ApiDeps): Router {
         ssh: body.ssh as ConnectionConfig['ssh'],
         readonly: Boolean(body.readonly),
         note: str(body.note),
+        maskColumns: sanitizeMaskColumns(body.maskColumns),
       });
       events.emitConnectionsChanged({ type: 'connections_changed', connectionId: created.id, change: 'created', at: new Date().toISOString() });
       // 隐私优先遥测：引擎/环境/是否导入/是否测试成功，不采 host/db 名。
@@ -83,6 +100,7 @@ export function createConnectionsRouter(deps: ApiDeps): Router {
         ssh: body.ssh as ConnectionConfig['ssh'],
         readonly: body.readonly === undefined ? undefined : Boolean(body.readonly),
         note: str(body.note),
+        maskColumns: body.maskColumns === undefined ? undefined : sanitizeMaskColumns(body.maskColumns),
       });
       await manager.close(req.params.id);
       manager.invalidate(req.params.id);

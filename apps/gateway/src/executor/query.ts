@@ -13,6 +13,7 @@ import {
   resolveRisk,
   searchQueryFromArgs,
   vectorQueryFromArgs,
+  maskByConnection,
   type MqlQuery,
   type QueryResult,
 } from '@aidb/core';
@@ -67,13 +68,17 @@ export const runSqlTool = defineTool('run_sql', async (call, ctx, s) => {
       ? `返回 ${last.rowCount} 行${last.truncated ? '（已截断）' : ''}`
       : `影响 ${last.affected ?? 0} 行`
     : '执行完成';
+  // B4.3：按连接配置脱敏敏感列，Agent 结果与网格/导出一致。
+  const maskedSets =
+    conn.maskColumns?.length ? batch.sets.map((set) => ({ ...set, rows: maskByConnection(conn, set.columns, set.rows) })) : batch.sets;
+  const maskedLast = maskedSets[maskedSets.length - 1];
   return ok(started, summary, {
-    ...last,
-    sets: batch.sets.length > 1 ? batch.sets : undefined,
+    ...maskedLast,
+    sets: maskedSets.length > 1 ? maskedSets : undefined,
     messages: batch.messages,
     durationMs: batch.durationMs,
     // 让 UI 工具卡与审计能看出这是一次批量执行，而不是一条语句。
-    ...(batch.sets.length > 1 ? { multiStatement: true } : {}),
+    ...(maskedSets.length > 1 ? { multiStatement: true } : {}),
   });
 });
 

@@ -16,6 +16,7 @@ export * from './sql/classify';
 export * from './sql/ident';
 export * from './sql/ddl';
 export * from './schema/diff';
+export * from './masking';
 export * from './analysis/stats';
 export * from './analysis/forecast';
 export * from './analysis/chartFit';

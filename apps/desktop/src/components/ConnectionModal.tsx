@@ -90,6 +90,7 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
   const [directConnection, setDirectConnection] = useState(Boolean(c?.options?.directConnection));
   const [redisMode, setRedisMode] = useState<'standalone' | 'cluster'>(c?.options?.redisMode ?? 'standalone');
   const [readonly, setReadonly] = useState(Boolean(c?.readonly));
+  const [maskColumns, setMaskColumns] = useState((c?.maskColumns ?? []).join(', '));
   const [sshEnabled, setSshEnabled] = useState(Boolean(c?.ssh?.enabled));
   const [sshHost, setSshHost] = useState(c?.ssh?.host ?? '');
   const [sshPort, setSshPort] = useState(String(c?.ssh?.port ?? 22));
@@ -189,6 +190,15 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
     }
   };
 
+  // 敏感列遮罩：逗号（全/半角）或换行分隔，去重去空（小写去重），网关侧再兜底。
+  // 恒返回数组：清空时给 [] 让网关把已存的遮罩一并清掉，避免「删光了却还遮着」。
+  const parseMaskColumns = (): string[] =>
+    maskColumns
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .filter((v, i, arr) => arr.findIndex((x) => x.toLowerCase() === v.toLowerCase()) === i);
+
   const buildBody = (): Record<string, unknown> => {
     const meta = engineMeta(engine);
     return {
@@ -217,6 +227,7 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
             ? { redisMode }
             : undefined,
       readonly,
+      maskColumns: parseMaskColumns(),
       ssh:
         !meta.fileBased && sshEnabled
           ? {
@@ -498,6 +509,17 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
           <div className="field full">
             <label className="checkbox">
               <input type="checkbox" checked={readonly} onChange={(e) => setReadonly(e.target.checked)} data-testid="connection-readonly" /> {t('readonly')}{tr("（服务端强制，Agent 同样受限） ")}</label>
+          </div>
+          <div className="field full">
+            <label>{t('maskColumns')}</label>
+            <input
+              className="input mono"
+              value={maskColumns}
+              onChange={(e) => setMaskColumns(e.target.value)}
+              placeholder={t('maskColumnsPlaceholder')}
+              data-testid="connection-mask-columns"
+            />
+            <span className="hint">{t('maskColumnsHint')}</span>
           </div>
           <div className="field full">
             <div className="engine-note">

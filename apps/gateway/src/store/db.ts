@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS connections (
   group_name TEXT NOT NULL DEFAULT '默认',
   host TEXT, port INTEGER, database TEXT, username TEXT,
   secret TEXT, ssl INTEGER NOT NULL DEFAULT 0, ssl_insecure INTEGER NOT NULL DEFAULT 0, auth_mode TEXT, options_json TEXT, ssh_json TEXT,
-  readonly INTEGER NOT NULL DEFAULT 0, note TEXT,
+  readonly INTEGER NOT NULL DEFAULT 0, note TEXT, mask_columns_json TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_used_at TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -452,13 +452,15 @@ export class StoreDb {
     this.ensureColumn('devices', 'expires_at', 'TEXT');
     // 术语同义词要跨重启保留，否则召回与 prompt 的加成会静默消失
     this.ensureColumn('memories', 'synonyms', 'TEXT');
+    // 敏感列遮罩（docs/28 B4.3）：连接可指定哪些列在网格/导出/Agent 结果里脱敏，跨重启保留
+    this.ensureColumn('connections', 'mask_columns_json', 'TEXT');
     // 评测跑批是长任务：进度必须落库，界面刷新后还能接着看「已完成 n/m」
     this.ensureColumn('bench_runs', 'progress', 'INTEGER NOT NULL DEFAULT 0');
     // 人已确认的业务口径（docs/28 C2）跨回合保留：同会话换一种问法也不该再问一遍
     this.ensureColumn('agent_sessions', 'calibers_json', 'TEXT');
     // 跑批中途重启：内存互斥锁已清空，残留的 running 只是孤儿，标失败免得界面永远转圈
     this.db.exec("UPDATE bench_runs SET status = 'failed', error = '网关重启，评测中断' WHERE status = 'running'");
-    this.db.exec('PRAGMA user_version = 12');
+    this.db.exec('PRAGMA user_version = 13');
   }
 
   ensureColumn(table: string, column: string, type: string): void {

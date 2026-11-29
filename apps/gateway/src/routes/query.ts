@@ -14,9 +14,12 @@ import {
   buildSelectTable,
   buildUpdate,
   quoteIdent,
+  maskByConnection,
   type ColumnDef,
+  type ConnectionConfig,
   type ForeignKeyInfo,
   type IndexDef,
+  type QueryBatchResult,
 } from '@aidb/core';
 import { EXPORT_QUERY_TIMEOUT_MS } from '../manager';
 import { assertExportable, coerceValue, dumpDatabase, exportNeedsStatement, importCsv } from '../services';
@@ -37,6 +40,13 @@ import {
 export function createQueryRouter(deps: ApiDeps): Router {
   const { store, manager, config } = deps;
   const router = Router();
+
+  // 敏感列遮罩（B4.3）：按连接配置把结果集里指定列的值替换成 ••••。
+  // 网格 /data、导出 /export 共用它，保证两处脱敏一致（Agent run_sql 在 executor 里同样处理）。
+  const maskBatch = (conn: ConnectionConfig, batch: QueryBatchResult): QueryBatchResult => {
+    if (!conn.maskColumns?.length) return batch;
+    return { ...batch, sets: batch.sets.map((set) => ({ ...set, rows: maskByConnection(conn, set.columns, set.rows) })) };
+  };
 
   // ---------- queries ----------
   router.post(
@@ -224,8 +234,9 @@ export function createQueryRouter(deps: ApiDeps): Router {
       });
       const countSql = buildCount(conn.engine, table.name, engineUsesSchema(conn.engine) ? table.schema : undefined, str(req.query.where));
       const countBatch = await manager.query(connectionId, countSql, { database, maxRows: 1, allowMulti: false, autoLimit: false, actor: 'user' });
+      // B4.3：敏感列在返回前脱敏，网格看到的值与导出、Agent 结果一致。
       res.json({
-        batch,
+        batch: maskBatch(conn, batch),
         table: table.name,
         total: Number(countBatch.sets[0]?.rows?.[0]?.[0] ?? 0),
         limit,
@@ -445,12 +456,22 @@ export function createQueryRouter(deps: ApiDeps): Router {
       // 行数上限要下推进 SQL：否则「导出 1 万行」也会先把整表拉回内存再截断。
       // G2：导出此前漏传 timeoutMs，慢导出会永久占住连接；导出用 120s 口径。
       const batch = await manager.query(connectionId, sql, { database, maxRows: limit, allowMulti: false, autoLimit: true, actor: 'user', timeoutMs: EXPORT_QUERY_TIMEOUT_MS });
-      const set = batch.sets[0];
+      const set = maskBatch(conn, batch).sets[0];
       if (!set) throw Object.assign(new Error('没有可导出的结果'), { code: 'EMPTY_RESULT', status: 400 });
       // K4：WP5 将把 writeExportFile 异步化（xlsx 落盘耗时），这里先 await；
       // 对同步函数 await 同样合法，两侧可独立落地。
       const file = await writeExportFile({ dir: config.exportDir, format, columns: set.columns.map((c) => c.name), rows: set.rows, tableName, engine: conn.engine });
-      store.addAudit({ actor: 'user', connectionId, database, tool: 'export', sql, risk: 'read', approval: 'manual', status: 'ok', meta: { path: file.path, format } });
+      store.addAudit({
+        actor: 'user',
+        connectionId,
+        database,
+        tool: 'export',
+        sql,
+        risk: 'read',
+        approval: 'manual',
+        status: 'ok',
+        meta: { path: file.path, format, ...(conn.maskColumns?.length ? { maskedColumns: conn.maskColumns } : {}) },
+      });
       // K5：inline 不再把整个文件读进内存转 base64（大导出直接 OOM），改为返回
       // 下载 URL，客户端经 GET /export/file 流式取文件；file 元数据字段保持兼容。
       const inline = body.inline === true ? { downloadUrl: exportDownloadUrl(file.path) } : {};

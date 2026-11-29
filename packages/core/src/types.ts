@@ -120,6 +120,11 @@ export interface ConnectionConfig {
   ssh?: SshConfig;
   readonly: boolean;
   note?: string;
+  /**
+   * 敏感列名（docs/28 B4.3）：这些列的值在网格、导出、Agent 结果三处统一遮罩为
+   * ••••，防止手机号/身份证/密码等随查询结果外泄。列名大小写不敏感。
+   */
+  maskColumns?: string[];
   createdAt: string;
   updatedAt: string;
   lastUsedAt?: string;
