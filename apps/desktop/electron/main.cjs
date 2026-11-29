@@ -505,6 +505,19 @@ ipcMain.handle('export-pdf', async (_event, payload) => {
   }
 });
 
+// 首屏连接列表缓存：主进程从 userData 读取上一轮启动由 gateway 落盘的脱敏连接列表。
+// 渲染层在 gateway 尚未就绪时即可先画出骨架与连接列表；缓存不含主机/账号/密钥。
+ipcMain.handle('connections:cache:read', () => {
+  try {
+    const raw = fs.readFileSync(path.join(app.getPath('userData'), 'connections-cache.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    const connections = Array.isArray(parsed?.connections) ? parsed.connections : [];
+    return { connections };
+  } catch {
+    return { connections: [] };
+  }
+});
+
 // 图表 PNG、ERD SVG、审计 CSV 这类导出在桌面端一律走原生「另存为」。Electron 不挂
 // 这个处理器时也会弹框，但没有类型过滤器，用户存出来的文件可能丢扩展名。
 function registerExportDialogs() {
@@ -874,21 +887,32 @@ async function startEmbeddedGateway(keep = {}) {
 }
 
 async function createWindow() {
-  let url;
+  let appUrl;
   let trustedOrigin;
   let sessionToken = 'dev-token';
+  let shellUrl = null;
   if (process.env.VITE_DEV_SERVER_URL) {
     const devUrl = new URL(process.env.VITE_DEV_SERVER_URL);
     if (!['http:', 'https:'].includes(devUrl.protocol) || devUrl.username || devUrl.password) {
       throw new Error('Invalid VITE_DEV_SERVER_URL');
     }
-    url = `${process.env.VITE_DEV_SERVER_URL.replace(/\/$/, '')}/`;
+    appUrl = `${process.env.VITE_DEV_SERVER_URL.replace(/\/$/, '')}/`;
     trustedOrigin = devUrl.origin;
   } else {
-    const { port, token } = await startEmbeddedGateway();
-    url = `http://127.0.0.1:${port}/`;
-    trustedOrigin = new URL(url).origin;
-    sessionToken = token;
+    // 生产方式：先让 shell 立即渲染（秒出骨架 + 缓存连接列表），网关在后台冷启动；
+    // 就绪后主进程再发「ready」事件把窗口导航到应用同源地址。网关加载 18MB bundle
+    // 要 ~2s，窗口不必等它。
+    const staticDir = app.isPackaged ? path.join(process.resourcesPath, 'desktop') : path.join(__dirname, '..', 'dist');
+    const bootFile = path.join(staticDir, 'boot.html');
+    if (fs.existsSync(bootFile)) {
+      shellUrl = `file://${bootFile.replace(/\\/g, '/')}`;
+    } else {
+      // boot.html 缺失（老构建/异常拷贝）时退回旧路径：先等网关再开窗。
+      const { port, token } = await startEmbeddedGateway();
+      appUrl = `http://127.0.0.1:${port}/`;
+      trustedOrigin = new URL(appUrl).origin;
+      sessionToken = token;
+    }
   }
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -925,14 +949,31 @@ async function createWindow() {
     openAllowedExternalUrl(target);
     return { action: 'deny' };
   });
-  mainWindow.loadURL(url);
-  mainWindow.webContents.once('did-finish-load', () => {
-    const openTable = readOpenTableArg();
-    if (openTable) mainWindow?.webContents.send('open-table', openTable);
-  });
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+  // 应用首屏加载完成后处理 --open-table 之类的启动参数（shell 页也会触发一次，
+  // 但 shell 没有 onOpenTable 监听器，事件被 preload 缓存到真实应用挂载后再投递）。
+  mainWindow.webContents.on('did-finish-load', () => {
+    const openTable = readOpenTableArg();
+    if (openTable && mainWindow && !mainWindow.isDestroyed()) mainWindow?.webContents.send('open-table', openTable);
+  });
+
+  // 先渲染即时 shell（file://，秒出），gateway 倾启动完成后导航到应用。
+  if (shellUrl) {
+    // shell 阶段不传 token（壳无 API 调用）；「ready」事件在网关就绪后发出。
+    mainWindow.webContents.once('ready-to-show', () => mainWindow?.show());
+    await mainWindow.loadURL(shellUrl);
+    const { port, token } = await startEmbeddedGateway();
+    sessionToken = token;
+    trustedOrigin = new URL(`http://127.0.0.1:${port}/`).origin;
+    appUrl = `http://127.0.0.1:${port}/`;
+    deliverToken();
+    mainWindow.webContents.send('gateway:event', { type: 'ready', url: appUrl });
+    return;
+  }
+
+  await mainWindow.loadURL(appUrl);
 }
 
 // 启动健康检查超时不再静默 app.quit：给用户重试/退出的选择。
@@ -946,12 +987,19 @@ async function bootstrapWindow() {
       type: 'error',
       title: 'AiDB Studio 启动失败',
       message: '本地服务（Bridge）未能在限时内就绪。',
-      detail: String(err?.message ?? err),
+      detail: `${String(err?.message ?? err)}${err?.code ? `\n(${err.code})` : ''}`,
       buttons: ['重试', '退出'],
       defaultId: 0,
       cancelId: 1,
       noLink: true,
     });
+    if (response === 0 && mainWindow && !mainWindow.isDestroyed()) {
+      // 壳还在显示：不重建窗口，让网关在后台重新启动并再次尝试导航。
+      const { port, token } = await startEmbeddedGateway().catch(() => { throw err; });
+      mainWindow.webContents.send('gateway:event', { type: 'ready', url: `http://127.0.0.1:${port}/` });
+      sendSessionToken(token);
+      return;
+    }
     if (response === 0) return bootstrapWindow();
     app.quit();
   }

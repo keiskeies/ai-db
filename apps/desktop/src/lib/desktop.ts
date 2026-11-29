@@ -154,6 +154,10 @@ export interface DesktopBridge {
   };
   updater?: DesktopUpdaterBridge;
   onOpenTable: (callback: (payload: OpenTablePayload) => void) => () => void;
+  /** 首屏连接列表缓存：gateway 未就绪时先从主进程读上一轮落盘的脱敏缓存。 */
+  connectionsCache?: {
+    read: () => Promise<{ connections: Array<Record<string, unknown>> } | undefined>;
+  };
 }
 
 export const desktopBridge: DesktopBridge | undefined = (window as unknown as { aidbDesktop?: DesktopBridge }).aidbDesktop;

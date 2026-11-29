@@ -116,7 +116,10 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
     ? tr('当前平台（{platform}）缺少 {engine} 驱动所需的原生绑定，该引擎在本机不可用。', {
         platform: blockedEngine.platform,
         engine: engineMeta(engine).label,
-      })
+      }) +
+      (engine === 'duckdb'
+        ? tr('请重新安装包含 DuckDB 完整驱动的安装包（或手动安装 @duckdb/node-api 与本平台绑定）。')
+        : tr('可改用 Apple Silicon 版安装包。'))
     : '';
 
   const changeEngine = (next: Engine) => {
@@ -329,9 +332,6 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
             {blockedHint ? (
               <span className="hint" style={{ color: 'var(--warning, #e0a155)' }} data-testid="engine-unavailable-hint">
                 {blockedHint}
-                {blockedEngine?.platform.startsWith('darwin') && engine === 'oracle'
-                  ? ` ${tr('可改用 Apple Silicon 版安装包。')}`
-                  : ''}
               </span>
             ) : null}
           </div>

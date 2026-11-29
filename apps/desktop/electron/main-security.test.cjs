@@ -197,11 +197,20 @@ test('New windows are always denied; only allowlisted HTTPS links reach the shel
 });
 
 test('Navigation, redirect, webview and child-window guards are installed before the first load', () => {
-  const create = sourceBetween('async function createWindow', '// 启动健康检查超时');
-  const loadAt = create.indexOf('mainWindow.loadURL(url)');
+  // createWindow 现在可能先渲染即时 shell（file:// boot.html）再导航到应用：
+  // 守卫必须安装在「任一 loadURL 之前」，首载取两者中更靠前的那个。
+  const begin = main.indexOf('async function createWindow');
+  const end = main.indexOf('async function bootstrapWindow', begin);
+  assert.ok(begin >= 0 && end > begin, 'missing createWindow block');
+  const create = main.slice(begin, end);
+  const firstLoad = ['loadURL(url)', 'loadURL(shellUrl)'].reduce((idx, marker) => {
+    const at = create.indexOf(marker);
+    return at >= 0 && (idx < 0 || at < idx) ? at : idx;
+  }, -1);
+  assert.ok(firstLoad >= 0, 'createWindow must contain a loadURL call');
   for (const marker of ["on('will-navigate'", "on('will-redirect'", "on('will-attach-webview'", 'setWindowOpenHandler']) {
     const at = create.indexOf(marker);
-    assert.ok(at >= 0 && at < loadAt, `${marker} must precede loadURL`);
+    assert.ok(at >= 0 && at < firstLoad, `${marker} must precede the first loadURL`);
   }
   assert.match(create, /guardMainFrameNavigation\(event, target, trustedOrigin\)/);
   assert.match(create, /return \{ action: 'deny' \}/);

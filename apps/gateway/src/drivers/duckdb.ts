@@ -1,7 +1,45 @@
-import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import type { ColumnInfo, Engine, QueryResult, TableInfo } from '@aidb/core';
 import type { Driver, DriverTestResult, RunOptions } from './types';
 import { DbError, estimateRowBytes, MAX_RESULT_BYTES } from './types';
+
+/**
+ * @duckdb/node-api 是原生绑定封装：静态 import 会在缺少平台绑定 / 绑定加载失败时
+ * 让整个 gateway 启动即崩。这里改为首次使用时才加载（驱动按需），失败时抛带
+ * DUCKDB_BINDING_MISSING 码的 DbError，让界面走「驱动缺失指引」而不是静默失败。
+ */
+interface DuckDbModule {
+  DuckDBInstance: {
+    create: (path: string, options?: Record<string, string>) => Promise<unknown>;
+  };
+}
+type DuckDBConnection = {
+  interrupt: () => void;
+  closeSync: () => void;
+  runAndReadAll: (sql: string) => Promise<any>;
+  stream: (sql: string, params: unknown[]) => Promise<DuckResultStream>;
+};
+type DuckResultStream = {
+  columnNames: () => string[];
+  fetchChunk: () => Promise<{ rowCount: number; getRows: () => unknown[][] } | null>;
+  rowsChanged: number | undefined;
+  closeSync: () => void;
+};
+
+let duckModulePromise: Promise<DuckDbModule> | undefined;
+function loadDuckDbModule(): Promise<DuckDbModule> {
+  if (!duckModulePromise) {
+    duckModulePromise = (import('@duckdb/node-api') as unknown as Promise<DuckDbModule>).catch((err: any) => {
+      duckModulePromise = undefined;
+      throw new DbError(
+        `DuckDB 驱动未安装或缺少本机绑定（${process.platform}-${process.arch}）\n安装依赖后再试：pnpm install @duckdb/node-api @duckdb/node-bindings`,
+        { code: 'DUCKDB_BINDING_MISSING' },
+      );
+    });
+  }
+  return duckModulePromise;
+}
+
+type DuckInstance = { connect: () => Promise<DuckDBConnection>; closeSync: () => void };
 
 /** 查询默认超时：到期调 connection.interrupt() 真正终止 DuckDB 内部执行。 */
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
@@ -18,7 +56,7 @@ function normalize(value: unknown): unknown {
 
 export class DuckdbDriver implements Driver {
   engine: Engine = 'duckdb';
-  private instance?: DuckDBInstance;
+  private instance?: DuckInstance;
   private connection?: DuckDBConnection;
   private opening?: Promise<DuckDBConnection>;
 
@@ -27,10 +65,11 @@ export class DuckdbDriver implements Driver {
   private async connect(): Promise<DuckDBConnection> {
     if (this.connection) return this.connection;
     if (!this.opening) {
-      this.opening = DuckDBInstance.create(this.path, this.readonly ? { access_mode: 'READ_ONLY' } : {})
+      this.opening = loadDuckDbModule()
+        .then((mod) => mod.DuckDBInstance.create(this.path, this.readonly ? { access_mode: 'READ_ONLY' } : {}))
         .then(async (instance) => {
-          this.instance = instance;
-          const connection = await instance.connect();
+          this.instance = instance as DuckInstance;
+          const connection = await (instance as DuckInstance).connect();
           this.connection = connection;
           return connection;
         })
@@ -85,7 +124,7 @@ export class DuckdbDriver implements Driver {
         });
         columnsByTable.set(key, list);
       }
-      return tables.getRowObjects().map((row) => {
+      return tables.getRowObjects().map((row: any) => {
         const key = `${row.table_schema}.${row.table_name}`;
         return {
           name: String(row.table_name),
@@ -95,6 +134,8 @@ export class DuckdbDriver implements Driver {
         } satisfies TableInfo;
       });
     } catch (err: any) {
+      // 绑定缺失有专门指引，保留 code 不降级成笼统的 DUCKDB_ERROR。
+      if (err?.code === 'DUCKDB_BINDING_MISSING') throw err;
       throw new DbError(err?.message ?? '无法读取 DuckDB 结构', { code: 'DUCKDB_ERROR' });
     }
   }
@@ -164,6 +205,7 @@ export class DuckdbDriver implements Driver {
       }
     } catch (err: any) {
       if (timedOut) throw new DbError(`DuckDB 查询超时（${ms}ms）`, { code: 'DUCKDB_TIMEOUT', status: 504 });
+      if (err?.code === 'DUCKDB_BINDING_MISSING') throw err;
       throw new DbError(err?.message ?? 'DuckDB 执行失败', { code: 'DUCKDB_ERROR' });
     } finally {
       if (timer) clearTimeout(timer);

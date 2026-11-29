@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+<title>AiDB Studio</title>
+<style>
+  :root {
+    --bg: #090a09;
+    --card: #0e110f;
+    --line: rgba(255,255,255,.08);
+    --text: #e7ece9;
+    --muted: #93a09b;
+    --accent: #45c8c3;
+    --accent-2: #8eddb2;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    display: grid; place-items: center;
+    background: radial-gradient(1200px 500px at 50% -20%, rgba(91,147,255,.14), transparent 60%), var(--bg);
+    color: var(--text);
+    font: 13px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .boot { width: min(460px, 92vw); text-align: center; }
+  .brand { width: 52px; height: 52px; margin: 0 auto 14px; display: block; }
+  h1 { font-size: 20px; font-weight: 650; letter-spacing: .2px; }
+  .status { color: var(--muted); font-size: 12.5px; margin: 10px 0 22px; min-height: 20px; }
+  .spinner {
+    width: 20px; height: 20px; margin: 0 auto;
+    border: 2px solid rgba(255,255,255,.12); border-top-color: var(--accent);
+    border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .list { text-align: left; margin-top: 18px; }
+  .list-head { font-size: 10.5px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin-bottom: 8px; }
+  .row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 12px; margin-bottom: 6px;
+    border: 1px solid var(--line); border-radius: 8px;
+    background: var(--card);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+  .row .name { font-weight: 550; font-size: 12.5px; }
+  .row .engine { margin-left: auto; font-size: 10.5px; color: var(--muted); text-transform: uppercase; }
+
+  .skel { height: 12px; border-radius: 4px; background: linear-gradient(90deg, rgba(255,255,255,.05) 25%, rgba(255,255,255,.11) 50%, rgba(255,255,255,.05) 75%); background-size: 200% 100%; animation: shimmer 1.3s infinite; }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+
+  .error { color: #f16b62; font-size: 12.5px; margin-top: 14px; line-height: 1.7; }
+  .hint { color: var(--muted); font-size: 11.5px; margin-top: 4px; }
+</style>
+</head>
+<body>
+  <div class="boot">
+    <img class="brand" src="./logo-mark.svg" alt="" />
+    <h1>AiDB Studio</h1>
+    <div class="status" id="status">Starting local service…</div>
+    <div class="spinner" id="spinner"></div>
+    <div class="list" id="list" hidden>
+      <div class="list-head" id="list-head">Saved connections</div>
+      <div id="rows"></div>
+    </div>
+    <div class="error" id="error" hidden></div>
+  </div>
+
+<script>
+  (function () {
+    var bridge = (typeof window !== 'undefined' && window.aidbDesktop) || null;
+    var status = document.getElementById('status');
+    var spinner = document.getElementById('spinner');
+    var list = document.getElementById('list');
+    var rows = document.getElementById('rows');
+    var errorBox = document.getElementById('error');
+
+    function renderSkeleton() {
+      list.hidden = false;
+      var frag = document.createDocumentFragment();
+      for (var i = 0; i < 3; i += 1) {
+        var row = document.createElement('div');
+        row.className = 'row';
+        var dot = document.createElement('div');
+        dot.className = 'dot';
+        var skel = document.createElement('div');
+        skel.className = 'skel';
+        skel.style.width = (30 + i * 12) + '%';
+        row.appendChild(dot);
+        row.appendChild(skel);
+        frag.appendChild(row);
+      }
+      rows.replaceChildren(frag);
+    }
+
+    function renderConnections(connections) {
+      if (!connections || !connections.length) return renderSkeleton();
+      list.hidden = false;
+      document.getElementById('list-head').textContent = 'Saved connections';
+      var frag = document.createDocumentFragment();
+      connections.slice(0, 12).forEach(function (conn) {
+        var row = document.createElement('div');
+        row.className = 'row';
+        var dot = document.createElement('div');
+        dot.className = 'dot';
+        dot.style.background = { blue: '#5b93ff', green: '#46c46b', orange: '#e0a155', red: '#f16b62', purple: '#a78bfa', cyan: '#38bdf8', gray: '#7d8b9a' }[conn.color] || '#45c8c3';
+        var name = document.createElement('div');
+        name.className = 'name';
+        name.textContent = conn.name || 'Connection';
+        var engine = document.createElement('div');
+        engine.className = 'engine';
+        engine.textContent = (conn.engine || '').toUpperCase();
+        row.appendChild(dot);
+        row.appendChild(name);
+        row.appendChild(engine);
+        frag.appendChild(row);
+      });
+      rows.replaceChildren(frag);
+    }
+
+    function showFatal(message) {
+      spinner.hidden = true;
+      errorBox.hidden = false;
+      errorBox.textContent = message || 'AiDB Studio could not start its local service.';
+      status.textContent = '';
+    }
+
+    function navigate(url) {
+      // 只接受主进程交付的 http(s) 应用地址；任何其他跳转都被 main 的导航守卫拦截。
+      if (!url) return;
+      try {
+        var parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+        window.location.href = url;
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+
+    if (bridge && bridge.connectionsCache && bridge.connectionsCache.read) {
+      bridge.connectionsCache.read()
+        .then(function (cached) {
+          if (cached && Array.isArray(cached.connections)) renderConnections(cached.connections);
+          else renderSkeleton();
+        })
+        .catch(function () { renderSkeleton(); });
+    } else {
+      renderSkeleton();
+    }
+
+    if (bridge && bridge.onGatewayEvent) {
+      bridge.onGatewayEvent(function (event) {
+        if (event && event.type === 'ready' && event.url) {
+          status.textContent = 'Connected';
+          navigate(event.url);
+        } else if (event && event.type === 'fatal') {
+          showFatal(event.message);
+        }
+      });
+    }
+  })();
+</script>
+</body>
+</html>

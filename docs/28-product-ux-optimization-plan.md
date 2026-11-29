@@ -854,9 +854,9 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 安装包体积与冷启动有基线数据，并进入 CI 预算。
-- [ ] 首屏在 gateway 未就绪时也能显示骨架与连接列表缓存。
-- [ ] 驱动缺失时给出明确安装指引，不静默失败。
+- [x] 安装包体积与冷启动有基线数据，并进入 CI 预算。（D1-①：基线见 `docs/d1-size-baseline.md`，预算 `docs/d1-budget.json`，冷启动由 `budget:d1` 门在 `verify:ci` 中对照；安装包体积由 release desktop job 打包后实测对照。）
+- [x] 首屏在 gateway 未就绪时也能显示骨架与连接列表缓存。（D1-②：桌面 `boot.html` shell + `connections-cache.json` IPC，`onConnectionsChanged` 刷新，连接列表脱敏后缓存；网关就绪前渲染缓存列表与骨架。)
+- [x] 驱动缺失时给出明确安装指引，不静默失败。（D1-③：Driver 缺失不再静默 —— `DUCKDB_BINDING_MISSING` / `PIPELINE_DUCKDB_BINDING_MISSING` / Oracle 未装均给出安装指引；连接表单对被禁引擎显示原因与引导文案。）
 
 **工作量**：L。
 

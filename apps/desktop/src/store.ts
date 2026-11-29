@@ -224,6 +224,8 @@ interface AppStore {
   booted: boolean;
   bootError?: string;
   connections: ConnectionConfig[];
+  /** D1-②：连接列表是否来自主进程缓存（gateway 尚未就绪）。骨架期不允许打开数据等需要网关的操作。 */
+  connectionsCacheActive: boolean;
   /** 本机缺原生绑定、不可能连通的引擎；用于在建连接时置灰。 */
   unavailableEngines: UnavailableEngine[];
   settings: AppSettings;
@@ -687,6 +689,7 @@ function tabId(prefix: string): string {
 export const useApp = create<AppStore>((set, get) => ({
   booted: false,
   connections: [],
+  connectionsCacheActive: false,
   unavailableEngines: [],
   settings: { ...DEFAULT_SETTINGS, agent: { ...DEFAULT_SETTINGS.agent, hasApiKey: false } },
   tools: [],
@@ -792,6 +795,15 @@ export const useApp = create<AppStore>((set, get) => ({
 
   boot: async () => {
     try {
+      // D1-②：先尝试从主进程取上一轮落盘的脱敏连接缓存，让骨架与侧栏在 gateway
+      // 冷启动期间即可渲染；/bootstrap 返回后再用真实连接覆盖。
+      const cached = await api.readConnectionsCache();
+      if (cached?.connections?.length) {
+        set({
+          connections: cached.connections as unknown as ConnectionConfig[],
+          connectionsCacheActive: true,
+        });
+      }
       const data = await api.bootstrap();
       const settings: AppSettings = { ...data.settings, locale: normalizeLocale(data.settings.locale) };
       // 模块级文案在 import 时按缓存语言定稿：与设置不一致就重载一次，避免中英混排。
@@ -805,6 +817,7 @@ export const useApp = create<AppStore>((set, get) => ({
         booted: true,
         bootError: undefined,
         connections: data.connections,
+        connectionsCacheActive: false,
         unavailableEngines: data.unavailableEngines ?? [],
         settings,
         sessions: data.sessions,

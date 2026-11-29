@@ -1,7 +1,31 @@
-import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PipelineError } from './types';
+
+type DuckInstance = { connect: () => Promise<DuckConnection>; closeSync: () => void };
+type DuckConnection = {
+  run: (sql: string) => Promise<unknown>;
+  closeSync: () => void;
+  runAndReadAll: (sql: string) => Promise<{ columnNames: () => string[]; getRows: () => unknown[][] }>;
+};
+interface DuckDbModule {
+  DuckDBInstance: { create: (path: string, options?: Record<string, string>) => Promise<unknown> };
+}
+let duckModulePromise: Promise<DuckDbModule> | undefined;
+function loadDuckDbModule(): Promise<DuckDbModule> {
+  if (!duckModulePromise) {
+    duckModulePromise = (import('@duckdb/node-api') as unknown as Promise<DuckDbModule>).catch(() => {
+      duckModulePromise = undefined;
+      // 与 drivers 的 DUCKDB_BINDING_MISSING 同义：流水线 SQL 步骤依赖同一个原生驱动。
+      throw new PipelineError(
+        'DuckDB 驱动未安装或缺少本机绑定，无法执行 SQL 步骤',
+        'PIPELINE_DUCKDB_BINDING_MISSING',
+        '安装 DuckDB 依赖（@duckdb/node-api + 本平台绑定）后重试',
+      );
+    });
+  }
+  return duckModulePromise;
+}
 
 /**
  * SQL 步骤的执行环境：一次运行一个内存 DuckDB。
@@ -19,21 +43,23 @@ export interface DuckQueryResult {
 }
 
 export class DuckdbSession {
-  private instance?: DuckDBInstance;
-  private connection?: DuckDBConnection;
-  private opening?: Promise<DuckDBConnection>;
+  private instance?: DuckInstance;
+  private connection?: DuckConnection;
+  private opening?: Promise<DuckConnection>;
   private hardened = false;
   private seq = 0;
 
   constructor(private readonly dir: string) {}
 
-  private async connect(): Promise<DuckDBConnection> {
+  private async connect(): Promise<DuckConnection> {
     if (this.connection) return this.connection;
     if (!this.opening) {
-      this.opening = DuckDBInstance.create(':memory:')
+      this.opening = loadDuckDbModule()
+        .then((mod) => mod.DuckDBInstance.create(':memory:'))
         .then(async (instance) => {
-          this.instance = instance;
-          this.connection = await instance.connect();
+          this.instance = instance as DuckInstance;
+          const connection = await (instance as DuckInstance).connect();
+          this.connection = connection;
           // 扩展安全开关可在注册受控 input 前设置；external access 必须等 input 物化后再关闭。
           await this.connection.run('SET autoinstall_known_extensions = false');
           await this.connection.run('SET autoload_known_extensions = false');
@@ -44,6 +70,8 @@ export class DuckdbSession {
         })
         .catch((err) => {
           this.opening = undefined;
+          // 驱动缺失本身已是明确指引（PIPELINE_DUCKDB_BINDING_MISSING），不要被初始化包裹覆盖。
+          if (err instanceof PipelineError) throw err;
           throw new PipelineError(`DuckDB 初始化失败：${err?.message ?? err}`, 'PIPELINE_DUCKDB_OPEN');
         });
     }
@@ -67,7 +95,7 @@ export class DuckdbSession {
     this.hardened = false;
   }
 
-  private async harden(connection: DuckDBConnection): Promise<void> {
+  private async harden(connection: DuckConnection): Promise<void> {
     if (this.hardened) return;
     await connection.run('SET enable_external_access = false');
     await connection.run('SET lock_configuration = true');
@@ -113,7 +141,7 @@ export class DuckdbSession {
       const rows: Record<string, unknown>[] = [];
       for (let index = 0; index < limit; index += 1) {
         const record: Record<string, unknown> = {};
-        columns.forEach((name, position) => {
+        columns.forEach((name: string, position: number) => {
           record[name] = normalizeValue(raw[index][position]);
         });
         rows.push(record);

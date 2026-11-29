@@ -78,6 +78,7 @@ type SessionTokenEvent = { type?: unknown; token?: unknown };
 type SessionTokenBridge = {
   onGatewayEvent?: (listener: (event: SessionTokenEvent) => void) => () => void;
   importSshPrivateKey?: DesktopBridge['importSshPrivateKey'];
+  connectionsCache?: DesktopBridge['connectionsCache'];
 };
 // 复用现有 preload 的 Bridge 监听能力；不新增持久化通道，也不把 token 挂到全局对象上。
 const tokenBridge = typeof window === 'undefined'
@@ -550,6 +551,11 @@ export const api = {
       '/health',
     ),
   bootstrap: () => request<BootstrapData>('/bootstrap'),
+  /** D1-② 首屏缓存：gateway 未就绪时先读主进程落盘的上一轮脱敏连接列表（网页端无此能力，返回 undefined）。 */
+  readConnectionsCache: async (): Promise<{ connections: Array<Record<string, unknown>> } | undefined> => {
+    if (!tokenBridge?.connectionsCache) return undefined;
+    return tokenBridge.connectionsCache.read();
+  },
   tools: () => request<{ tools: any[] }>('/agent/tools'),
   capabilities: () => request<{ capabilities: Capability[] }>('/capabilities'),
   capability: (id: string) => request<{ capability: Capability }>(`/capabilities/${encodeURIComponent(id)}`),

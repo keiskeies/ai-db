@@ -538,6 +538,45 @@ jobs:
           fi
           echo "::warning::Windows arm64 has no upstream win32-arm64 node-oracledb binding"
 
+      - name: Record installer sizes to D1 budget
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const files = fs.readdirSync('release').filter((name) => /\.(exe|dmg|AppImage|deb|rpm|zip)$/.test(name)).sort();
+          if (files.length === 0) {
+            throw new Error('no installers found to record into the D1 budget');
+          }
+          const sizes = {};
+          for (const name of files) {
+            const stat = fs.statSync(path.join('release', name));
+            sizes[name] = stat.size;
+          }
+          const report = {
+            measuredAt: new Date().toISOString(),
+            platform: process.env.RUNNER_OS.toLowerCase(),
+            installers: sizes,
+          };
+          fs.writeFileSync('../../../docs/ci-d1-installers.json', JSON.stringify(report, null, 2) + '\n');
+          // 与 docs/d1-budget.json 的回归上限即时对照；超限当场失败，而不是等到 release 门。
+          const budget = JSON.parse(fs.readFileSync('../../../docs/d1-budget.json', 'utf8'));
+          const limit = budget.installerBytes?.budgetBytes;
+          if (!Number.isFinite(limit) || limit <= 0) throw new Error('d1-budget.json installerBytes.budgetBytes missing');
+          let bad = 0;
+          for (const [name, size] of Object.entries(sizes)) {
+            if (size > limit) {
+              console.error(`::error::installer ${name} ${size} bytes > budget ${limit}`);
+              bad += 1;
+            }
+          }
+          console.log(`D1 installer sizes recorded (${files.length} files), budget ${limit} bytes`);
+          for (const name of files) console.log(`  ${name}: ${sizes[name]} bytes`);
+          if (bad > 0) process.exit(1);
+          NODE
+
           powershell.exe -NoProfile -NonInteractive -Command '
             $ErrorActionPreference = "Stop"
             $signed = $env:DESKTOP_SIGNING -eq "signed"

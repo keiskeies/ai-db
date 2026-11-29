@@ -1,0 +1,11 @@
+{
+  "measuredAt": "2026-11-29T16:52:50.586Z",
+  "platform": "win32",
+  "arch": "x64",
+  "node": "v24.14.0",
+  "spawnToLivenessMs": 3519,
+  "livenessToReadyMs": 54,
+  "gatewayUptimeAtReadyMs": 91,
+  "readyToBootstrapMs": 5,
+  "totalMs": 3583
+}

@@ -16,7 +16,7 @@ import {
   type AgentAccessContext,
 } from './agentHost';
 import { createFeatureRouter } from './features/routes';
-import { bearer, type ApiDeps } from './routes/shared';
+import { bearer, connectionPublicView, type ApiDeps } from './routes/shared';
 import { createSystemRouter } from './routes/system';
 import { createConnectionsRouter } from './routes/connections';
 import { createQueryRouter } from './routes/query';
@@ -35,22 +35,7 @@ import { createNotificationsRouter } from './routes/notifications';
 export type { ApiDeps } from './routes/shared';
 
 /** 设备连接列表只返回展示/选择所需字段，主机、账号、SSH、认证与 options 不离开本机。 */
-function deviceConnectionView(connection: ConnectionConfig) {
-  return {
-    id: connection.id,
-    name: connection.name,
-    engine: connection.engine,
-    color: connection.color,
-    environment: connection.environment,
-    groupName: connection.groupName,
-    database: connection.database,
-    readonly: connection.readonly,
-    hasPassword: connection.hasPassword,
-    createdAt: connection.createdAt,
-    updatedAt: connection.updatedAt,
-    lastUsedAt: connection.lastUsedAt,
-  };
-}
+const deviceConnectionView = connectionPublicView;
 
 function deviceSettingsView(settings: AppSettings): AppSettings {
   return {

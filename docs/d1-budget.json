@@ -1,0 +1,25 @@
+{
+  "enforcedAt": "2026-11-30",
+  "installerBytes": {
+    "budgetBytes": 150000000,
+    "targetBytes": 104857600,
+    "units": "bytes",
+    "note": "budgetBytes 是回归上限（当前实测最大 143,086,167B，保留签名/元数据浮动余量）；targetBytes 是 D1 目标 <100MiB。体积缩减落地后收紧 budgetBytes 向目标收敛。"
+  },
+  "coldStartMs": {
+    "totalMs": 5000,
+    "targetMs": 2500,
+    "units": "ms",
+    "phases": {
+      "spawnToLivenessMs": 4000,
+      "livenessToReadyMs": 1000,
+      "readyToBootstrapMs": 1000
+    },
+    "note": "totalMs 是 CI 复跑的回归上限（2026-11-30 win32 实测合计 3522ms）；targetMs 是 D1 目标 <2.5s。分阶段上限防单一阶段失控。"
+  },
+  "measurement": {
+    "script": "scripts/measure-startup.mjs",
+    "report": "docs/d1-startup-report-default.json",
+    "note": "冷启动基线由脚本实测 gateway dist（spawn→liveness→ready→bootstrap），CI 每次质量门复跑并对照本文件预算。安装包体积在 release desktop job 打包后实测并对照。"
+  }
+}

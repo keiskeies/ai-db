@@ -37,8 +37,20 @@ export async function createDriver(config: ConnectionConfig, secret: ConnectionS
   }
   if (meta.transport === 'duckdb-file') {
     if (!config.database) throw new DbError('DuckDB 连接缺少文件路径', { code: 'NO_DUCKDB_PATH' });
-    const driver = new DuckdbDriver(config.database, config.readonly);
-    return { driver, close: () => driver.close() };
+    try {
+      const driver = new DuckdbDriver(config.database, config.readonly);
+      return { driver, close: () => driver.close() };
+    } catch (err: any) {
+      // D1-③：绑定缺失在创建驱动时就能发现（首次加载才 require），给明确指引而不是让
+      // 网关冷启动静默失败；调用方 gateway 的 /test 与 run_sql 会把 code 转成可读信息。
+      if (err?.code === 'DUCKDB_BINDING_MISSING') {
+        throw new DbError(
+          `DuckDB 驱动未安装或缺少本机绑定（${process.platform}-${process.arch}）：请重新安装包含 DuckDB 完整驱动的安装包，或用包管理器安装 @duckdb/node-api 及对应 @duckdb/node-bindings-${process.platform}-${process.arch}`,
+          { code: 'DUCKDB_BINDING_MISSING' },
+        );
+      }
+      throw err;
+    }
   }
 
   const defaultPort = engineDefaultPort(config.engine) ?? 0;

@@ -119,6 +119,27 @@ export function bearer(req: Request): string {
   return header.startsWith('Bearer ') ? header.slice(7) : '';
 }
 
+/**
+ * 设备/缓存视角的连接视图：只暴露展示与选择所需字段。主机、账号、SSH、认证
+ * 与 options 一律不出现，连接列表缓存才能安全落在桌面端本地文件里。
+ */
+export function connectionPublicView(connection: ConnectionConfig) {
+  return {
+    id: connection.id,
+    name: connection.name,
+    engine: connection.engine,
+    color: connection.color,
+    environment: connection.environment,
+    groupName: connection.groupName,
+    database: connection.database,
+    readonly: connection.readonly,
+    hasPassword: connection.hasPassword,
+    createdAt: connection.createdAt,
+    updatedAt: connection.updatedAt,
+    lastUsedAt: connection.lastUsedAt,
+  };
+}
+
 /** 通配绑定（0.0.0.0 / ::）意味着本机所有网卡都在监听，回环地址只是其中一种可能。 */
 export function isWildcardHost(host: string): boolean {
   return host === '0.0.0.0' || host === '::' || host === '[::]';

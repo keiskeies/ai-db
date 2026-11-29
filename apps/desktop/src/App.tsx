@@ -48,6 +48,18 @@ import { t as tr } from './i18n';
  */
 const nativeWindowChrome = !!desktopBridge && desktopBridge.platform !== 'darwin';
 
+/** 缓存连接行的色点与环境徽章：与 Sidebar 的连接树同款色板，boot 时只是占位、不渲染整棵侧栏。 */
+const BOOT_COLORS: Record<string, string> = {
+  blue: '#5b93ff',
+  green: '#46c46b',
+  orange: '#e0a155',
+  red: '#f16b62',
+  purple: '#a78bfa',
+  cyan: '#38bdf8',
+  gray: '#7d8b9a',
+};
+const BOOT_ENV_LABEL: Record<string, string> = { dev: 'DEV', staging: 'STG', prod: 'PROD' };
+
 /**
  * macOS 用 hiddenInset：原生标题栏不可见，但三个交通灯仍浮在 web 内容之上（约 x=20–72）。
  * 这条类的唯一作用就是让标题栏左侧让出这段宽度，见 app.css 的 .app.platform-darwin。
@@ -243,6 +255,7 @@ function buildDefaultMenu(target: HTMLElement): ContextMenuItem[] {
 export default function App() {
   const boot = useApp((s) => s.boot);
   const booted = useApp((s) => s.booted);
+  const connectionsCacheActive = useApp((s) => s.connectionsCacheActive);
   const [pendingOpenTable, setPendingOpenTable] = useState<OpenTablePayload | null>(null);
 
   useEffect(() => desktopBridge?.onOpenTable((payload) => setPendingOpenTable(payload)), []);
@@ -415,6 +428,28 @@ export default function App() {
             <>
               <p>{tr("正在连接 Bridge 并装载元数据…")}</p>
               <div className="spinner" style={{ marginTop: 16 }} />
+              {/* D1-②：gateway 冷启动期间，先渲染侧栏缓存的连接占位行与骨架，不必等白屏。 */}
+              {connectionsCacheActive ? (
+                <div className="boot-cache" data-testid="boot-cache">
+                  {connections.map((conn) => (
+                    <div key={conn.id} className="boot-cache-row">
+                      <span className="boot-cache-dot" style={{ background: BOOT_COLORS[conn.color as string] ?? BOOT_COLORS.blue }} />
+                      <span className="boot-cache-name">{conn.name}</span>
+                      {conn.environment ? <span className="env-badge">{BOOT_ENV_LABEL[conn.environment as string] ?? conn.environment}</span> : null}
+                      <span className="boot-cache-meta">{conn.engine}{conn.database ? ` · ${conn.database}` : ''} · {tr("缓存")}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="boot-cache skeleton" data-testid="boot-skeleton">
+                  {[0, 1, 2].map((i) => (
+                    <div key={i} className="boot-cache-row">
+                      <span className="boot-cache-dot" />
+                      <span className="skeleton-line" style={{ width: `${72 - i * 10}%` }} />
+                    </div>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>

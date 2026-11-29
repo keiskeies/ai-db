@@ -166,6 +166,33 @@ test('release notes carry user-facing changes from the changelog (D6 version nar
   }
 });
 
+test('D1 installer size and cold-start baseline is enforced as a CI budget', () => {
+  const budget = json('docs/d1-budget.json');
+  assert.ok(Number.isFinite(budget?.installerBytes?.budgetBytes) && budget.installerBytes.budgetBytes > 0, 'budget must define a positive installer byte limit');
+  assert.ok(Number.isFinite(budget?.installerBytes?.targetBytes) && budget.installerBytes.targetBytes > 0, 'budget must define a positive installer byte target');
+  assert.ok(Number.isFinite(budget?.coldStartMs?.totalMs) && budget.coldStartMs.totalMs > 0, 'budget must define a positive cold-start total');
+  assert.ok(Number.isFinite(budget?.coldStartMs?.targetMs) && budget.coldStartMs.targetMs > 0, 'budget must define a positive cold-start target');
+
+  const scripts = json('package.json').scripts;
+  assert.ok(scripts['budget:d1']?.includes('check-d1-budget.mjs'), 'root must expose a budget:d1 script that runs the checker');
+  assert.ok(scripts['verify:ci'].includes('npm run budget:d1'), 'verify:ci must run the D1 budget gate');
+
+  const release = workflow('.github/workflows/release.yml');
+  const desktop = release.jobs.desktop;
+  const steps = desktop.steps ?? [];
+  const record = steps.find((s) => s.name === 'Record installer sizes to D1 budget');
+  assert.ok(record, 'desktop job must record installer sizes to the budget');
+  assert.ok(record.run.includes('docs/ci-d1-installers.json'), 'record step must write the measured report to docs');
+  assert.ok(record.run.includes('d1-budget.json'), 'record step must compare measured sizes against the budget');
+
+  const measureScript = read('scripts/measure-startup.mjs');
+  assert.ok(measureScript.includes('/api/health/ready'), 'cold-start measurement must probe readiness');
+  assert.ok(measureScript.includes('/api/bootstrap'), 'cold-start measurement must probe bootstrap payload');
+  const checker = read('scripts/check-d1-budget.mjs');
+  assert.ok(checker.includes('installerBytes'), 'budget checker must validate installer size');
+  assert.ok(checker.includes('coldStartMs'), 'budget checker must validate cold-start phases');
+});
+
 test('commercial governance policies exist without invented contacts or guarantees', () => {  const security = read('SECURITY.md');
   const support = read('SUPPORT.md');
   const privacy = read('PRIVACY.md');
@@ -183,8 +210,7 @@ test('commercial governance policies exist without invented contacts or guarante
   }
 });
 
-test('glossary and terminology checker agree on every term', () => {
-  const glossary = read('docs/29-glossary.md');
+test('glossary and terminology checker agree on every term', () => {  const glossary = read('docs/29-glossary.md');
   const checker = read('scripts/verify-terms.mjs');
   const rules = [...checker.matchAll(/\{ term: '([^']+)', forbidden: \[([^\]]*)\] \}/g)].map((match) => ({
     term: match[1],

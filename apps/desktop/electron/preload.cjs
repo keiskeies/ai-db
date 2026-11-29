@@ -64,4 +64,9 @@ contextBridge.exposeInMainWorld('aidbDesktop', {
     gatewayListeners.add(callback);
     return () => gatewayListeners.delete(callback);
   },
+  // 首屏连接列表缓存：主进程从 userData 读取上一轮启动落盘的脱敏连接列表，
+  // 让窗口在 gateway 尚在冷启动时就能先画出骨架与连接列表。
+  connectionsCache: {
+    read: () => ipcRenderer.invoke('connections:cache:read'),
+  },
 });
