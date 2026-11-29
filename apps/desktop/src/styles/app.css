@@ -743,6 +743,32 @@ table.designer-grid { width: 100%; min-width: 700px; border-collapse: separate; 
 .evidence-actions { display: inline-flex; gap: 6px; }
 .approval-impact { margin-top: 9px; padding: 8px 10px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--warning) 10%, transparent); border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent); font-size: 11px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px; }
 .approval-impact strong { color: var(--warning); font-weight: 700; }
+/*
+ * 口径澄清卡（docs/28 C2）：正文一样宽的一张卡，落在问它的那一步里。
+ * 不用 .modal/遮罩——问的是「这句人话指哪一列」，答案要靠上下文里的分组和表名判断，
+ * 遮罩恰好会把上下文盖掉。已答的卡降饱和但保留，回答里的「口径：X」要能在这里找到出处。
+ */
+.clarify-card { margin: 7px 0; padding: 9px 11px 10px; border-radius: var(--radius-md); background: var(--bg-elevated); border: 1px solid color-mix(in srgb, var(--agent) 34%, transparent); border-left: 2px solid var(--agent); display: flex; flex-direction: column; gap: 7px; }
+.clarify-card.answered { border-left-color: var(--border-strong); opacity: .82; }
+.clarify-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-secondary); }
+.clarify-head svg { color: var(--agent); flex: none; transform: translateY(1px); }
+.clarify-term { font-weight: 700; color: var(--text-primary); }
+.clarify-question { color: var(--text-secondary); }
+.clarify-options { display: flex; flex-direction: column; gap: 5px; }
+.clarify-option { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 7px 9px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); background: color-mix(in srgb, var(--bg-app) 55%, transparent); cursor: pointer; transition: border-color .12s ease, background .12s ease; }
+.clarify-option:hover:not(:disabled) { border-color: color-mix(in srgb, var(--agent) 55%, transparent); background: color-mix(in srgb, var(--agent) 8%, transparent); }
+.clarify-option.picked { border-color: var(--agent); background: color-mix(in srgb, var(--agent) 12%, transparent); }
+.clarify-option:disabled { cursor: default; }
+.clarify-option-label { font-size: 11.5px; font-weight: 600; color: var(--text-primary); }
+.clarify-option-detail { font-size: 10.5px; color: var(--text-muted); }
+.clarify-option-sql { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-secondary); background: color-mix(in srgb, var(--bg-app) 70%, transparent); border-radius: 3px; padding: 2px 5px; width: 100%; overflow-x: auto; white-space: nowrap; }
+.clarify-free-row { display: flex; gap: 6px; }
+.clarify-free { flex: 1; min-width: 0; font-size: 11px; }
+.clarify-free-answered { font-size: 11px; color: var(--text-secondary); }
+.clarify-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.clarify-remember { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--text-muted); }
+.clarify-chosen { font-size: 11px; color: var(--text-secondary); }
+.clarify-chosen strong { color: var(--text-primary); }
 .execution { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: color-mix(in srgb, var(--bg-app) 45%, transparent); }
 .execution > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 6px; padding: 6px 9px; font-size: 10.5px; color: var(--text-muted); }
 .execution > summary::-webkit-details-marker { display: none; }

@@ -6,6 +6,7 @@ import {
   buildSystemPrompt,
   buildReportBrief,
   builtinMcpServer,
+  caliberFromAnswer,
   compactHistory,
   createProvider,
   extractHeuristicMemories,
@@ -40,6 +41,9 @@ import {
   type AppSettings,
   type ApprovalDecision,
   type ApprovalPayload,
+  type CaliberNote,
+  type Clarification,
+  type ClarificationAnswer,
   type DatabaseSchema,
   type Memory,
   type MemoryCandidate,
@@ -75,6 +79,7 @@ import {
   type LoadedBrief,
 } from './features/databaseBrief';
 import { parseCommandIntent } from './commandIntents';
+import { caliberGlossaryCandidate, detectTurnClarification } from './features/clarifyDetect';
 
 /**
  * 工具结果落库/推送的尺寸上限。驱动层已按字节封顶源头，但完整结果原样写进 SQLite、
@@ -367,6 +372,23 @@ interface PendingApproval {
   onAbort?: () => void;
 }
 
+/**
+ * 等口径答复的挂起项（docs/28 C2）。
+ *
+ * 与 PendingApproval 分开放：两者的答复形状不同（allow/deny/scope ↔ 选项/自由文本/取消），
+ * 而且澄清**不阻塞**已执行的东西——它停在执行之前，超时按取消处理继续跑，
+ * 审批超时则是拒绝。混在一张表里迟早会串台。
+ */
+interface PendingClarification {
+  resolve: (answer: ClarificationAnswer) => void;
+  timer: NodeJS.Timeout;
+  sessionId: string;
+  turnId?: string;
+  clarification: Clarification;
+  startedAt: number;
+  onAbort?: () => void;
+}
+
 interface ActiveTurn {
   id: string;
   ownerId: string;
@@ -390,6 +412,8 @@ const MODES: PermissionMode[] = ['readonly', 'ask', 'auto', 'full'];
 
 /** 一轮最多带几张图，再多只会让 prompt 变贵，不会更准。 */
 const MAX_IMAGES_PER_TURN = 4;
+/** 等口径答复的上限：超时按取消处理（按模型原意继续），与审批超时必须拒绝正好相反。 */
+const CLARIFICATION_TIMEOUT_MS = 90_000;
 
 /** ProviderImage 加附件标识，便于把图片写回消息 blocks。 */
 interface AttachedImage extends ProviderImage {
@@ -599,6 +623,8 @@ export class AgentHost {
   /** 网关停机后不再接受任何来源的新回合。 */
   private shuttingDown = false;
   private approvals = new Map<string, PendingApproval>();
+  /** 等口径答复的挂起项（docs/28 C2），与审批分开管理。 */
+  private clarifications = new Map<string, PendingClarification>();
   /** "本会话允许"：跨回合保留，直到会话删除或进程退出。 */
   private sessionAllowed = new Map<string, Set<string>>();
   /** "始终允许"：本次运行内跨会话保留；重启 AiDB 后重新询问。 */
@@ -678,6 +704,11 @@ export class AgentHost {
 
   getApprovalOwner(id: string): { sessionId: string; turnId?: string } | undefined {
     const pending = this.approvals.get(id);
+    return pending ? { sessionId: pending.sessionId, turnId: pending.turnId } : undefined;
+  }
+
+  getClarificationOwner(id: string): { sessionId: string; turnId?: string } | undefined {
+    const pending = this.clarifications.get(id);
     return pending ? { sessionId: pending.sessionId, turnId: pending.turnId } : undefined;
   }
 
@@ -832,6 +863,14 @@ export class AgentHost {
       this.approvals.delete(id);
       pending.resolve({ decision: 'deny', scope: 'once' });
     }
+    // 澄清按「取消」结算：回合已经在中止，runtime 只会把它当作用户没答，
+    // 不会拿这个答复去执行新写出来的 SQL。
+    for (const [id, pending] of this.clarifications) {
+      if (pending.sessionId !== sessionId) continue;
+      pending.onAbort?.();
+      this.clarifications.delete(id);
+      pending.resolve({ kind: 'cancel' });
+    }
     try {
       if (turn.claim) this.opts.store.setTurnAbortCause(turn.id, turn.ownerId, turn.abortCause);
       // 立即落状态：provider 卡住时 runtime 可能迟迟不返回，UI 不能一直显示“运行中”。
@@ -932,6 +971,122 @@ export class AgentHost {
       const timer = setTimeout(onAbort, Math.min(5 * 60 * 1000, remaining));
       turn.signal.addEventListener('abort', onAbort, { once: true });
       this.approvals.set(payload.id, { resolve, timer, sessionId, turnId: turn.id, payload, startedAt: Date.now(), onAbort: cleanup });
+      if (turn.signal.aborted) onAbort();
+    });
+  }
+
+  /**
+   * 收到口径答复（docs/28 C2）。三个字段都不给 = 取消。
+   *
+   * 与审批的差别：这里没有 scope（口径的作用域是会话，不是「这次/总是」），
+   * 但多一个 remember——勾了它才把口径登记进术语词典。审计照常写，内容只有术语名与列名。
+   */
+  resolveClarification(
+    id: string,
+    answer: ClarificationAnswer,
+    access?: AgentAccessContext,
+  ): boolean {
+    const pending = this.clarifications.get(id);
+    if (!pending) return false;
+    let resolvedAccess: AgentAccessContext;
+    try {
+      resolvedAccess = this.getAccess(access);
+      this.assertSessionAccess(pending.sessionId, resolvedAccess);
+    } catch {
+      return false;
+    }
+    const session = this.opts.store.getSession(pending.sessionId);
+    try {
+      this.assertConnectionAccess(resolvedAccess, session?.connectionId);
+    } catch {
+      return false;
+    }
+    const note = caliberFromAnswer(pending.clarification, answer, pending.clarification.options);
+    const decidedAt = Date.now();
+    if (note && session) {
+      // 会话里先记一笔：同会话换个问法也不再问第二遍（runtime 从 session.calibers 读）。
+      this.opts.store.recordSessionCaliber(pending.sessionId, note);
+      if (answer.kind !== 'cancel' && answer.remember) {
+        const candidate = caliberGlossaryCandidate(note);
+        if (candidate) {
+          try {
+            // messageId 留空：assistant 消息要到回合结束才落库，此刻确实还不知道。
+            // 红线是「来源必须真实」，宁可显示「手动登记」也不写一个对不上的 id。
+            this.opts.store.createMemory(candidate, {
+              connectionId: session.connectionId,
+              database: session.database,
+              sessionId: pending.sessionId,
+            });
+          } catch {
+            // 词典写入失败（例如撞了疑似密钥判定）不该让这次澄清作废——口径已经在会话里生效。
+          }
+        }
+      }
+    }
+    this.opts.store.addAudit({
+      actor: 'agent',
+      connectionId: session?.connectionId,
+      tool: `clarify:${pending.clarification.kind}`,
+      risk: 'read',
+      approval: note ? 'allow:session' : 'deny:once',
+      status: 'ok',
+      meta: { clarificationId: id, sessionId: pending.sessionId, kind: pending.clarification.kind, answerKind: answer.kind },
+    });
+    this.opts.store.recordTelemetry('clarification', {
+      clarifyKind: pending.clarification.kind,
+      outcome: note ? (answer.kind === 'free_text' ? 'free_text' : 'chosen') : 'cancelled',
+      remembered: answer.kind !== 'cancel' && answer.remember === true,
+      decisionMs: pending.startedAt ? decidedAt - pending.startedAt : undefined,
+    });
+    clearTimeout(pending.timer);
+    pending.onAbort?.();
+    pending.resolve(answer);
+    return true;
+  }
+
+  private waitClarification(clarification: Clarification, sessionId: string, turn: ActiveTurn): Promise<ClarificationAnswer> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        turn.signal.removeEventListener('abort', onAbort);
+        this.clarifications.delete(clarification.id);
+      };
+      // 没人答（超时）与人按了停止（中止）都要留一笔：答复通道走 resolveClarification，
+      // 遥测在那里写。少了这一笔，「问了但没人理」在数据里就和「压根没问过」一模一样，
+      // 而这正是判断该不该继续问的关键指标。字段仍受白名单约束，不含术语名与候选文案。
+      const giveUp = (outcome: 'timeout' | 'cancelled') => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.opts.store.recordTelemetry('clarification', {
+          clarifyKind: clarification.kind,
+          outcome,
+          remembered: false,
+          decisionMs: startedAt ? Date.now() - startedAt : undefined,
+        });
+        resolve({ kind: 'cancel' });
+      };
+      const onAbort = () => giveUp('cancelled');
+      const startedAt = Date.now();
+      // 澄清的等待上限比审批短得多：审批是安全闸门，宁可等；澄清只是把猜测变成确认，
+      // 没人答就按模型原意继续，不该把一个可选的确认变成回合卡死。
+      const remaining = turn.claim?.deadlineAt ? Math.max(0, new Date(turn.claim.deadlineAt).getTime() - Date.now()) : CLARIFICATION_TIMEOUT_MS;
+      const timer = setTimeout(() => giveUp('timeout'), Math.min(CLARIFICATION_TIMEOUT_MS, remaining));
+      timer.unref?.();
+      turn.signal.addEventListener('abort', onAbort, { once: true });
+      this.clarifications.set(clarification.id, {
+        resolve: (answer) => {
+          settled = true;
+          resolve(answer);
+        },
+        timer,
+        sessionId,
+        turnId: turn.id,
+        clarification,
+        startedAt,
+        onAbort: cleanup,
+      });
       if (turn.signal.aborted) onAbort();
     });
   }
@@ -1063,6 +1218,12 @@ export class AgentHost {
         this.approvals.delete(id);
         pending.resolve({ decision: 'deny', scope: 'once' });
       }
+      for (const [id, pending] of this.clarifications) {
+        if (pending.sessionId !== sessionId || pending.turnId !== turn.id) continue;
+        pending.onAbort?.();
+        this.clarifications.delete(id);
+        pending.resolve({ kind: 'cancel' });
+      }
       // 只清理自己的代次；即使测试/异常路径替换了 active，也不能删掉新回合。
       turn.finish();
     }
@@ -1191,6 +1352,8 @@ export class AgentHost {
 
     const blocks: AgentMessageBlock[] = [];
     const callInfo = new Map<string, { call: ToolCall; risk: Risk }>();
+    /** id → 澄清块：答复事件要在回合结束前落到同一个块上，不能靠数组下标找。 */
+    const clarifyBlocks = new Map<string, AgentMessageBlock>();
     let thinking = '';
     const sessionForAudit = session;
 
@@ -1251,6 +1414,19 @@ export class AgentHost {
         case 'plan':
           blocks.push({ type: 'plan', items: event.items });
           break;
+        // 澄清卡要能活过重开会话：只在 live 里存在的话，刷新后回答写着「口径：支付时间」，
+        // 人却看不到这个口径是谁定的。答复落在同一个块上，卡片保持「已答」状态。
+        case 'clarification_required': {
+          const block: AgentMessageBlock = { type: 'clarification', clarification: { id: event.id, kind: event.kind, key: event.key, term: event.term, question: event.question, options: event.options, allowFreeText: event.allowFreeText } };
+          clarifyBlocks.set(event.id, block);
+          blocks.push(block);
+          break;
+        }
+        case 'clarification_resolved': {
+          const block = clarifyBlocks.get(event.id);
+          if (block) block.answer = event.answer;
+          break;
+        }
         default:
           break;
       }
@@ -1268,6 +1444,16 @@ export class AgentHost {
       : this.sessionAllowed.get(sessionId) ?? new Set<string>();
     const alwaysAllowed = restrictedDevice ? new Set<string>() : this.alwaysAllowed;
     if (!restrictedDevice) this.sessionAllowed.set(sessionId, sessionAllowed);
+    /**
+     * 本回合的口径状态（docs/28 C2）。
+     *
+     * calibers 从会话读出来（人选过「按支付时间」之后，换个问法不该再问一遍），
+     * 且必须是**新数组**：runtime 会往里 push，直接复用 session.calibers 这个引用
+     * 等于把仓储层返回的临时对象当状态仓库。statusValues 缓存状态列取值，
+     * 避免同一回合多次模型往返反复查库。
+     */
+    const turnCalibers: CaliberNote[] = (session.calibers ?? []).map((note) => ({ ...note }));
+    const statusValueCache = new Map<string, string[]>();
     const runtime = new AgentRuntime({
       provider,
       maxSteps,
@@ -1308,6 +1494,9 @@ export class AgentHost {
           // /init 落盘的表用途分档：决定 schema 段每张表的展开形状。brief 早于分档
           // 功能（没有 table_tiers）时为 undefined，prompt 退回旧的窗口聚焦逻辑。
           tiers: brief?.meta.tiers,
+          // 人已确认的口径（docs/28 C2）。每次重新取：runtime 在回合内会往同一个数组
+          // 追加，下一次模型调用必须看得到，否则澄清就白问了。
+          caliberNotes: run.context.caliberNotes,
         });
         const extra: string[] = [];
         if (intent) {
@@ -1419,6 +1608,21 @@ export class AgentHost {
           .then((result) => filterDisabledObjects(call, result, disabled));
       },
       requestApproval: (payload) => this.waitApproval(payload, sessionId, turn),
+      // 口径澄清（docs/28 C2）：判定要查库（状态列取值），所以数据由宿主凑齐、
+      // 纯判定在 core；等待答复与审批同构，但超时/中止按「取消」而不是拒绝结算。
+      detectClarification: (run, calls) => detectTurnClarification({
+        input: run,
+        calls,
+        conn,
+        schemas,
+        glossary: recall.glossary,
+        bundle: businessContext,
+        known: turnCalibers,
+        manager: this.opts.manager,
+        statusValues: statusValueCache,
+        signal: turn.signal,
+      }),
+      requestClarification: (clarification) => this.waitClarification(clarification, sessionId, turn),
       emit: wrappedEmit,
     });
 
@@ -1434,7 +1638,7 @@ export class AgentHost {
         environment: conn?.environment ?? 'dev',
         connectionReadonly: conn?.readonly ?? false,
         history: compacted,
-        context: { connection: conn, databases: schemas, memories, agentContext: businessContext, glossary: recall.glossary, sqlExamples: recall.sqlExamples, attachmentTables, locale: /^zh/i.test(this.opts.store.getSettings().locale) ? 'zh' : 'en' },
+        context: { connection: conn, databases: schemas, memories, agentContext: businessContext, glossary: recall.glossary, sqlExamples: recall.sqlExamples, attachmentTables, caliberNotes: turnCalibers, locale: /^zh/i.test(this.opts.store.getSettings().locale) ? 'zh' : 'en' },
         sessionAllowed,
         alwaysAllowed,
         signal: turn.signal,

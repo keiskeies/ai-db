@@ -1,3 +1,5 @@
+import type { CaliberNote, Clarification, ClarificationAnswer } from './agent/clarify';
+
 export type Engine =
   | 'sqlite'
   | 'mysql'
@@ -849,6 +851,13 @@ export interface AgentSessionMeta {
    * 新回合一开始就清空，所以它说的永远是「最后一次回合」。
    */
   resume?: AgentResumeCause;
+  /**
+   * 本会话已确认的业务口径（docs/28 C2），按 key 保序。
+   *
+   * 存在会话而不是只存在回合内存里，是为了「同一个口径只问一次」能跨回合成立：
+   * 人选过「按支付时间」之后，下一问换个说法（「那本月呢」）不该再弹一张一样的卡。
+   */
+  calibers?: CaliberNote[];
   createdAt: string;
   updatedAt: string;
 }
@@ -859,7 +868,7 @@ export interface AgentMessageBlock {
    * 有它们才能把「这段解释是在哪个工具之前说的」渲染回真实顺序。
    * 不带 step 的老 thinking 是整回合合并的一坨，仅为兼容旧数据保留。
    */
-  type: 'tool_call' | 'tool_result' | 'plan' | 'thinking' | 'text' | 'image';
+  type: 'tool_call' | 'tool_result' | 'plan' | 'thinking' | 'text' | 'image' | 'clarification';
   callId?: string;
   tool?: string;
   args?: unknown;
@@ -873,6 +882,14 @@ export interface AgentMessageBlock {
   attachmentId?: string;
   mime?: string;
   bytes?: number;
+  /**
+   * type 为 clarification：docs/28 C2 的口径澄清卡。
+   *
+   * 存下来是为了重开会话时还能看见「当时问过、当时选了哪个」——只存在内存里
+   * 的话，刷新之后回答里写着「口径：支付时间」，人却看不到这个口径是谁定的。
+   */
+  clarification?: Clarification;
+  answer?: ClarificationAnswer;
 }
 
 export interface AgentMessage {

@@ -12,6 +12,7 @@ import {
   type AgentMessageBlock,
   type AgentSessionMeta,
   type AgentResumeCause,
+  type CaliberNote,
   type Memory,
   type MemoryCandidate,
   type MemoryKind,
@@ -36,6 +37,7 @@ interface SessionRow {
   cache_miss_tokens: number | null;
   context_tokens: number | null;
   resume_cause: AgentResumeCause | null;
+  calibers_json: string | null;
   created_at: string;
   updated_at: string;
   archived: number;
@@ -92,6 +94,26 @@ interface AgentContextRow {
 /** 业务语义类记忆：召回时走独立配额，不挤占情景记忆的 6 条名额。 */
 const BUSINESS_KINDS: MemoryKind[] = ['glossary', 'sql_example'];
 
+/** 口径 JSON 坏掉时按「没定过口径」处理，不能让一个坏字段把整个会话读不出来。 */
+function parseCalibers(raw: string | null | undefined): CaliberNote[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    const notes = parsed.filter(
+      (item): item is CaliberNote =>
+        Boolean(item)
+        && typeof item.key === 'string'
+        && typeof item.term === 'string'
+        && typeof item.label === 'string'
+        && (item.source === 'turn' || item.source === 'session' || item.source === 'memory'),
+    );
+    return notes.length ? notes : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const TOOL_RUNS_LIMIT = 1000;
 
 export class AgentRepo {
@@ -118,6 +140,7 @@ export class AgentRepo {
       cacheMissTokens: row.cache_miss_tokens ?? 0,
       contextTokens: row.context_tokens ?? 0,
       resume: row.resume_cause ?? undefined,
+      calibers: parseCalibers(row.calibers_json),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -166,7 +189,7 @@ export class AgentRepo {
 
   updateSession(
     id: string,
-    patch: Partial<Pick<AgentSessionMeta, 'connectionId' | 'database' | 'title' | 'summary' | 'model' | 'permissionMode' | 'status' | 'tokensIn' | 'tokensOut' | 'turns' | 'steps' | 'cacheHitTokens' | 'cacheMissTokens' | 'contextTokens'>> & { archived?: boolean; resume?: AgentResumeCause | null },
+    patch: Partial<Pick<AgentSessionMeta, 'connectionId' | 'database' | 'title' | 'summary' | 'model' | 'permissionMode' | 'status' | 'tokensIn' | 'tokensOut' | 'turns' | 'steps' | 'cacheHitTokens' | 'cacheMissTokens' | 'contextTokens'>> & { archived?: boolean; resume?: AgentResumeCause | null; calibers?: CaliberNote[] | null },
   ): AgentSessionMeta {
     const map: Record<string, string> = {
       connectionId: 'connection_id',
@@ -187,18 +210,30 @@ export class AgentRepo {
       // 传 null 表示清空：新回合开始时必须清掉上一回合的「可以继续」，
       // 而 undefined 在这套 patch 语义里是「本次不改」，清不掉。
       resume: 'resume_cause',
+      calibers: 'calibers_json',
     };
     const sets: string[] = ['updated_at = ?'];
     const params: unknown[] = [iso()];
     for (const [key, column] of Object.entries(map)) {
-      const value = (patch as Record<string, unknown>)[key];
+      let value = (patch as Record<string, unknown>)[key];
       if (value === undefined) continue;
+      if (key === 'calibers') value = Array.isArray(value) ? JSON.stringify(value) : null;
       sets.push(`${column} = ?`);
       params.push(typeof value === 'boolean' ? (value ? 1 : 0) : value);
     }
     params.push(id);
     this.db.exec(`UPDATE agent_sessions SET ${sets.join(', ')} WHERE id = ?`, params);
     return this.getSession(id)!;
+  }
+
+  /**
+   * 记下人已确认的口径（docs/28 C2）。同 key 覆盖：换一次选择就是换一次口径，
+   * 留两条互相矛盾的定义会让下一个回合不知道该信哪条。
+   */
+  recordSessionCaliber(id: string, note: CaliberNote): AgentSessionMeta {
+    const current = this.getSession(id)?.calibers ?? [];
+    const next = [...current.filter((item) => item.key !== note.key), note];
+    return this.updateSession(id, { calibers: next });
   }
 
   deleteSession(id: string): void {

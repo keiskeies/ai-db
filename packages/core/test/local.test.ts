@@ -761,3 +761,88 @@ test('offline English mode lists tables in English', async () => {
   assert.match(answer, /cols/);
   assert.equal(answer.includes('当前库'), false);
 });
+
+// ---- 已确认口径落到离线回答（docs/28 C2 验收②：回答必须注明口径）----
+
+const twinRich: TableInfo[] = [
+  rich[0],
+  {
+    ...rich[1],
+    columns: [
+      ...(rich[1].columns ?? []),
+      { name: 'goods_amount_cents', type: 'INTEGER', nullable: true, primaryKey: false, comment: '下单金额' },
+      { name: 'paid_at', type: 'TEXT', nullable: true, primaryKey: false, comment: '支付时间' },
+    ],
+  },
+];
+const twinContext: AgentContextData = { connection, databases: [{ name: 'main', tables: twinRich }] };
+
+test('离线回答把人选的金额口径钉进 SQL 并在结论里注明来源', async () => {
+  const provider = new LocalProvider();
+  const note = { key: 'metric:订单额', kind: 'metric' as const, term: '订单额', label: '下单金额', table: 'orders', column: 'goods_amount_cents', source: 'turn' as const };
+  const context: AgentContextData = { ...twinContext, caliberNotes: [note] };
+  const first = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: '统计各城市的订单金额合计' }], tools: [], context }));
+  const call = first.find((e) => e.type === 'tool_call');
+  assert.ok(call && call.type === 'tool_call');
+  if (call?.type !== 'tool_call') return;
+  assert.match(String(call.call.args.sql), /SUM\("orders"\."goods_amount_cents"\)/, '人选的列必须真的进了 SQL');
+  assert.equal(String(call.call.args.sql).includes('SUM("orders"."amount_cents")'), false);
+
+  const final = await collect(provider.stream({
+    system: '',
+    messages: [
+      { role: 'user', content: '统计各城市的订单金额合计' },
+      toolMessage(String(call.call.name), { x: 'label', y: 'value', rowCount: 2, sum: 500000, avg: 250000, min: 100000, max: 400000, argmin: '北京', argmax: '上海' }, 'c1'),
+    ],
+    tools: [],
+    context,
+  }));
+  const answer = textOf(final);
+  assert.match(answer, /口径/, answer);
+  assert.match(answer, /「订单额」= 下单金额（orders\.goods_amount_cents，本轮由用户确认）/, answer);
+});
+
+test('离线时间口径落在人选的时间列上，术语词典口径写明来自词典', async () => {
+  const provider = new LocalProvider();
+  const note = { key: 'time:orders', kind: 'time' as const, term: '近 3 个月', label: '支付时间', table: 'orders', column: 'paid_at', source: 'memory' as const };
+  const context: AgentContextData = { ...twinContext, caliberNotes: [note] };
+  const first = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: '近 3 个月订单额趋势' }], tools: [], context }));
+  const call = first.find((e) => e.type === 'tool_call');
+  assert.ok(call && call.type === 'tool_call');
+  if (call?.type !== 'tool_call') return;
+  const sql = String(call.call.args.sql);
+  assert.match(sql, /paid_at/, sql);
+  assert.equal(/created_at/.test(sql), false, '时间轴不能又回到 created_at');
+
+  const final = await collect(provider.stream({
+    system: '',
+    messages: [
+      { role: 'user', content: '近 3 个月订单额趋势' },
+      toolMessage(String(call.call.name), { x: 'label', y: 'value', rowCount: 2, sum: 300000, avg: 150000, min: 100000, max: 200000, argmin: '2026-09', argmax: '2026-10' }, 'c1'),
+    ],
+    tools: [],
+    context,
+  }));
+  assert.match(textOf(final), /「近 3 个月」= 支付时间（orders\.paid_at，术语词典）/);
+});
+
+test('口径与这轮查的表对不上时，回答不提口径', async () => {
+  const provider = new LocalProvider();
+  const note = { key: 'metric:结算额', kind: 'metric' as const, term: '结算额', label: '结算金额', table: 'ledger', column: 'settled_cents', source: 'session' as const };
+  const context: AgentContextData = { ...twinContext, caliberNotes: [note] };
+  const first = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: '统计各城市的订单金额合计' }], tools: [], context }));
+  const call = first.find((e) => e.type === 'tool_call');
+  assert.ok(call && call.type === 'tool_call');
+  if (call?.type !== 'tool_call') return;
+  assert.equal(String(call.call.args.sql).includes('settled_cents'), false);
+  const final = await collect(provider.stream({
+    system: '',
+    messages: [
+      { role: 'user', content: '统计各城市的订单金额合计' },
+      toolMessage(String(call.call.name), { x: 'label', y: 'value', rowCount: 2, sum: 500000, avg: 250000, min: 100000, max: 400000, argmin: '北京', argmax: '上海' }, 'c1'),
+    ],
+    tools: [],
+    context,
+  }));
+  assert.equal(textOf(final).includes('口径'), false, '没影响 SQL 的口径不能拿来给数字背书');
+});

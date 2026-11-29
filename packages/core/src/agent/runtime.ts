@@ -1,5 +1,7 @@
 import type { AgentPlanItem, Risk } from '../types';
 import { BUDGET_STOP_SUFFIX, budgetExceeded, budgetMessage } from './cost';
+import { caliberFromAnswer, caliberInstruction } from './clarify';
+import type { CaliberNote, Clarification, ClarificationAnswer } from './clarify';
 import { describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
 import { scanToolResultForInjection, toolTrust } from './injection';
 import { estimateMessageTokens } from './prompt';
@@ -62,6 +64,11 @@ const MAX_MODEL_RESULT_CHARS = 16000;
  * 再多就是在替模型反复重写同一段回复，既烧 tokens 也看不出问题在哪，不如如实报错。
  */
 const MAX_TRUNCATION_RESUMES = 1;
+/**
+ * 一个回合内最多问几次口径。2 次覆盖「度量 + 时间」两个都要定的常见问法；
+ * 再多就是模型一直猜、人一直答，回合已经在替业务定义做决定了，不如让它带着已知口径往下走。
+ */
+const MAX_CLARIFY_RESUMES = 2;
 const MAX_SQL_REPAIRS = 2;
 /**
  * 瞬态故障（429/5xx/网络抖动）的重试上限与退避。2 次足够跨过绝大多数瞬态窗口；
@@ -522,6 +529,19 @@ export class AgentRuntime {
      */
     const budgetCleared = new Set<string>();
 
+    /**
+     * 口径澄清的回合内状态（docs/28 C2）。
+     *
+     * usedCalibers 引用宿主挂进 context 的同一个数组：离线 provider 的 buildSystem
+     * 闭包按引用读它，换一个新数组就丢。askedKeys 让人点「取消」之后不会每一步再问
+     * 同一个口径；clarifySkipped 在一次取消后关掉本回合余下的澄清；clarifyResumes
+     * 封顶重写次数——模型一直猜错口径时不该无限问下去。
+     */
+    const usedCalibers: CaliberNote[] = input.context.caliberNotes ?? [];
+    const askedKeys = new Set<string>(usedCalibers.map((note) => note.key));
+    let clarifySkipped = false;
+    let clarifyResumes = 0;
+
     const usageSummary = () => ({
       tokensIn,
       tokensOut,
@@ -975,6 +995,67 @@ export class AgentRuntime {
           // 用户选择停：这就是用户中止（他确实点了一下），只是事由要说清是预算不是「点了停止键」。
           // 不写续跑检查点也不许诺「可以继续」——那是他自己叫的停。
           return aborted('user', `${over.message}${BUDGET_STOP_SUFFIX}`);
+        }
+      }
+
+      /**
+       * 口径澄清检查点（docs/28 C2）——与预算检查点同一个位置，因为判断依据相同：
+       * 模型刚提出要查什么，而一个工具都还没执行。
+       *
+       * 为什么要问：「这个月支付金额」里的「支付金额」可能是 goods_amount_cents，
+       * 也可能是 pay_cents；时间可能是 created_at 也可能是 paid_at。模型猜一个也能跑出数，
+       * 但那个数未必是问的人要的数——先问一句比事后发现口径错了便宜得多。
+       *
+       * 得到口径后**不执行**这条提议的 SQL：它是猜着写的，带着口径重写一篇才是对的。
+       * 这与截断续跑同一个套路——把那半截正文回灌，追加一条 [系统] 提示，continue。
+       */
+      if (deps.detectClarification && deps.requestClarification && !clarifySkipped && clarifyResumes < MAX_CLARIFY_RESUMES) {
+        let detected: Clarification | undefined;
+        try {
+          detected = await deps.detectClarification(input, calls);
+        } catch {
+          detected = undefined;
+        }
+        const clarification = detected && !askedKeys.has(detected.key)
+          ? { ...detected, id: detected.id || deps.generateId() }
+          : undefined;
+        if (clarification) {
+          askedKeys.add(clarification.key);
+          deps.emit({ type: 'clarification_required', ...clarification });
+          let answer: ClarificationAnswer;
+          try {
+            answer = await deps.requestClarification(clarification);
+          } catch {
+            if (input.signal?.aborted) return aborted();
+            // 宿主没能把问题送到界面上（或等答复期间连接断了）。这不是「用户拒答」，
+            // 但也没有口径可用——按原意继续执行，比卡在这一步有用。
+            answer = { kind: 'cancel' };
+          }
+          if (input.signal?.aborted) return aborted();
+          deps.emit({ type: 'clarification_resolved', id: clarification.id, answer });
+          const note = caliberFromAnswer(clarification, answer, clarification.options);
+          if (!note) {
+            // 取消，或自由输入是空的：什么都不改，照模型原意执行。取消不是失败。
+            clarifySkipped = true;
+          } else {
+            clarifyResumes += 1;
+            // 只 push 一次：usedCalibers 通常就是宿主挂进 context 的那个数组本身，
+            // 再 push 一遍 context.caliberNotes 会往同一个数组塞两条同 key 口径
+            // （提示词与离线钉列都会重复一遍）。没有挂上时才新建并回写。
+            usedCalibers.push(note);
+            if (input.context.caliberNotes !== usedCalibers) input.context.caliberNotes = usedCalibers;
+            const partial = stepText;
+            commitStep();
+            if (partial.trim()) messages.push({ role: 'assistant', content: partial });
+            messages.push({
+              role: 'user',
+              content:
+                `[系统] 口径已由用户确认：${caliberInstruction(usedCalibers)}`
+                + '刚才那一步没有执行，请按这个口径重写 SQL 并执行；不要重复询问已确认的口径。',
+            });
+            stepText = '';
+            continue;
+          }
         }
       }
 

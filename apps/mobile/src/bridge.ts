@@ -381,6 +381,14 @@ export class BridgeClient {
     return this.request<{ ok: boolean }>(`/agent/approvals/${id}`, { method: 'POST', body: JSON.stringify({ decision, scope }) });
   }
 
+  /**
+   * 口径澄清答复（docs/28 C2）。取消 = 三个字段都不给，与网关 POST /agent/clarifications/:id 同约定；
+   * 走独立通道而不是复用 approve，否则一次口径选择在 audit 里会记成「允许执行某工具」。
+   */
+  resolveClarification(id: string, body: { optionId?: string; text?: string; remember?: boolean }) {
+    return this.request<{ ok: boolean }>(`/agent/clarifications/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify(body) });
+  }
+
   abort(sessionId: string, timeoutMs = 0) {
     const controller = new AbortController();
     const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;

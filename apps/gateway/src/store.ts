@@ -8,6 +8,7 @@ import type {
   AgentMessageBlock,
   AgentSessionMeta,
   AgentResumeCause,
+  CaliberNote,
   AppSettings,
   AnswerFeedback,
   AnswerFeedbackKind,
@@ -278,9 +279,14 @@ export class Store {
 
   updateSession(
     id: string,
-    patch: Partial<Pick<AgentSessionMeta, 'connectionId' | 'database' | 'title' | 'summary' | 'model' | 'permissionMode' | 'status' | 'tokensIn' | 'tokensOut' | 'turns' | 'steps' | 'cacheHitTokens' | 'cacheMissTokens' | 'contextTokens'>> & { archived?: boolean; resume?: AgentResumeCause | null },
+    patch: Partial<Pick<AgentSessionMeta, 'connectionId' | 'database' | 'title' | 'summary' | 'model' | 'permissionMode' | 'status' | 'tokensIn' | 'tokensOut' | 'turns' | 'steps' | 'cacheHitTokens' | 'cacheMissTokens' | 'contextTokens'>> & { archived?: boolean; resume?: AgentResumeCause | null; calibers?: CaliberNote[] | null },
   ): AgentSessionMeta {
     return this.agent.updateSession(id, patch);
+  }
+
+  /** 记下人已确认的口径（docs/28 C2）：同 key 覆盖，跨回合保留，同会话换问法不再问第二遍。 */
+  recordSessionCaliber(id: string, note: CaliberNote): AgentSessionMeta {
+    return this.agent.recordSessionCaliber(id, note);
   }
 
   deleteSession(id: string): void {

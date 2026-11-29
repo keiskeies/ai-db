@@ -608,6 +608,27 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
           send({ type: 'approval_ack', ok, correlationId });
           return;
         }
+        if (msg.type === 'clarification') {
+          const currentAccess = reauthorize();
+          if (!currentAccess) return;
+          const clarificationId = typeof msg.clarificationId === 'string' ? msg.clarificationId : '';
+          const owner = host.getClarificationOwner(clarificationId);
+          const turnId = owner ? turns.get(owner.sessionId) : undefined;
+          const remember = msg.remember === true;
+          const answer: import('@aidb/core').ClarificationAnswer = typeof msg.optionId === 'string' && msg.optionId
+            ? { kind: 'choice', optionId: msg.optionId, remember }
+            : typeof msg.text === 'string' && msg.text.trim()
+              ? { kind: 'free_text', text: msg.text.trim().slice(0, 200), remember }
+              : { kind: 'cancel' };
+          const ok = Boolean(
+            owner?.turnId
+            && turnId === owner.turnId
+            && host.getTurnId(owner.sessionId) === owner.turnId
+            && host.resolveClarification(clarificationId, answer, currentAccess),
+          );
+          send({ type: 'clarification_ack', ok, correlationId });
+          return;
+        }
         send({ type: 'error', code: 'UNKNOWN_MESSAGE', message: '未知消息类型', correlationId });
       })()).catch((err: any) => {
         metrics.inc('aidb_websocket_errors_total');

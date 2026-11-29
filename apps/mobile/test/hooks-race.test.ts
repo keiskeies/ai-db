@@ -183,6 +183,7 @@ const liveTurn = (sessionId = 's1', status: LiveTurn['status'] = 'streaming', ge
   plan: [],
   status,
   pendingApprovalIds: [],
+  clarifications: [],
   suggestions: [],
   startedAt: Date.now() - 1000,
   tokensIn: 0,

@@ -1,21 +1,21 @@
 import React from 'react';
 import { View } from 'react-native';
 import { Sparkles } from 'lucide-react-native';
-import type { AgentMessage } from '@aidb/core';
+import type { AgentMessage, ClarificationAnswer } from '@aidb/core';
 import { colors } from '../../theme';
 import { styles } from '../../styles';
 import { Text } from '../base';
 import { Markdown } from '../markdown';
 import { MobileChart } from '../chart/MobileChart';
 import { chartOf, mobileTurnFromBlocks, type MobileTurnEntry } from './turnModel';
-import { ExecutionSection, ThinkingBlock, MobileToolCard, PlanCard } from './cards';
+import { ExecutionSection, MobileClarifyCard, ThinkingBlock, MobileToolCard, PlanCard } from './cards';
 
 /**
  * 连续的工具条目折成一段执行过程；正文、思考与图表摊在流里，位置保持真实顺序。
  * 同一个 step 的条目再套一层带左轨的容器（桌面端 .turn-step 同一套做法）：
  * 「这句解释对应哪条 SQL」只靠相邻关系看不出来，框在一起才看得出是同一轮。
  */
-export function MobileTurnTimeline({ entries, running, inlineCharts = true }: { entries: MobileTurnEntry[]; running?: boolean; inlineCharts?: boolean }) {
+export function MobileTurnTimeline({ entries, running, inlineCharts = true, onAskClarification }: { entries: MobileTurnEntry[]; running?: boolean; inlineCharts?: boolean; onAskClarification?: (clarificationId: string) => void }) {
   const stepNodes: React.ReactNode[] = [];
   let current: { key: string; step?: number; entries: MobileTurnEntry[] } | null = null;
   const pushStep = () => {
@@ -29,10 +29,10 @@ export function MobileTurnTimeline({ entries, running, inlineCharts = true }: { 
     // 而且那条本来就被外层「执行过程」包着。
     stepNodes.push(
       node.step === undefined ? (
-        <StepEntries key={node.key} entries={node.entries} running={running} inlineCharts={inlineCharts} />
+        <StepEntries key={node.key} entries={node.entries} running={running} inlineCharts={inlineCharts} onAskClarification={onAskClarification} />
       ) : (
         <View key={node.key} style={styles.turnStep}>
-          <StepEntries entries={node.entries} running={running} inlineCharts={inlineCharts} />
+          <StepEntries entries={node.entries} running={running} inlineCharts={inlineCharts} onAskClarification={onAskClarification} />
         </View>
       ),
     );
@@ -58,13 +58,13 @@ export function MobileTurnTimeline({ entries, running, inlineCharts = true }: { 
     }
     // 正在生成的半截正文/思考（没有 step）自己占一段：跟在上一步后面会被读成那一步讲完了
     pushStep();
-    stepNodes.push(<StepEntries key={`live_${stepNodes.length}`} entries={[entry]} running={running} inlineCharts={inlineCharts} />);
+    stepNodes.push(<StepEntries key={`live_${stepNodes.length}`} entries={[entry]} running={running} inlineCharts={inlineCharts} onAskClarification={onAskClarification} />);
   });
   pushStep();
   return <>{stepNodes}</>;
 }
 
-function StepEntries({ entries, running, inlineCharts = true }: { entries: MobileTurnEntry[]; running?: boolean; inlineCharts?: boolean }) {
+function StepEntries({ entries, running, inlineCharts = true, onAskClarification }: { entries: MobileTurnEntry[]; running?: boolean; inlineCharts?: boolean; onAskClarification?: (clarificationId: string) => void }) {
   const nodes: React.ReactNode[] = [];
   let pending: MobileTurnEntry[] = [];
   const flush = () => {
@@ -98,6 +98,18 @@ function StepEntries({ entries, running, inlineCharts = true }: { entries: Mobil
         const chart = chartOf(entry.call!.result);
         if (chart) nodes.push(<MobileChart key={entry.key} chart={chart} />);
       }
+      return;
+    }
+    if (entry.kind === 'clarify') {
+      // 澄清卡不折进「执行过程」：它是对话，不是可折叠的执行细节（与桌面端同一判定）
+      nodes.push(
+        <MobileClarifyCard
+          key={entry.key}
+          clarification={entry.clarification!}
+          answer={entry.clarificationAnswer}
+          onAsk={entry.clarificationAnswer || !onAskClarification ? undefined : () => onAskClarification(entry.clarification!.id)}
+        />,
+      );
       return;
     }
     nodes.push(

@@ -35,6 +35,8 @@ export interface LocalText {
   analyzeAnswer(input: { what: string; axis: string; sum: string; avg: string; max: string; argmax: string; min: string; argmin: string; sql: string }): string;
   forecastAnswer(method: string, lines: string, note: string): string;
   appliedFilters(filters: string): string;
+  /** 已确认口径一行（docs/28 C2 验收②）：数字后面必须说清是按哪个口径算的。 */
+  caliberLine(calibers: string): string;
 }
 
 const zh: LocalText = {
@@ -76,6 +78,7 @@ const zh: LocalText = {
     `${i.what}按 \`${i.axis}\` 统计：合计 **${i.sum}**，均值 ${i.avg}，最高 ${i.argmax}（${i.max}），最低 ${i.argmin}（${i.min}）。数字由 Bridge 计算，不是估算。\n\n\`\`\`sql\n${i.sql}\n\`\`\``,
   forecastAnswer: (method, lines, note) => `按**${method}**外推：\n\n${lines || '（没有可外推的数据）'}\n\n> ${note}`,
   appliedFilters: (filters) => `条件：${filters}`,
+  caliberLine: (calibers) => `口径：${calibers}`,
 };
 
 const en: LocalText = {
@@ -117,6 +120,7 @@ const en: LocalText = {
     `${i.what} by \`${i.axis}\`: total **${i.sum}**, average ${i.avg}, max ${i.argmax} (${i.max}), min ${i.argmin} (${i.min}). Computed by the Bridge, not estimated.\n\n\`\`\`sql\n${i.sql}\n\`\`\``,
   forecastAnswer: (method, lines, note) => `Forecast (**${method}**):\n\n${lines || '(nothing to extrapolate)'}\n\n> ${note}`,
   appliedFilters: (filters) => `Filters: ${filters}`,
+  caliberLine: (calibers) => `Caliber: ${calibers}`,
 };
 
 export function localText(lang: LocalLang): LocalText {

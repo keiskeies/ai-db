@@ -904,6 +904,9 @@ export const api = {
   abort: (id: string) => request<{ ok: boolean }>(`/agent/sessions/${id}/abort`, { method: 'POST' }),
   approve: (approvalId: string, decision: 'allow' | 'deny', scope: 'once' | 'session' | 'always') =>
     request<{ ok: boolean }>(`/agent/approvals/${approvalId}`, { method: 'POST', body: JSON.stringify({ decision, scope }) }),
+  /** 口径澄清答复（docs/28 C2）：optionId / text 都不给时服务端按取消处理。 */
+  resolveClarification: (clarificationId: string, body: { optionId?: string; text?: string; remember?: boolean }) =>
+    request<{ ok: boolean }>(`/agent/clarifications/${encodeURIComponent(clarificationId)}`, { method: 'POST', body: JSON.stringify(body) }),
 
   memories: (params: { q?: string; kind?: string; includeArchived?: boolean; limit?: number } = {}) => {
     const q = new URLSearchParams();

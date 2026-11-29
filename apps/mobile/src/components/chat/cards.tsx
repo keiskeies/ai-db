@@ -1,13 +1,14 @@
 import React from 'react';
 import { Image, Pressable, ScrollView, View } from 'react-native';
-import { Check, ImagePlus, Loader2, X } from 'lucide-react-native';
-import type { AgentPlanItem, Risk, ToolResult } from '@aidb/core';
+import { Check, ChevronRight, ImagePlus, Loader2, Target, X } from 'lucide-react-native';
+import type { AgentPlanItem, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
 import type { LiveTool } from '../../types';
 import { colors, riskColor, riskLabels } from '../../theme';
 import { styles } from '../../styles';
 import { Text } from '../base';
 import type { ChartShape } from '../chart/model';
 import { MobileChart } from '../chart/MobileChart';
+import { caliberAnswerOf } from './turnModel';
 import type { BridgeClient } from '../../bridge';
 
 function ChatImage({ client, attachmentId }: { client: BridgeClient; attachmentId: string }) {
@@ -148,6 +149,54 @@ export function MobileToolCard({
         </View>
       ) : null}
     </Pressable>
+  );
+}
+
+/**
+ * 口径澄清卡在对话流里的那一格（docs/28 C2）。
+ *
+ * 已答的卡片留在原地：回答里写着「口径：支付时间」，回看时要知道这个口径是谁定的、
+ * 定成什么。没答上的（取消/超时）也留一句明话，否则历史里看着像系统自己猜了一个。
+ * 待答的卡在手机上主要由底部 ClarificationSheet 问；这一格保留「选择口径」入口，
+ * 因为弹层可能被系统返回键关掉——没有入口就等于这个问题再也答不了。
+ */
+export function MobileClarifyCard({
+  clarification,
+  answer,
+  onAsk,
+}: {
+  clarification: Clarification;
+  answer?: ClarificationAnswer;
+  /** 待答且弹层被关掉时才可点：重新叫起 ClarificationSheet。 */
+  onAsk?: () => void;
+}) {
+  const { label, fromGlossary } = caliberAnswerOf(clarification, answer);
+  const pending = !answer;
+  return (
+    <View testID="m-clarify-card" style={[styles.clarifyCard, !pending && styles.clarifyCardAnswered]}>
+      <View style={styles.clarifyHead}>
+        <Target size={12} color={pending ? colors.agent : colors.success} />
+        <Text style={styles.clarifyTerm}>{clarification.term}</Text>
+        <Text style={styles.clarifyQuestion} numberOfLines={2}>{clarification.question}</Text>
+      </View>
+      {answer?.kind === 'cancel' || (!label && !pending) ? (
+        <Text style={styles.clarifyChosenMuted}>{answer?.kind === 'cancel' ? '未选定口径，按模型判断执行' : '口径没能应用，按模型判断执行'}</Text>
+      ) : label ? (
+        <Text style={styles.clarifyChosen}>口径：{label} · {fromGlossary ? '来自术语词典' : '本会话内沿用'}</Text>
+      ) : pending && onAsk ? (
+        <Pressable testID="m-clarify-ask" style={[styles.clarifyOption, styles.clarifyOptionPicked]} onPress={onAsk}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Text style={styles.clarifyOptionLabel}>选择口径</Text>
+            <ChevronRight size={12} color={colors.muted} />
+          </View>
+          <Text style={styles.clarifyOptionDetail}>不选就按模型判断执行，但数字会顶着那个口径。</Text>
+        </Pressable>
+      ) : (
+        // 卡片没答上（取消、超时或回合已结束）也要留一句明话：
+        // 空白的卡片会让人以为系统偷偷替自己选了一个口径。
+        <Text style={styles.clarifyChosenMuted}>未选定口径，按模型判断执行</Text>
+      )}
+    </View>
   );
 }
 

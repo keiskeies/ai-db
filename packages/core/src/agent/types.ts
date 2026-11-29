@@ -1,4 +1,5 @@
 import type { QuestionSuggestion } from './suggest';
+import type { CaliberNote, Clarification, ClarificationAnswer } from './clarify';
 import type {
   AgentContextBundle,
   AgentPlanItem,
@@ -116,6 +117,13 @@ export interface AgentContextData {
   /** 用户登记的标准问答 SQL：离线推理器命中时直接沿用它的口径。 */
   sqlExamples?: Memory[];
   attachmentTables?: string[];
+  /**
+   * 已确认的业务口径（「订单额 = pay_cents」「按支付时间」）。
+   *
+   * 云端模型靠 system prompt 读它，离线推理器靠它钉列——两边都得喂，
+   * 否则换一种模型口径就丢。runtime 在回合内会往这个数组里追加。
+   */
+  caliberNotes?: CaliberNote[];
   /** 回复语言。离线推理器的文案按它切换；云端模型由 system prompt 决定。 */
   locale?: 'zh' | 'en';
 }
@@ -300,6 +308,15 @@ export type AgentEvent =
   | { type: 'tool_result'; callId: string; tool: string; result: ToolResult }
   | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; reason?: string }; expiresIn: number }
   | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always' }
+  /**
+   * 口径不清，先问人再写 SQL。
+   *
+   * 刻意不是工具事件：它不属于任何一次工具调用，伪装成工具会在工具卡片、审计与
+   * 指标里留下一条从没执行过的「执行」。答复走独立通道而不是审批通道，因为
+   * ApprovalDecision 只有 allow/deny，装不下「2–3 个候选 + 自由文本 + 是否记住」。
+   */
+  | ({ type: 'clarification_required' } & Clarification)
+  | { type: 'clarification_resolved'; id: string; answer: ClarificationAnswer }
   | { type: 'plan'; items: AgentPlanItem[] }
   | { type: 'memory_used'; memories: { id: string; title: string; kind: string }[] }
   | { type: 'suggestions'; items: QuestionSuggestion[] }
@@ -378,6 +395,16 @@ export interface AgentRuntimeDeps {
    * 省略时审批单不带影响面，行为与改造前一致。
    */
   estimateImpact?: (call: ToolCall, risk: Risk, input: AgentRunInput) => Promise<ApprovalImpact | undefined>;
+  /**
+   * 这一问该不该问出口（口径歧义检测）。
+   *
+   * 检测放在宿主而不是 runtime：只有宿主知道本回合真正锁定了哪张表、状态列有哪些取值、
+   * 词典里写过什么；runtime 只管「问与不问之后怎么继续」。判定本身仍是 core 的纯函数
+   * （clarify.ts），宿主只是把数据凑齐。省略时完全不澄清，行为与改造前一致。
+   */
+  detectClarification?: (input: AgentRunInput, calls: ToolCall[]) => Promise<Clarification | undefined>;
+  /** 把澄清卡推给人并等答复；与 requestApproval 同理，由界面/网关闭环。 */
+  requestClarification?: (clarification: Clarification) => Promise<ClarificationAnswer>;
   /** 当前模型档案里的最大输出 tokens；未配置时由 provider 兜底。 */
   maxTokens?: number;
   /**

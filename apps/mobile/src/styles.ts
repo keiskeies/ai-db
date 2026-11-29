@@ -310,6 +310,23 @@ const makeStyles = () => StyleSheet.create({
   approvalTool: { color: colors.text, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontSize: 12, marginBottom: 4 },
   approvalSummary: { color: colors.secondary, fontSize: 12, lineHeight: 18, marginBottom: 8 },
   approvalSql: { maxHeight: 150, backgroundColor: colors.code, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.border, padding: 8 },
+  // 口径澄清（docs/28 C2）：卡片住在对话流里，不弹遮罩——问的是「这句人话指哪一列」，
+  // 遮罩会把用户判断口径要看的上下文（刚说的分组、刚查的表）盖掉。
+  clarifyCard: { borderWidth: 1, borderColor: colors.borderStrong, borderLeftWidth: 2, borderLeftColor: colors.agent, borderRadius: radius.sm, backgroundColor: colors.panel, padding: 9, gap: 7 },
+  clarifyCardAnswered: { borderLeftColor: colors.success },
+  clarifyHead: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  clarifyTerm: { color: colors.text, fontSize: 11.5, fontWeight: '700' },
+  clarifyQuestion: { color: colors.secondary, fontSize: 11, lineHeight: 17, flex: 1 },
+  clarifyOption: { borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, padding: 8, gap: 2, backgroundColor: colors.elevated },
+  clarifyOptionPicked: { borderColor: colors.secondary, backgroundColor: colors.accentSoft },
+  clarifyOptionLabel: { color: colors.text, fontSize: 12, fontWeight: '600' },
+  clarifyOptionDetail: { color: colors.muted, fontSize: 10, lineHeight: 15 },
+  clarifyOptionSql: { color: colors.secondary, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontSize: 9.5, marginTop: 3 },
+  clarifyChosen: { color: colors.success, fontSize: 10.5, lineHeight: 16 },
+  clarifyChosenMuted: { color: colors.muted, fontSize: 10.5, lineHeight: 16 },
+  clarifyFreeRow: { flexDirection: 'row', gap: 7, alignItems: 'center' },
+  clarifyFree: { flex: 1, height: 38, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.borderStrong, backgroundColor: colors.elevated, paddingHorizontal: 10, color: colors.text, fontSize: 12 },
+  clarifyRememberRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   systemNotice: { color: colors.warning, backgroundColor: colors.warningSoft, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, paddingHorizontal: 10, paddingVertical: 7, fontSize: 11.5, lineHeight: 18 },
   settingValue: { color: colors.text, fontSize: 12.5, marginTop: 4 },
 });

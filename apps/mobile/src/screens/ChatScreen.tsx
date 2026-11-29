@@ -58,6 +58,7 @@ export function ChatScreen({
   uploadingImage,
   onPickImage,
   onRemoveImage,
+  onAskClarification,
 }: {
   client: BridgeClient;
   sessionMeta?: AgentSessionMeta;
@@ -99,6 +100,8 @@ export function ChatScreen({
   uploadingImage: boolean;
   onPickImage: () => void;
   onRemoveImage: (id: string) => void;
+  /** 时间线里待答的澄清卡被点开：重新叫起被系统返回键收掉的 ClarificationSheet。 */
+  onAskClarification?: (clarificationId: string) => void;
 }) {
   const insets = useSafeAreaInsets();
   const [modelSheet, setModelSheet] = useState(false);
@@ -337,7 +340,7 @@ export function ChatScreen({
                   return (
                     <>
                       {live.plan.length ? <PlanCard items={live.plan} /> : null}
-                      <MobileTurnTimeline entries={turn.entries} running={busy} />
+                      <MobileTurnTimeline entries={turn.entries} running={busy} onAskClarification={onAskClarification} />
                     </>
                   );
                 }
@@ -363,7 +366,7 @@ export function ChatScreen({
               {busy && !live.stream ? (
                 <View style={styles.loadingRow}>
                   <Loader2 size={12} color={colors.agent} />
-                  <Text style={styles.listMeta}>{live.status === 'awaiting' ? '等待授权…' : '正在处理…'}</Text>
+                  <Text style={styles.listMeta}>{live.status === 'awaiting' ? (live.clarifications?.some((item) => !item.answer) ? '等待确认口径…' : '等待授权…') : '正在处理…'}</Text>
                 </View>
               ) : null}
               {live.error ? <Text style={styles.error}>{live.error}</Text> : null}

@@ -454,9 +454,11 @@ export class StoreDb {
     this.ensureColumn('memories', 'synonyms', 'TEXT');
     // 评测跑批是长任务：进度必须落库，界面刷新后还能接着看「已完成 n/m」
     this.ensureColumn('bench_runs', 'progress', 'INTEGER NOT NULL DEFAULT 0');
+    // 人已确认的业务口径（docs/28 C2）跨回合保留：同会话换一种问法也不该再问一遍
+    this.ensureColumn('agent_sessions', 'calibers_json', 'TEXT');
     // 跑批中途重启：内存互斥锁已清空，残留的 running 只是孤儿，标失败免得界面永远转圈
     this.db.exec("UPDATE bench_runs SET status = 'failed', error = '网关重启，评测中断' WHERE status = 'running'");
-    this.db.exec('PRAGMA user_version = 11');
+    this.db.exec('PRAGMA user_version = 12');
   }
 
   ensureColumn(table: string, column: string, type: string): void {

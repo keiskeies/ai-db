@@ -8,6 +8,9 @@ import type {
   AgentStopReason,
   AppSettings,
   ApprovalImpact,
+  CaliberNote,
+  Clarification,
+  ClarificationAnswer,
   ConnectionConfig,
   DatabaseSchema,
   DeviceInfo,
@@ -20,7 +23,7 @@ import type {
 import { DEFAULT_SETTINGS, engineMeta, normalizeLocale } from '@aidb/core';
 import { ApiError, api, streamTurn, type BootstrapData, type UnavailableEngine } from './lib/api';
 import { NO_APPROVAL, enqueueApproval, settleApproval } from './lib/approvalQueue';
-import type { TimelineItem } from './lib/agentTimeline';
+import type { LiveClarification, TimelineItem } from './lib/agentTimeline';
 import { startSchemaEvents, type ConnectionsChangedEvent } from './lib/schemaEvents';
 import { getI18nLocale, setI18nLocale, translate, type I18nKey, type I18nVars } from './i18n';
 import { t as tr } from './i18n';
@@ -106,6 +109,11 @@ export interface LiveTurn {
   /** 本轮模型调用累计耗时（不含工具执行），tok/s 的分母。 */
   modelDurationMs: number;
   memories: Array<{ id: string; title: string; kind: string }>;
+  /**
+   * 本轮挂在时间线上的口径澄清卡（docs/28 C2），按事件顺序排列。
+   * 答案到达后卡片不删，只把 answer 填上——回答里的「口径：X」必须能在上面找到出处。
+   */
+  clarifications: LiveClarification[];
   /** 本轮附带的图片附件 id，用于流式期间的用户气泡回显。 */
   userImages?: string[];
 }
@@ -363,6 +371,11 @@ interface AppStore {
   /** true 表示已确认服务端结束；false 表示创建中或停止结果仍不确定。 */
   abortAgent: () => Promise<boolean>;
   resolveApproval: (decision: 'allow' | 'deny', scope: 'once' | 'session' | 'always') => Promise<void>;
+  /**
+   * 回答口径澄清（docs/28 C2）。answer.kind='cancel' 表示用户不选：
+   * 不改任何口径、按模型原意继续，不是失败，所以不给错误提示。
+   */
+  resolveClarification: (clarificationId: string, answer: ClarificationAnswer) => Promise<void>;
   prefillAgent: (text: string) => void;
   clearPrefill: () => void;
   handleAgentEvent: (event: AgentEvent) => void;
@@ -1625,6 +1638,26 @@ export const useApp = create<AppStore>((set, get) => ({
           live.status = stillPending ? 'awaiting' : 'streaming';
           return { live, ...settled };
         }
+        case 'clarification_required': {
+          // 与审批同理：回合停在「等用户」。区别是这条不折进工具卡——
+          // 它问的是业务口径，不是要不要执行，界面要对齐的是提问而不是执行确认。
+          live.status = 'awaiting';
+          live.clarifications = [
+            ...live.clarifications,
+            { id: event.id, clarification: { id: event.id, kind: event.kind, key: event.key, term: event.term, question: event.question, options: event.options, allowFreeText: event.allowFreeText } },
+          ];
+          live.timeline = [...live.timeline, { kind: 'clarify', clarificationId: event.id }];
+          break;
+        }
+        case 'clarification_resolved': {
+          const known = live.clarifications.some((item) => item.id === event.id);
+          if (known) live.clarifications = live.clarifications.map((item) => (item.id === event.id ? { ...item, answer: event.answer } : item));
+          // 还有没答完的卡（一次回合可以连着问两处口径）或压着审批时保持「等用户」，
+          // 否则状态条会在两张卡之间闪一下「运行中」。
+          const stillWaiting = live.clarifications.some((item) => !item.answer) || Boolean(prev.approval);
+          if (!stillWaiting) live.status = 'streaming';
+          break;
+        }
         case 'plan':
           live.plan = event.items;
           break;
@@ -1749,6 +1782,7 @@ export const useApp = create<AppStore>((set, get) => ({
           thinking: '',
           tools: [],
           timeline: [],
+          clarifications: [],
           stream: '',
           streamThinking: '',
           plan: [],
@@ -1966,8 +2000,58 @@ export const useApp = create<AppStore>((set, get) => ({
     });
   },
 
-  prefillAgent: (text) => set({ agentOpen: true, agentPrefill: text }),
-  clearPrefill: () => set({ agentPrefill: undefined }),
+  resolveClarification: async (clarificationId, answer) => {
+    const live = get().live;
+    if (!live) return;
+    const generation = live.generation;
+    const sessionId = get().agentSessionId;
+    const write = (value: ClarificationAnswer | null) => (prev: AppStore) => {
+      if (!prev.live || prev.live.generation !== generation || (sessionId && prev.agentSessionId !== sessionId)) return {};
+      const card = prev.live.clarifications.find((item) => item.id === clarificationId);
+      if (!card) return {};
+      // 撤销只在卡上还挂着本次乐观写入时执行：POST 在飞的这段时间里同一会话的
+      // 另一端（手机）可能已经答过，那时不能把别人的选择抹掉。
+      if (value === null && JSON.stringify(card.answer ?? null) !== JSON.stringify(answer)) return {};
+      // 回合已收尾就不必再动了：请求是徒劳的，把 done 改回「等用户」更糟。
+      if (value === null && (prev.live.status === 'done' || prev.live.status === 'error')) return {};
+      const clarifications = prev.live.clarifications.map((item) =>
+        item.id === clarificationId ? { id: item.id, clarification: item.clarification, ...(value ? { answer: value } : {}) } : item,
+      );
+      const stillWaiting = clarifications.some((item) => !item.answer) || Boolean(prev.approval);
+      return {
+        live: {
+          ...prev.live,
+          clarifications,
+          // 还有卡没答 → 等用户；撤销后也要退回等用户（卡片看着可点、状态条却是运行中会误导）。
+          // 已经收尾（done/error）的回合不能被这里改回运行中。
+          status: stillWaiting ? ('awaiting' as const) : prev.live.status === 'awaiting' ? ('streaming' as const) : prev.live.status,
+        },
+      };
+    };
+    // 先本地落答案再发请求：点击要有即时反馈，而 SSE 的 clarification_resolved
+    // 可能在 POST 之后才到——那时再改会出现「点了没反应，过一会才变」。
+    set(write(answer));
+    try {
+      await api.resolveClarification(
+        clarificationId,
+        answer.kind === 'choice'
+          ? { optionId: answer.optionId, remember: answer.remember }
+          : answer.kind === 'free_text'
+            ? { text: answer.text, remember: answer.remember }
+            : {},
+      );
+    } catch (err) {
+      // 404 = 服务端已经没有这张卡（超时/中止/回合收尾）。答案已经按已结算显示，
+      // 不再回滚：卡片本来就点不动了，回滚只会让人对着一张死卡反复点。
+      if ((err as { status?: number })?.status === 404) return;
+      // 其它失败必须撤销乐观答案：卡上留着「口径：支付时间」而服务端根本没收到，
+      // 之后每个数字都顶着这个口径，用户却无从知道它没生效。
+      set(write(null));
+      get().notify('error', get().t('error'), errorText(err));
+    }
+  },
+
+  prefillAgent: (text) => set({ agentOpen: true, agentPrefill: text }),  clearPrefill: () => set({ agentPrefill: undefined }),
 
   openMemory: () => {
     set({ memoryOpen: true });

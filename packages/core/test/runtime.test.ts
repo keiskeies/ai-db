@@ -855,3 +855,163 @@ test('无步数上限跑完时仍然算 end_turn', async () => {
   const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
   assert.equal(outcome.stop, 'end_turn');
 });
+
+// ---- 口径澄清（docs/28 C2）：停在执行之前，答复之后重写而不是照猜执行 ----
+
+const readCall = (sql: string, id = 'r1'): import('../src/agent/types').ToolCall => ({ id, name: 'run_sql', args: { connectionId: 'c1', sql } });
+
+const timeClarification = {
+  id: '',
+  kind: 'time' as const,
+  key: 'time:orders',
+  term: '最近 30 天',
+  question: '按哪个时间口径统计？',
+  options: [
+    { id: 'col:orders.created_at', label: '下单时间', detail: 'orders.created_at', column: 'created_at', table: 'orders' },
+    { id: 'col:orders.paid_at', label: '支付时间', detail: 'orders.paid_at', column: 'paid_at', table: 'orders' },
+  ],
+  allowFreeText: true,
+};
+
+test('澄清卡在工具执行之前弹出，选定口径后那步不执行、按口径重写', async () => {
+  const provider = new ScriptedProvider([
+    [{ type: 'tool_call', call: readCall('SELECT COUNT(*) FROM orders WHERE created_at >= ?') }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'tool_call', call: readCall('SELECT COUNT(*) FROM orders WHERE paid_at >= ?', 'r2') }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'text', text: '口径：支付时间' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  const events: AgentEvent[] = [];
+  const executed: string[] = [];
+  let asked = 0;
+  const context: Record<string, unknown> = {};
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: (run) => `system|${(run.context.caliberNotes ?? []).map((n) => `${n.term}=${n.column}`).join(',')}`,
+    executeTool: async (call) => {
+      executed.push(String(call.args.sql));
+      return result();
+    },
+    detectClarification: async () => (asked++ === 0 ? timeClarification : undefined),
+    requestClarification: async () => ({ kind: 'choice', optionId: 'col:orders.paid_at', remember: false }),
+    emit: (event) => events.push(event),
+    generateId: () => 'clar_1',
+  });
+  const outcome = await runtime.run({ ...baseInput, context, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  // 猜的那条 SQL 一条都没执行——澄清的意义就在于「先问再跑」
+  assert.deepEqual(executed, ['SELECT COUNT(*) FROM orders WHERE paid_at >= ?']);
+  const required = events.find((e) => e.type === 'clarification_required');
+  assert.ok(required && required.type === 'clarification_required');
+  assert.equal(required.id, 'clar_1', 'runtime 要补上事件 id，宿主按它路由答复');
+  // 澄清不是工具事件：不该在工具卡片/审计里留下一条从没执行的「执行」
+  const requiredIndex = events.findIndex((e) => e.type === 'clarification_required');
+  const firstToolIndex = events.findIndex((e) => e.type === 'tool_result');
+  assert.ok(requiredIndex >= 0 && firstToolIndex > requiredIndex, '澄清必须早于任何工具结果');
+  const resolved = events.find((e) => e.type === 'clarification_resolved');
+  assert.ok(resolved && resolved.type === 'clarification_resolved' && resolved.answer.kind === 'choice');
+  // 口径进了会话上下文，重写那一次模型必须看得见
+  assert.equal(provider.requests.length, 3);
+  assert.match(provider.requests[1].context.caliberNotes?.[0]?.column ?? '', /paid_at/);
+  const injected = provider.requests[1].messages.find((m) => m.role === 'user' && m.content.startsWith('[系统] '));
+  assert.ok(injected, '要有一条 [系统] 口径提示，且不能顶掉用户原话');
+  assert.match(injected.content, /paid_at/);
+  assert.ok(provider.requests[1].messages.some((m) => m.role === 'user' && m.content === baseInput.userText));
+  assert.equal(context.caliberNotes?.length, 1, '同一口径只能记一条：重复 push 会让提示词念两遍');
+});
+
+test('取消澄清不改任何口径，按模型原意照常执行', async () => {
+  const provider = new ScriptedProvider([
+    [{ type: 'tool_call', call: readCall('SELECT 1') }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'text', text: '好了' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  const events: AgentEvent[] = [];
+  let executed = 0;
+  const context: Record<string, unknown> = {};
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => {
+      executed++;
+      return result();
+    },
+    detectClarification: async () => timeClarification,
+    requestClarification: async () => ({ kind: 'cancel' }),
+    emit: (event) => events.push(event),
+    generateId: () => 'clar_2',
+  });
+  const outcome = await runtime.run({ ...baseInput, context, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  assert.equal(executed, 1, '取消不是失败，原意照常执行');
+  assert.equal(context.caliberNotes, undefined);
+  assert.equal(provider.requests.length, 2, '取消后不该再让模型重写一遍');
+  assert.equal(events.some((e) => e.type === 'error'), false, '取消不能在界面上留下红色错误');
+});
+
+test('同一个 key 一个回合只问一次，取消后不再追问', async () => {
+  const provider = new ScriptedProvider([
+    [{ type: 'tool_call', call: readCall('SELECT 1', 'a') }, { type: 'tool_call', call: readCall('SELECT 2', 'b') }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'text', text: '好了' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  let asked = 0;
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => result(),
+    detectClarification: async () => {
+      asked++;
+      return timeClarification;
+    },
+    requestClarification: async () => ({ kind: 'cancel' }),
+    emit: () => {},
+    generateId: () => 'clar_3',
+  });
+  await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(asked, 1, '一次取消就关掉本回合余下的澄清，否则每一步都在追着一个已拒答的口径问');
+});
+
+test('宿主没有澄清能力时行为与改造前一致', async () => {
+  const provider = new ScriptedProvider([
+    [{ type: 'tool_call', call: readCall('SELECT 1') }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'text', text: '好了' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  const events: AgentEvent[] = [];
+  let executed = 0;
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => {
+      executed++;
+      return result();
+    },
+    emit: (event) => events.push(event),
+    generateId: () => 'x',
+  });
+  const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  assert.equal(executed, 1);
+  assert.equal(events.some((e) => e.type === 'clarification_required'), false);
+});
+
+test('等答复失败时按原意继续，不卡住回合', async () => {
+  const provider = new ScriptedProvider([
+    [{ type: 'tool_call', call: readCall('SELECT 1') }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'text', text: '好了' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  let executed = 0;
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => {
+      executed++;
+      return result();
+    },
+    detectClarification: async () => timeClarification,
+    requestClarification: async () => {
+      throw new Error('客户端断了');
+    },
+    emit: () => {},
+    generateId: () => 'clar_4',
+  });
+  const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  assert.equal(executed, 1);
+});

@@ -1,6 +1,6 @@
 import { isUnfinishedStop } from '@aidb/core';
-import type { AgentMessageBlock, AgentPlanItem, Risk, ToolResult } from '@aidb/core';
-import type { LiveTool, LiveTurn } from '../../types';
+import type { AgentMessageBlock, AgentPlanItem, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
+import type { LiveClarification, LiveTool, LiveTurn } from '../../types';
 import type { ChartShape } from '../chart/model';
 
 export function chartOf(result?: ToolResult): ChartShape | undefined {
@@ -14,12 +14,15 @@ export function chartOf(result?: ToolResult): ChartShape | undefined {
  * 读的人不知道上面在干什么。
  */
 export interface MobileTurnEntry {
-  kind: 'thinking' | 'text' | 'tool' | 'chart';
+  kind: 'thinking' | 'text' | 'tool' | 'chart' | 'clarify';
   key: string;
   text?: string;
   /** 这一步属于第几步。桌面端用它把同一步的思考/解释/SQL 框进同一段，移动端同一套口径。 */
   step?: number;
   call?: { callId: string; tool: string; args: unknown; risk?: Risk; status: LiveTool['status']; result?: ToolResult; summary?: string };
+  /** 口径澄清卡（docs/28 C2）：渲染在它被问出的那一格，答过的带着答案。 */
+  clarification?: Clarification;
+  clarificationAnswer?: ClarificationAnswer;
 }
 
 export function mobileTurnFromBlocks(blocks: AgentMessageBlock[]): { entries: MobileTurnEntry[]; plan?: AgentPlanItem[]; toolCount: number; stepped: boolean; legacyThinking?: string } {
@@ -36,6 +39,10 @@ export function mobileTurnFromBlocks(blocks: AgentMessageBlock[]): { entries: Mo
     if (block.type === 'thinking' && block.text) {
       if (block.step === undefined) return;
       entries.push({ kind: 'thinking', key, text: block.text, step: block.step });
+      return;
+    }
+    if (block.type === 'clarification' && block.clarification) {
+      entries.push({ kind: 'clarify', key, clarification: block.clarification as Clarification, ...(block.answer ? { clarificationAnswer: block.answer as ClarificationAnswer } : {}) });
       return;
     }
     if (block.type !== 'tool_call' || !block.callId) return;
@@ -60,15 +67,23 @@ export function mobileTurnFromBlocks(blocks: AgentMessageBlock[]): { entries: Mo
   return {
     entries,
     toolCount,
-    stepped: entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking'),
+    stepped: entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking' || entry.kind === 'clarify'),
     legacyThinking: blocks.find((block) => block.type === 'thinking' && block.step === undefined)?.text,
   };
 }
 
 export function mobileTurnFromLive(live: LiveTurn): { entries: MobileTurnEntry[]; toolCount: number; stepped: boolean } {
   const byId = new Map(live.tools.map((tool) => [tool.callId, tool]));
+  const clarifies = new Map((live.clarifications ?? []).map((item) => [item.id, item]));
   const entries: MobileTurnEntry[] = [];
   live.timeline.forEach((item, index) => {
+    if (item.kind === 'clarify') {
+      const card: LiveClarification | undefined = clarifies.get(item.clarificationId);
+      if (!card) return;
+      clarifies.delete(item.clarificationId);
+      entries.push({ kind: 'clarify', key: `clarify_${card.id}`, clarification: card.clarification, ...(card.answer ? { clarificationAnswer: card.answer } : {}) });
+      return;
+    }
     if (item.kind === 'tool') {
       const tool = byId.get(item.callId);
       if (!tool) return;
@@ -77,13 +92,31 @@ export function mobileTurnFromLive(live: LiveTurn): { entries: MobileTurnEntry[]
     }
     entries.push({ kind: item.kind, key: `${item.kind}_${index}`, text: item.text, step: item.step });
   });
+  // 回合被中止时 clarification_resolved 可能永远不会来：卡片留在回合里而不是凭空消失，
+  // 否则用户看到的现象是「问了我一句然后什么都没发生」。
+  for (const card of clarifies.values()) {
+    entries.push({ kind: 'clarify', key: `clarify_${card.id}`, clarification: card.clarification, ...(card.answer ? { clarificationAnswer: card.answer } : {}) });
+  }
   if (live.streamThinking) entries.push({ kind: 'thinking', key: 'thinking_live', text: live.streamThinking });
   if (live.stream) entries.push({ kind: 'text', key: 'text_live', text: live.stream });
-  return { entries, toolCount: live.tools.length, stepped: entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking') };
+  return { entries, toolCount: live.tools.length, stepped: entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking' || entry.kind === 'clarify') };
 }
 
 export function isLiveTurnRunning(live: Pick<LiveTurn, 'status'>): boolean {
   return live.status === 'streaming' || live.status === 'awaiting';
+}
+
+/**
+ * 已答口径的展示文案：桌面端 ClarifyCard 同一套说法。
+ *
+ * 来源必须如实：只有用户在卡上勾了「记进术语词典」才写词典，
+ * 否则一律「本会话内沿用」。写成「来自术语词典」会让人以为这个口径是团队定的。
+ */
+export function caliberAnswerOf(clarification: Clarification, answer?: ClarificationAnswer): { label?: string; fromGlossary: boolean } {
+  if (answer?.kind === 'free_text') return { label: answer.text, fromGlossary: answer.remember === true };
+  if (answer?.kind !== 'choice') return { label: undefined, fromGlossary: false };
+  const chosen = clarification.options.find((option) => option.id === answer.optionId);
+  return { label: chosen?.label, fromGlossary: answer.remember === true };
 }
 
 export function applyAgentEvent(live: LiveTurn, event: any): LiveTurn {
@@ -95,6 +128,7 @@ export function applyAgentEvent(live: LiveTurn, event: any): LiveTurn {
     memories: [...live.memories],
     timeline: [...live.timeline],
     pendingApprovalIds: [...live.pendingApprovalIds],
+    clarifications: live.clarifications ? live.clarifications.map((item) => ({ ...item })) : [],
     suggestions: [...live.suggestions],
   };
   const committedText = () => next.timeline.filter((item) => item.kind === 'text').map((item) => item.text).join('\n\n');
@@ -143,8 +177,24 @@ export function applyAgentEvent(live: LiveTurn, event: any): LiveTurn {
       break;
     case 'approval_resolved':
       next.pendingApprovalIds = next.pendingApprovalIds.filter((id) => id !== event.approvalId);
-      next.status = next.pendingApprovalIds.length ? 'awaiting' : 'streaming';
+      next.status = next.pendingApprovalIds.length || next.clarifications.some((item) => !item.answer) ? 'awaiting' : 'streaming';
       break;
+    // 口径澄清（docs/28 C2）：非工具事件，不往 tools 里塞一条从未执行的调用，
+    // 也不进 audit —— 它只是把「这句人话怎么理解」交回给人。
+    case 'clarification_required':
+      next.status = 'awaiting';
+      if (!next.clarifications.some((item) => item.id === event.id)) {
+        next.clarifications.push({ id: event.id, clarification: { id: event.id, kind: event.kind, key: event.key, term: event.term, question: event.question, options: event.options, allowFreeText: event.allowFreeText } });
+        next.timeline.push({ kind: 'clarify', clarificationId: event.id });
+      }
+      break;
+    case 'clarification_resolved': {
+      // 幂等：本地点击已经先把答案写上（见 ClarificationSheet 的乐观落答），
+      // 迟到的 SSE 只补同一张卡，不能重复计数或改坏状态。
+      next.clarifications = next.clarifications.map((item) => (item.id === event.id ? { ...item, answer: event.answer } : item));
+      next.status = next.pendingApprovalIds.length || next.clarifications.some((item) => !item.answer) ? 'awaiting' : 'streaming';
+      break;
+    }
     case 'plan':
       next.plan = event.items;
       break;

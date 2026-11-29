@@ -386,6 +386,25 @@ export function createAgentRouter(deps: ApiDeps): Router {
     res.status(ok ? 200 : 404).json({ ok });
   });
 
+  /**
+   * 口径澄清答复（docs/28 C2）。optionId / text 都不给 = 取消。
+   * 不与 /agent/approvals/:id 合并：审批装不下多候选与自由文本，硬塞等于把枚举当字符串编码。
+   */
+  router.post('/agent/clarifications/:id', (req, res) => {
+    const body = obj(req.body, 'body');
+    const remember = body.remember === true;
+    let answer: import('@aidb/core').ClarificationAnswer;
+    if (typeof body.optionId === 'string' && body.optionId) {
+      answer = { kind: 'choice', optionId: body.optionId, remember };
+    } else if (typeof body.text === 'string' && body.text.trim()) {
+      answer = { kind: 'free_text', text: body.text.trim().slice(0, 200), remember };
+    } else {
+      answer = { kind: 'cancel' };
+    }
+    const ok = host.resolveClarification(req.params.id, answer);
+    res.status(ok ? 200 : 404).json({ ok });
+  });
+
   /** 同义词清洗：trim/去重/限长；坏条目丢弃而不是让整条记忆写入失败。 */
   const cleanSynonyms = (value: unknown): string[] | undefined => {
     if (!Array.isArray(value)) return undefined;

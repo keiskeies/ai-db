@@ -41,7 +41,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait } from '@aidb/core';
+import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait, Clarification, ClarificationAnswer } from '@aidb/core';
 import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel, buildFeedbackAttachment } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
 import { BUDGET_APPROVAL_TOOL, budgetSummaryPatterns, contextWindowOf, estimateTokenCost, formatTokenCost, formatTokensCompact, getModelProfile, isBudgetStopReason, isUnfinishedStop, modelTraits, supportsInput, buildQueryEvidence, hasUnverifiedWrite } from '@aidb/core';
@@ -1108,11 +1108,14 @@ function TurnTimeline({
   running,
   fold = 'step',
   onOpenEditor,
+  clarifyAnswer,
 }: {
   view: TurnView;
   streaming?: boolean;
   testId?: string;
   running?: boolean;
+  /** 正在跑的回合里点选口径（docs/28 C2）；历史回合不传，卡片自动变成只读回看。 */
+  clarifyAnswer?: (clarificationId: string, answer: ClarificationAnswer) => void;
   /**
    * 工具卡怎么折：
    * - 'step'（默认）：同一步一套左轨，工具卡在那一步里就地折一段。
@@ -1151,10 +1154,10 @@ function TurnTimeline({
       {nodes.map((node) =>
         grouped ? (
           <div className="turn-step" data-step={node.step} data-testid="turn-step" key={node.key}>
-            <StepNodeView node={node} lastIndex={lastIndex} streaming={streaming} testId={testId} running={running} foldTools onOpenEditor={onOpenEditor} />
+            <StepNodeView node={node} lastIndex={lastIndex} streaming={streaming} testId={testId} running={running} foldTools onOpenEditor={onOpenEditor} {...(clarifyAnswer ? { clarifyAnswer } : {})} />
           </div>
         ) : (
-          <StepNodeView key={node.key} node={node} lastIndex={lastIndex} streaming={streaming} running={running} foldTools={false} onOpenEditor={onOpenEditor} />
+          <StepNodeView key={node.key} node={node} lastIndex={lastIndex} streaming={streaming} running={running} foldTools={false} onOpenEditor={onOpenEditor} {...(clarifyAnswer ? { clarifyAnswer } : {})} />
         ),
       )}
     </>
@@ -1186,6 +1189,7 @@ function StepNodeView({
   running,
   foldTools,
   onOpenEditor,
+  clarifyAnswer,
 }: {
   node: { key: string; step?: number; groups: TurnGroup[] };
   lastIndex: number;
@@ -1194,6 +1198,7 @@ function StepNodeView({
   running?: boolean;
   foldTools: boolean;
   onOpenEditor: (sql: string) => void;
+  clarifyAnswer?: (clarificationId: string, answer: ClarificationAnswer) => void;
 }) {
   return (
     <>
@@ -1212,6 +1217,18 @@ function StepNodeView({
         if (entry.kind === 'chart') {
           // 旧数据外壳（fold='none'）把图表统一放在正文后面，这里不重复渲染
           return foldTools ? <ChartBlock key={entry.key} call={entry.call} onOpenEditor={onOpenEditor} /> : null;
+        }
+        if (entry.kind === 'clarify') {
+          // 旧数据外壳（fold='none'）把澄清卡统一放在正文后面，与图表同一条规则
+          if (!foldTools) return null;
+          return (
+            <ClarifyCard
+              key={entry.key}
+              clarification={entry.clarification}
+              {...(entry.answer ? { answer: entry.answer } : {})}
+              {...(clarifyAnswer && entry.live ? { interactive: true, onAnswer: (answer: ClarificationAnswer) => clarifyAnswer(entry.clarification.id, answer) } : {})}
+            />
+          );
         }
         if (entry.kind === 'text') {
           return (
@@ -1244,6 +1261,7 @@ function TurnBody({
   streaming,
   running,
   testId,
+  clarifyAnswer,
   children,
 }: {
   view: TurnView;
@@ -1251,6 +1269,7 @@ function TurnBody({
   streaming?: boolean;
   running?: boolean;
   testId?: string;
+  clarifyAnswer?: (clarificationId: string, answer: ClarificationAnswer) => void;
   children?: ReactNode;
 }) {
   const openQuery = useApp((s) => s.openQuery);
@@ -1269,13 +1288,16 @@ function TurnBody({
                 <div className="thinking-body">{view.legacyThinking}</div>
               </details>
             ) : null}
-            <TurnTimeline view={view} streaming={streaming} fold="none" onOpenEditor={onOpenEditor} />
+            <TurnTimeline view={view} streaming={streaming} fold="none" onOpenEditor={onOpenEditor} {...(clarifyAnswer ? { clarifyAnswer } : {})} />
           </ExecutionSection>
         ) : null}
         {fallbackText ? <Markdown>{fallbackText}</Markdown> : null}
         {view.entries.filter((entry) => entry.kind === 'chart').map((entry) => (
           <ChartBlock key={entry.key} call={entry.call} onOpenEditor={onOpenEditor} />
         ))}
+        {view.entries.filter((entry) => entry.kind === 'clarify').map((entry) =>
+          entry.kind === 'clarify' ? <ClarifyCard key={entry.key} clarification={entry.clarification} {...(entry.answer ? { answer: entry.answer } : {})} /> : null,
+        )}
         {children}
       </>
     );
@@ -1289,7 +1311,7 @@ function TurnBody({
           - 落库消息里「没有 step 的 thinking」和「分段思考块」互斥（Bridge 只在
             没有分段思考块时才补那一坨，见 agentHost 的 finalBlocks），所以分段分支
             本来就不会带着它。 */}
-      <TurnTimeline view={view} streaming={streaming} running={running} testId={testId} onOpenEditor={onOpenEditor} />
+      <TurnTimeline view={view} streaming={streaming} running={running} testId={testId} onOpenEditor={onOpenEditor} {...(clarifyAnswer ? { clarifyAnswer } : {})} />
       {children}
     </>
   );
@@ -1641,6 +1663,120 @@ function ImpactBlock({ impact }: { impact?: ApprovalImpact }) {
   );
 }
 
+/**
+ * C2 口径澄清卡：渲染在对话流里问它的那一步，不弹遮罩、不发 toast。
+ *
+ * 为什么不做成审批那种模态：审批拦的是「要不要执行」，模态说得通；这里问的是
+ * 「你这句人话指哪一列」，它是对话的一部分。遮罩会把上下文（刚说的分组、刚选的表）
+ * 盖掉，而用户恰恰要靠那些上下文判断该选哪个候选。
+ *
+ * 答完不消失：回答里写着「口径：支付时间」，卡片留在这一步才知道这个口径是谁定的、
+ * 定成了什么。取消同样留着（写明「未选定口径，按模型判断执行」），
+ * 否则回看历史会以为系统自己猜的。
+ */
+function ClarifyCard({
+  clarification,
+  answer,
+  interactive,
+  onAnswer,
+}: {
+  clarification: Clarification;
+  answer?: ClarificationAnswer;
+  /** 只有正在跑的回合里、还没答过的卡才可点；历史回合一律只读回看。 */
+  interactive?: boolean;
+  onAnswer?: (answer: ClarificationAnswer) => void;
+}) {
+  const [picked, setPicked] = useState<string | undefined>();
+  const [free, setFree] = useState('');
+  const [remember, setRemember] = useState(false);
+  const editable = !answer && Boolean(interactive && onAnswer);
+  const chosen = answer?.kind === 'choice' ? clarification.options.find((option) => option.id === answer.optionId) : undefined;
+  const answeredLabel = answer?.kind === 'choice' ? chosen?.label : answer?.kind === 'free_text' ? answer.text : undefined;
+  const fromGlossary = answer?.kind !== 'cancel' && answer?.remember === true;
+  const submit = (next: ClarificationAnswer) => {
+    if (!editable) return;
+    onAnswer?.(next);
+  };
+  return (
+    <div className={`clarify-card${answer ? ' answered' : ''}`} data-testid="clarify-card" data-kind={clarification.kind}>
+      <div className="clarify-head">
+        <Target size={12} />
+        <span className="clarify-term">{clarification.term}</span>
+        <span className="clarify-question">{clarification.question}</span>
+      </div>
+      <div className="clarify-options">
+        {clarification.options.map((option) => {
+          const isPicked = picked === option.id;
+          const isChosen = chosen?.id === option.id;
+          return (
+            <button
+              type="button"
+              key={option.id}
+              className={`clarify-option${isPicked || isChosen ? ' picked' : ''}`}
+              data-testid={`clarify-option-${option.id}`}
+              disabled={!editable}
+              onClick={() => {
+                if (!editable) return;
+                // 点一下即选定并提交：候选只有 2–3 个，再让人按一次「确认」是白多一次点击。
+                setPicked(option.id);
+                submit({ kind: 'choice', optionId: option.id, remember });
+              }}
+            >
+              <span className="clarify-option-label">{option.label}</span>
+              <span className="clarify-option-detail">{option.detail}</span>
+              {option.sampleSql ? <code className="clarify-option-sql">{option.sampleSql}</code> : null}
+            </button>
+          );
+        })}
+      </div>
+      {answer?.kind === 'free_text' ? (
+        <div className="clarify-free-answered" data-testid="clarify-free">{tr("按你说的算：")}{answer.text}</div>
+      ) : clarification.allowFreeText && editable ? (
+        <div className="clarify-free-row">
+          <input
+            className="clarify-free"
+            data-testid="clarify-free"
+            value={free}
+            placeholder={tr("都不是？直接说按什么算")}
+            onChange={(e) => setFree(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && free.trim()) submit({ kind: 'free_text', text: free.trim(), remember });
+            }}
+          />
+          <button
+            type="button"
+            className="btn"
+            data-testid="clarify-submit"
+            disabled={!free.trim()}
+            onClick={() => submit({ kind: 'free_text', text: free.trim(), remember })}
+          >
+            {tr("按这个算")}
+          </button>
+        </div>
+      ) : null}
+      {editable ? (
+        <div className="clarify-foot">
+          <label className="clarify-remember">
+            <input type="checkbox" data-testid="clarify-remember" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+            {tr("记进术语词典（以后这个词都按它算）")}
+          </label>
+          <button type="button" className="btn ghost" data-testid="clarify-cancel" onClick={() => submit({ kind: 'cancel' })}>
+            {tr("不选，按你的判断")}
+          </button>
+        </div>
+      ) : answeredLabel ? (
+        <div className="clarify-chosen" data-testid="clarify-chosen">
+          {tr("口径：")}{answeredLabel} · {fromGlossary ? tr("来自术语词典") : tr("本会话内沿用")}
+        </div>
+      ) : answer?.kind === 'cancel' || !answer ? (
+        // 没答上也留一句话：回合已结束（取消/超时都会让这张卡永远等不到答案），
+        // 空白的卡片会让人以为系统偷偷替自己选了一个口径。
+        <div className="clarify-chosen muted" data-testid="clarify-chosen">{tr("未选定口径，按模型判断执行")}</div>
+      ) : null}
+    </div>
+  );
+}
+
 function AssistantShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="msg-assistant">
@@ -1843,6 +1979,7 @@ export function AgentPanel() {
     return [...commands, ...presets];
   }, [input]);
   const agentStarting = useApp((s) => s.agentStarting);
+  const resolveClarification = useApp((s) => s.resolveClarification);
   const agentStopUnconfirmed = useApp((s) => s.agentStopUnconfirmed);
   const agentSessionSwitching = useApp((s) => s.agentSessionSwitching);
   const busy = agentStarting || live?.status === 'streaming' || live?.status === 'awaiting';
@@ -2377,7 +2514,14 @@ export function AgentPanel() {
               <>
                 <UserMessage text={live.userText} images={live.userImages} />
                 <AssistantShell>
-                  <TurnBody view={turnFromLive(live)} fallbackText={live.text} streaming={busy} running={busy} testId="execution-section-live">
+                  <TurnBody
+                    view={turnFromLive(live)}
+                    fallbackText={live.text}
+                    streaming={busy}
+                    running={busy}
+                    testId="execution-section-live"
+                    clarifyAnswer={(clarificationId, answer) => void resolveClarification(clarificationId, answer)}
+                  >
                     {!busy ? <TurnStopNotice live={live} onContinue={() => void sendAgent(tr("继续"), undefined)} /> : null}
                     {live.error ? <div className="risk-banner">{live.error}</div> : null}
                     {agentStopUnconfirmed ? (

@@ -1,4 +1,4 @@
-import type { AgentAbortCause, AgentPlanItem, AgentStopReason, ProviderUsage, QueryBatchResult, QuestionSuggestion, Risk, ToolResult } from '@aidb/core';
+import type { AgentAbortCause, AgentPlanItem, AgentStopReason, Clarification, ClarificationAnswer, ProviderUsage, QueryBatchResult, QuestionSuggestion, Risk, ToolResult } from '@aidb/core';
 
 export type TabKey = 'chat' | 'data' | 'tools' | 'me';
 
@@ -16,7 +16,15 @@ export interface LiveTool {
 export type TimelineItem =
   | { kind: 'thinking'; text: string; step?: number }
   | { kind: 'text'; text: string; step?: number }
-  | { kind: 'tool'; callId: string };
+  | { kind: 'tool'; callId: string }
+  | { kind: 'clarify'; clarificationId: string };
+
+/** 挂在回合里的口径澄清卡（docs/28 C2）：答案到达前 answer 缺省。 */
+export interface LiveClarification {
+  id: string;
+  clarification: Clarification;
+  answer?: ClarificationAnswer;
+}
 
 export interface LiveTurn extends ProviderUsage {
   sessionId: string;
@@ -38,6 +46,8 @@ export interface LiveTurn extends ProviderUsage {
   /** 中止事由：连接停摆不是用户点的停止，不能一律显示「已中止」。 */
   abortReason?: string;
   pendingApprovalIds: string[];
+  /** 口径澄清卡：待答的那张同时用 ClarificationSheet 问，答过的留在时间线原位显示口径。 */
+  clarifications: LiveClarification[];
   suggestions: QuestionSuggestion[];
   steps: number;
   modelCalls: number;

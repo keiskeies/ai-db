@@ -62,7 +62,7 @@ test('v3 老库升级后补出 database 列，旧会话不受影响', () => {
     const check = new DatabaseSync(dbPath, { readOnly: true } as unknown as ConstructorParameters<typeof DatabaseSync>[1]);
     try {
       const version = check.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(version.user_version, 11);
+      assert.equal(version.user_version, 12);
       const columns = check.prepare('PRAGMA table_info(agent_sessions)').all() as Array<{ name: string }>;
       assert.ok(columns.some((c) => c.name === 'database'));
     } finally {

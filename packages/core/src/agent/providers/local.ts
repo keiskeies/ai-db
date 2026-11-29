@@ -4,6 +4,7 @@ import { engineMeta, isSqlEngine } from '../../engines';
 import { quoteIdent, quoteLiteral } from '../../sql/ident';
 import type { ColumnInfo, ConnectionConfig, DatabaseSchema, Engine, TableInfo } from '../../types';
 import { expandTerms } from '../context';
+import type { CaliberNote } from '../clarify';
 import { groundedColumns, groundedTables, hiddenTableMention, matchColumn, matchTable, numericColumns, pickDimension, pickMeasure, pickTimeColumn, rankTables } from '../local/schema';
 import type { GroundingOptions } from '../local/schema';
 import type { PlanOutcome, PlanProbe } from '../local/parse';
@@ -168,7 +169,10 @@ function stripCodeFence(text: string): string {
 function analyzeMessages(messages: ProviderMessage[]): Analysis {
   let userIndex = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === 'user') {
+    // `[系统] ` 开头的是 runtime 注入的提示（口径确认、截断续跑、上下文压缩），
+    // 不是人问的那句话。把它当问题，澄清之后离线模型回答的就是「口径已由用户确认…」
+    // 这句说明，而不是用户原来问的数。
+    if (messages[i].role === 'user' && !(messages[i] as { content: string }).content.startsWith('[系统] ')) {
       userIndex = i;
       break;
     }
@@ -423,7 +427,7 @@ function exampleAnswer(intent: LocalIntent, action: ToolOutcome): string {
   return rows ? `查询结果：\n\n${rows}` : '查询返回 0 行：条件可能过紧，或这段时间确实没有数据。';
 }
 
-function planOf(input: { question: string; engine: Engine; tables: TableInfo[]; grounding: GroundingOptions; outcomes: ToolOutcome[]; forbidden: Forbidden; focus?: QuerySpec; locale?: 'zh' | 'en' }): PlanOutcome {
+function planOf(input: { question: string; engine: Engine; tables: TableInfo[]; grounding: GroundingOptions; outcomes: ToolOutcome[]; forbidden: Forbidden; focus?: QuerySpec; calibers?: CaliberNote[]; locale?: 'zh' | 'en' }): PlanOutcome {
   return planQuery({
     locale: input.locale,
     question: input.question,
@@ -432,6 +436,7 @@ function planOf(input: { question: string; engine: Engine; tables: TableInfo[]; 
     grounding: input.grounding,
     forbidden: input.forbidden,
     focus: input.focus,
+    calibers: input.calibers,
     probe: profiledValues(input.outcomes),
     probeDone: Boolean(getOutcome(input.outcomes, 'profile_column')),
   });
@@ -464,6 +469,7 @@ function compoundSteps(input: {
   connectionId: string;
   database?: string;
   bundle?: AgentContextData['agentContext'];
+  calibers?: CaliberNote[];
   lang: LocalLang;
 }): CompoundStep[] {
   const clauses = splitClauses(input.question);
@@ -475,7 +481,7 @@ function compoundSteps(input: {
     // 落到 help 会让计划卡冒出一句「这一问我没听懂」。
     const detected = detectIntent(clause);
     const kind: LocalIntent = PLANNED_INTENTS.includes(detected) ? detected : 'analyze';
-    const plan = planOf({ question: clause, engine: input.engine, tables: input.tables, grounding: input.grounding, outcomes: input.outcomes, forbidden: input.forbidden, locale: input.lang });
+    const plan = planOf({ question: clause, engine: input.engine, tables: input.tables, grounding: input.grounding, outcomes: input.outcomes, forbidden: input.forbidden, calibers: input.calibers, locale: input.lang });
     const label = clause.length > 26 ? `${clause.slice(0, 26)}…` : clause;
     if (plan.status === 'probe' && plan.probe) {
       steps.push({ text: label, probe: plan.probe, done: false });
@@ -574,6 +580,27 @@ function planNotes(plan: PlanOutcome, lang: LocalLang): string {
   const filters = (plan.spec?.filters ?? []).filter((filter) => filter.source);
   const conditions = filters.map((filter) => `${filter.source}`).filter((text, index, all) => all.indexOf(text) === index);
   return [...notes, ...(conditions.length ? [localText(lang).appliedFilters(conditions.join(lang === 'en' ? '; ' : '；'))] : [])].join(lang === 'en' ? '; ' : '；');
+}
+
+/** 口径说明里的一条：来源必须写实，词典召回的不能显示成「用户刚点的」。 */
+function caliberText(note: CaliberNote, lang: LocalLang): string {
+  const where = note.column
+    ? `${note.table ? `${note.table}.` : ''}${note.column}${note.values?.length ? ` IN (${note.values.map((value) => `'${value}'`).join(', ')})` : ''}`
+    : note.label;
+  const from = note.source === 'memory' ? (lang === 'en' ? 'glossary' : '术语词典') : note.source === 'session' ? (lang === 'en' ? 'earlier in this session' : '本会话早前已确认') : lang === 'en' ? 'confirmed now' : '本轮由用户确认';
+  return `「${note.term}」= ${note.label}（${where}，${from}）`;
+}
+
+/**
+ * 结论/前言里的口径行（docs/28 C2 验收②「回答注明口径」）。
+ *
+ * 只在**本轮真正用到**时输出：planQuery 会把钉上的口径回传，没钉上（口径与这张表
+ * 对不上列）时不提——提一个没影响 SQL 的口径等于给数字盖一个假背书。
+ */
+function caliberNoteOf(plan: PlanOutcome, lang: LocalLang): string {
+  if (!plan.calibers?.length) return '';
+  const text = localText(lang).caliberLine(plan.calibers.map((note) => caliberText(note, lang)).join(lang === 'en' ? '; ' : '；'));
+  return `\n\n> ${text}`;
 }
 
 function planPreamble(intent: LocalIntent, plan: PlanOutcome, table: string, axisLabel: string | undefined, lang: LocalLang): string {
@@ -685,6 +712,7 @@ function planStepAnswer(input: { intent: LocalIntent; plan: PlanOutcome; result:
   const { intent, plan, lang } = input;
   const t = localText(lang);
   const sql = plan.compiled!.sql;
+  const cal = caliberNoteOf(plan, lang);
   if (intent === 'chart') {
     const data = input.result.data as {
       chart?: {
@@ -704,12 +732,12 @@ function planStepAnswer(input: { intent: LocalIntent; plan: PlanOutcome; result:
       const cells = lang === 'en' ? `${grid.xLabels.length} × ${grid.yLabels.length} cells` : `${grid.xLabels.length} × ${grid.yLabels.length} 个格子`;
       const hottest = lang === 'en' ? `Hottest cell **${formatNumber(max)}** (${grid.valueLabel ?? 'value'}).` : `最高一格 **${formatNumber(max)}**（${grid.valueLabel ?? '数值'}）。`;
       const empty = lang === 'en' ? 'Nothing to plot.' : '没有可绘制的数据。';
-      return `${t.chartAnswer(title, flat.length ? hottest : empty, '')}\n\n${cells}${note}${input.probeNote}\n\n\`\`\`sql\n${sql}\n\`\`\``;
+      return `${t.chartAnswer(title, flat.length ? hottest : empty, '')}\n\n${cells}${note}${input.probeNote}${cal}\n\n\`\`\`sql\n${sql}\n\`\`\``;
     }
     const series = chart?.series ?? [];
     const top = [...series].sort((a, b) => b.value - a.value).slice(0, 3);
     const lines = top.map((point) => `- ${point.label}: ${formatNumber(point.value)}`).join('\n');
-    return `${t.chartAnswer(chart?.title ?? (lang === 'en' ? 'Chart' : '分析图'), lines, note)}${input.probeNote}\n\n\`\`\`sql\n${sql}\n\`\`\``;
+    return `${t.chartAnswer(chart?.title ?? (lang === 'en' ? 'Chart' : '分析图'), lines, note)}${input.probeNote}${cal}\n\n\`\`\`sql\n${sql}\n\`\`\``;
   }
   if (intent === 'analyze') {
     const d = input.result.data as {
@@ -734,10 +762,11 @@ function planStepAnswer(input: { intent: LocalIntent; plan: PlanOutcome; result:
       head +
       (top.length ? `\n\n${lang === 'en' ? `Top ${top.length} share:` : `占比前 ${top.length}：`}\n${top.join('\n')}` : '') +
       (recent.length ? `\n\n${lang === 'en' ? 'Recent change:' : '最近环比：'}\n${recent.join('\n')}` : '') +
-      input.probeNote
+      input.probeNote +
+      cal
     );
   }
-  return `${planConclusion(plan, input.result.data, lang)}${input.probeNote}\n\n\`\`\`sql\n${sql}\n\`\`\``;
+  return `${planConclusion(plan, input.result.data, lang)}${input.probeNote}${cal}\n\n\`\`\`sql\n${sql}\n\`\`\``;
 }
 
 function formatNumber(value: unknown): string {
@@ -1582,8 +1611,10 @@ export class LocalProvider implements LlmProvider {
     const planned = usePlanner(intent, prompt, engine);
     const focus = planned && isFollowUpTurn ? focusOf({ priorUser, engine, tables: allTables, grounding, forbidden }) : undefined;
 
+    // 人已确认的口径（docs/28 C2）：离线没有提示词可读，只能把它钉在规划器的槽位上。
+    const calibers = ctx.caliberNotes;
     // 「先算订单总数，再算金额合计」：一句话里的几个问题各规划一次，一次全部发出。
-    const compound = isSqlEngine(engine) && !focus ? compoundSteps({ question, engine, tables: allTables, grounding, forbidden, outcomes, connectionId, database, bundle: ctx.agentContext, lang }) : [];
+    const compound = isSqlEngine(engine) && !focus ? compoundSteps({ question, engine, tables: allTables, grounding, forbidden, outcomes, connectionId, database, bundle: ctx.agentContext, calibers, lang }) : [];
     if (compound.length > 1) {
       const pending = compound.filter((step) => !step.done);
       const gaps = compound.filter((step) => step.gap);
@@ -1680,7 +1711,7 @@ export class LocalProvider implements LlmProvider {
         return;
       }
 
-      const plan = planOf({ question, engine, tables: allTables, grounding, outcomes, forbidden, focus, locale: lang });
+      const plan = planOf({ question, engine, tables: allTables, grounding, outcomes, forbidden, focus, calibers, locale: lang });
       if (plan.status === 'gap') {
         yield* finish(plan.gap ?? clarifier(intent, question, tables, grounding, lang));
         return;

@@ -1,4 +1,6 @@
 import type { AgentContextData, ProviderMessage, ProviderRequest } from './types';
+import type { CaliberNote } from './clarify';
+import { caliberInstruction } from './clarify';
 import type { AgentContextBundle, ColumnInfo, ConnectionConfig, DatabaseSchema, Memory, PermissionMode, TableInfo } from '../types';
 import { isAgentContextActive } from '../types';
 import { engineMeta } from '../engines';
@@ -30,6 +32,13 @@ export interface SystemPromptOptions {
    * 窗口预算退化为上限保护；没档（早于分档功能的 brief）沿用旧聚焦逻辑。
    */
   tiers?: TableTiers;
+  /**
+   * 人已确认的业务口径（docs/28 C2）。
+   *
+   * 与 glossary 的区别在于权威性：词典条目是召回的线索，可能是别人很久以前写的；
+   * caliberNotes 是本轮/本会话由人亲自点定的，模型不得再问一遍，也不得换一列算。
+   */
+  caliberNotes?: CaliberNote[];
 }
 
 const MODE_TEXT: Record<PermissionMode, string> = {
@@ -490,6 +499,22 @@ export function formatSqlExamples(memories: Memory[] | undefined): string {
     .join('\n\n');
 }
 
+/**
+ * 已确认口径段落。
+ *
+ * 单独成段而不是塞进 Business context：那段规则写着「召回的术语可能过期，与 schema
+ * 冲突时以 schema 为准」，而人刚点的口径不能被这条规则冲掉。
+ */
+export function formatCalibers(notes: CaliberNote[] | undefined): string {
+  if (!notes?.length) return '';
+  const lines = notes.map((note) => {
+    const where = note.column ? `${note.table ? `${note.table}.` : ''}${note.column}` : note.label;
+    const from = note.source === 'memory' ? '（来自术语词典）' : note.source === 'session' ? '（本会话早前已确认）' : '（本轮由用户确认）';
+    return `- 「${note.term}」= ${note.label}（${where}）${from}`;
+  });
+  return `## Confirmed calibers (user-confirmed — authoritative)\n${lines.join('\n')}\n${caliberInstruction(notes)}`;
+}
+
 export function formatRelations(context: AgentContextBundle | undefined): string {
   if (!context?.relations.length) return '';
   return context.relations
@@ -521,7 +546,7 @@ export function formatBusinessContext(opts: { context?: AgentContextBundle; glos
 }
 
 export function buildSystemPrompt(opts: SystemPromptOptions): string {
-  const { connection, databases, memories, glossary, sqlExamples, context, mode, attachmentTables = [], question, contextWindow, maxOutputTokens, tiers } = opts;
+  const { connection, databases, memories, glossary, sqlExamples, context, mode, attachmentTables = [], question, contextWindow, maxOutputTokens, tiers, caliberNotes } = opts;
   const totalTables = (databases ?? []).reduce((sum, db) => sum + (db.tables?.length ?? 0), 0);
   const hasTiers = Boolean(tiers && Object.keys(tiers).length);
   // 按「整库完整展开的 token 估算」决定是否聚焦：展开后占用超过窗口可读余量的一定比例
@@ -542,6 +567,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
     ? `id=${connection.id} name=${connection.name} engine=${connection.engine}${connection.database ? ` database=${connection.database}` : ''}${connection.host ? ` host=${connection.host}` : ''} (env=${connection.environment}, readonly=${connection.readonly}) model=${meta?.model ?? 'relational'} queryLanguage=${language}`
     : '(no active connection selected)';
   const business = formatBusinessContext({ context, glossary, sqlExamples });
+  const calibers = formatCalibers(caliberNotes);
   const queryRule = isSql
     ? '- Prefer read-only SQL. Add LIMIT to exploratory SELECTs. Use maxRows to bound results. One write or DDL statement per run_sql call; several read-only SELECTs may go in one call.'
     : language === 'mql'
@@ -595,6 +621,7 @@ ${attachmentTables.length ? `Tables explicitly attached by the user: ${attachmen
 
 ## Schema
 ${schemaPreamble}${compressSchema(databases, focusTables, opts.maxTablesWithColumns ?? 15, context, tiers, contextWindow, maxOutputTokens)}
+${calibers ? `\n${calibers}\n` : ''}
 ${business ? `\n${business}\n` : ''}
 ## Memories recalled for this turn
 ${formatMemoriesForPrompt(memories)}

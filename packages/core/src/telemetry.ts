@@ -18,6 +18,7 @@ export type TelemetryEventType =
   | 'agent_turn'
   | 'tool_called'
   | 'approval'
+  | 'clarification'
   | 'answer_feedback'
   | 'artifact_saved'
   | 'bench_run'
@@ -52,6 +53,10 @@ export type ApprovalScope = (typeof APPROVAL_SCOPES)[number];
 
 export const ENVIRONMENTS = ['dev', 'staging', 'prod'] as const;
 
+/** 澄清的事件维度：只记「哪一类口径、人怎么答的」，术语名与列名一概不进遥测。 */
+export const CLARIFY_KINDS = ['metric', 'time', 'status'] as const;
+export const CLARIFY_OUTCOMES = ['chosen', 'free_text', 'cancelled', 'timeout'] as const;
+
 export const FEEDBACK_RATINGS = ['good', 'bad'] as const;
 export type FeedbackRating = (typeof FEEDBACK_RATINGS)[number];
 
@@ -64,6 +69,8 @@ const ENUM_SETS: Record<string, ReadonlySet<string>> = {
   decision: new Set(APPROVAL_DECISIONS),
   scope: new Set(APPROVAL_SCOPES),
   environment: new Set(ENVIRONMENTS),
+  clarifyKind: new Set(CLARIFY_KINDS),
+  outcome: new Set(CLARIFY_OUTCOMES),
   rating: new Set(FEEDBACK_RATINGS),
   artifactType: new Set(ARTIFACT_TYPES),
 };
@@ -77,6 +84,8 @@ const FIELD_WHITELIST: Record<TelemetryEventType, readonly string[]> = {
   agent_turn: ['modelTier', 'steps', 'durationMs', 'tokenBucket', 'stopReason'],
   tool_called: ['tool', 'risk', 'durationMs', 'success'],
   approval: ['tool', 'risk', 'decision', 'scope', 'decisionMs'],
+  // 口径澄清：只记类别与结局 + 是否记住，术语名/列名/自由输入原文都不进事件。
+  clarification: ['clarifyKind', 'outcome', 'remembered', 'decisionMs'],
   answer_feedback: ['rating', 'reasonTag'],
   artifact_saved: ['artifactType'],
   // 只记题数/通过数与耗时：题干、SQL、库名一概不进遥测。
@@ -88,7 +97,7 @@ const FIELD_WHITELIST: Record<TelemetryEventType, readonly string[]> = {
 /** 这些字符串字段允许保留（非 PII：工具名/引擎/模型档位等自家标识），但要截断。 */
 const STRING_FIELD = new Set(['version', 'platform', 'arch', 'installSource', 'engine', 'modelTier', 'tool', 'reasonTag', 'step', 'currentVersion', 'latestVersion', 'channel']);
 /** 布尔字段原样保留。 */
-const BOOL_FIELD = new Set(['skipped', 'imported', 'testSuccess', 'success', 'error']);
+const BOOL_FIELD = new Set(['skipped', 'imported', 'testSuccess', 'success', 'error', 'remembered']);
 /** 时长字段：取非负整数，封顶避免异常大值。 */
 const DURATION_FIELD = new Set(['durationMs', 'decisionMs']);
 

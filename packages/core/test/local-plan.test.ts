@@ -379,3 +379,75 @@ test('radar caps the axis count so the executor does not downgrade it', () => {
   assert.equal(result.chart, 'radar');
   assert.equal(result.spec?.limit, 8);
 });
+
+// ---- 已确认口径钉槽位（docs/28 C2）：离线没有提示词可读，只能钉列/钉取值 ----
+
+/** orders 的两份金额 + 两个时间列：正是澄清卡会问的那种表。 */
+const twinOrders: TableInfo = {
+  ...orders,
+  columns: [
+    ...(orders.columns ?? []),
+    { name: 'goods_amount_cents', type: 'INTEGER', nullable: true, primaryKey: false, comment: '下单金额' },
+    { name: 'paid_at', type: 'TEXT', nullable: true, primaryKey: false, comment: '支付时间' },
+  ],
+};
+const twinTables = [users, twinOrders, payments];
+
+const caliber = (over: Record<string, unknown>): any => ({ key: 'k', term: '订单额', label: '口径', source: 'turn', ...over });
+
+test('时间口径把分桶与时间窗钉在人选的列上', () => {
+  const plain = plan('近 3 个月订单额趋势', { tables: twinTables });
+  assert.equal(plain.status, 'ready');
+  assert.match(plain.compiled!.sql, /strftime\('%Y-%m', "created_at"\)/, '启发式默认落在 created_at');
+  assert.equal(plain.calibers, undefined, '没给口径就不该有口径落地');
+
+  const pinned = plan('近 3 个月订单额趋势', { tables: twinTables, calibers: [caliber({ key: 'time:orders', kind: 'time', term: '近 3 个月', label: '支付时间', table: 'orders', column: 'paid_at' })] });
+  assert.equal(pinned.status, 'ready');
+  assert.match(pinned.compiled!.sql, /strftime\('%Y-%m', "paid_at"\)/);
+  assert.match(pinned.compiled!.sql, /"paid_at" >= /, '时间窗也要跟着走，否则分桶与过滤各算一套');
+  assert.equal(pinned.compiled!.sql.includes('"created_at" >= '), false);
+  assert.equal(pinned.calibers!.length, 1, '真正落进 SQL 的口径要能报给结论');
+});
+
+test('金额口径只换求和列，不碰计数与去重数', () => {
+  const sum = plan('统计各城市的订单金额合计', { tables: twinTables, calibers: [caliber({ key: 'metric:订单额', kind: 'metric', label: '下单金额', table: 'orders', column: 'goods_amount_cents' })] });
+  assert.equal(sum.status, 'ready');
+  assert.match(sum.compiled!.sql, /SUM\("orders"\."goods_amount_cents"\)/);
+  assert.equal(sum.compiled!.sql.includes('SUM("orders"."amount_cents")'), false);
+  assert.equal(sum.calibers![0].column, 'goods_amount_cents');
+
+  const count = plan('统计各城市的订单数', { tables: twinTables, calibers: [caliber({ key: 'metric:订单额', kind: 'metric', label: '下单金额', table: 'orders', column: 'goods_amount_cents' })] });
+  assert.equal(count.status, 'ready');
+  assert.equal(count.calibers, undefined, 'COUNT 钉列会把行数变成金额求和');
+  assert.equal(count.compiled!.sql.includes('goods_amount_cents'), false);
+});
+
+test('状态口径按人选的取值写 IN，本轮明说的取值优先', () => {
+  const note = caliber({ key: 'status:orders.status', kind: 'status', term: '有效订单', label: "含 paid、shipped", table: 'orders', column: 'status', values: ['已支付', '已退款'] });
+  const result = plan('统计各城市的有效订单金额', { tables: enumTables, calibers: [note] });
+  assert.equal(result.status, 'ready');
+  assert.match(result.compiled!.sql, /"orders"\."status" IN \('已支付', '已退款'\)/);
+  assert.equal(result.calibers![0].key, 'status:orders.status');
+
+  const override = plan('只看已退款的', { focus: plan('统计各城市的有效订单金额', { tables: enumTables }).spec!, tables: enumTables, calibers: [note] });
+  assert.equal(override.status, 'ready');
+  assert.match(override.compiled!.sql, /"orders"\."status" = '已退款'/);
+  assert.equal(override.compiled!.sql.includes("'已支付'"), false, '本轮说了的以本轮为准');
+  assert.equal(override.calibers, undefined, '口径这轮没落地就不报，否则结论会念一句没发生的话');
+});
+
+test('钉不上的口径一律作废：类别不符、列不存在都不编 SQL', () => {
+  // 金额口径指着时间列：既不符 kind 也不是数值列。
+  const wrongKind = plan('统计各城市的订单金额合计', { tables: twinTables, calibers: [caliber({ kind: 'metric', label: '支付时间', table: 'orders', column: 'paid_at' })] });
+  assert.equal(wrongKind.status, 'ready');
+  assert.equal(wrongKind.calibers, undefined);
+  assert.equal(wrongKind.compiled!.sql.includes('paid_at'), false);
+
+  const ghost = plan('近 3 个月订单额趋势', { tables: twinTables, calibers: [caliber({ kind: 'time', label: '结算时间', table: 'orders', column: 'settled_at' })] });
+  assert.equal(ghost.status, 'ready');
+  assert.equal(ghost.calibers, undefined, '查不存在的列比不钉口径更糟');
+  assert.equal(ghost.compiled!.sql.includes('settled_at'), false);
+
+  const noTable = plan('统计各城市的订单金额合计', { tables: twinTables, calibers: [caliber({ kind: 'metric', label: '金额', table: 'logs', column: 'amount' })] });
+  assert.equal(noTable.compiled!.sql.includes('"logs"."amount"'), false);
+});

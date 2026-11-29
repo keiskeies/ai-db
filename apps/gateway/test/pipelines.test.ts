@@ -561,7 +561,7 @@ test('v8 老库升级：重建 jobs 后旧任务保留，且能存 pipeline 类�
     const check = new DatabaseSync(dbPath, { readOnly: true } as unknown as ConstructorParameters<typeof DatabaseSync>[1]);
     try {
       const version = check.prepare('PRAGMA user_version').get() as { user_version: number };
-      assert.equal(Number(version.user_version), 11, '迁移把版本推到 11');
+      assert.equal(Number(version.user_version), 12, '迁移把版本推到 12');
     } finally {
       check.close();
     }

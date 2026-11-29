@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import type { AgentMessage, AgentSessionMeta, PermissionMode } from '@aidb/core';
+import type { AgentMessage, AgentSessionMeta, ClarificationAnswer, PermissionMode } from '@aidb/core';
 import { requestWithTimeout, type BridgeClient } from '../bridge';
 import { notify } from '../lib/utils';
 import { applyAgentEvent, isLiveTurnRunning } from '../components/chat/turnModel';
@@ -338,6 +338,7 @@ export function useAgentSocket(client: BridgeClient, options: AgentSocketOptions
         plan: [],
         status: 'streaming',
         pendingApprovalIds: [],
+        clarifications: [],
         suggestions: [],
         startedAt: Date.now(),
         tokensIn: 0,
@@ -464,11 +465,65 @@ export function useAgentSocket(client: BridgeClient, options: AgentSocketOptions
     const prev = liveRef.current;
     if (!prev || prev.sessionId !== turn.sessionId || prev.generation !== turn.generation || !isLiveTurnRunning(prev)) return;
     const pendingApprovalIds = prev.pendingApprovalIds.filter((id) => id !== current.approvalId);
-    const next = { ...prev, pendingApprovalIds, status: pendingApprovalIds.length ? 'awaiting' as const : 'streaming' as const };
+    const stillAwaiting = pendingApprovalIds.length || prev.clarifications?.some((item) => !item.answer);
+    const next = { ...prev, pendingApprovalIds, status: stillAwaiting ? 'awaiting' as const : 'streaming' as const };
     liveRef.current = next;
     turn.status = next.status;
     setLive(next);
   };
 
-  return { send, stop, cancelSend, resolveApproval, sending };
+  /**
+   * 口径澄清答复（docs/28 C2）：先本地落答案，再发 HTTP。
+   *
+   * 顺序反过来会表现为「点了没反应」：服务端的 clarification_resolved 往往在 POST
+   * 之后才到，那段时间卡片还挂着可点，人会再点一次、选成另一个口径。
+   *
+   * 失败要撤销乐观答案：卡上留着「口径：支付时间」而服务端根本没收到，
+   * 之后每个数字都顶着这个没生效的口径，用户无从知道。404 除外 —— 那张卡
+   * 已经被结算（超时/中止/回合收尾），回滚只会让人对着死卡反复点。
+   */
+  const resolveClarification = async (clarificationId: string, answer: ClarificationAnswer) => {
+    const turn = turnRef.current;
+    const current = liveRef.current;
+    if (!turn || !current || current.sessionId !== turn.sessionId || current.generation !== turn.generation) return;
+    if (!current.clarifications?.some((item) => item.id === clarificationId)) return;
+    const generation = current.generation;
+    const sessionId = current.sessionId;
+    const write = (value: ClarificationAnswer | null) => {
+      const prev = liveRef.current;
+      if (!prev || prev.sessionId !== sessionId || prev.generation !== generation) return;
+      const card = prev.clarifications.find((item) => item.id === clarificationId);
+      if (!card) return;
+      // 撤销只在卡上还挂着本次乐观写入时执行：POST 在飞期间桌面端可能已经答过，
+      // 那时不能把另一端的答复抹掉。已收尾的回合也不动（把 done 改回等用户更糟）。
+      if (value === null && (JSON.stringify(card.answer ?? null) !== JSON.stringify(answer) || !isLiveTurnRunning(prev))) return;
+      const clarifications = prev.clarifications.map((item) =>
+        item.id === clarificationId ? { id: item.id, clarification: item.clarification, ...(value ? { answer: value } : {}) } : item,
+      );
+      const stillWaiting = clarifications.some((item) => !item.answer) || prev.pendingApprovalIds.length > 0;
+      const status = stillWaiting ? 'awaiting' as const : prev.status === 'awaiting' ? 'streaming' as const : prev.status;
+      const next = { ...prev, clarifications, status };
+      liveRef.current = next;
+      const active = turnRef.current;
+      if (active && active.sessionId === sessionId && active.generation === generation) active.status = status;
+      setLive(next);
+    };
+    write(answer);
+    try {
+      await client.resolveClarification(
+        clarificationId,
+        answer.kind === 'choice'
+          ? { optionId: answer.optionId, remember: answer.remember }
+          : answer.kind === 'free_text'
+            ? { text: answer.text, remember: answer.remember }
+            : {},
+      );
+    } catch (err: any) {
+      if ((err as { status?: number })?.status === 404) return;
+      write(null);
+      notify('口径未送达', err?.message ?? '这个口径还没生效，请重试。');
+    }
+  };
+
+  return { send, stop, cancelSend, resolveApproval, resolveClarification, sending };
 }

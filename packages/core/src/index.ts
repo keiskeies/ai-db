@@ -21,6 +21,7 @@ export * from './analysis/forecast';
 export * from './analysis/chartFit';
 export * from './agent/types';
 export * from './agent/cost';
+export * from './agent/clarify';
 export * from './agent/evidence';
 export * from './agent/bench';
 export * from './agent/feedback';

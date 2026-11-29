@@ -39,6 +39,7 @@ import { RenameSessionSheet } from './src/components/sheets/RenameSessionSheet';
 import { ConnectionsSheet } from './src/components/sheets/ConnectionsSheet';
 import { TablesSheet } from './src/components/sheets/TablesSheet';
 import { ApprovalSheet } from './src/components/sheets/ApprovalSheet';
+import { ClarificationSheet } from './src/components/sheets/ClarificationSheet';
 
 import { useThemeLocale } from './src/hooks/useThemeLocale';
 import { useBridgeConfig } from './src/hooks/useBridgeConfig';
@@ -117,6 +118,12 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
 
   const busy = live?.status === 'streaming' || live?.status === 'awaiting';
 
+  // 口径澄清（docs/28 C2）：待答的那张卡由底部弹层提出来问。审批优先——审批拦的是「要不要执行」，
+  // 两层弹层叠在一起会分不清先答哪个。「收起」只针对这一张卡，卡还留在对话流里能重新叫起。
+  const [clarifyDismissedId, setClarifyDismissedId] = useState<string | null>(null);
+  const pendingClarify = busy && !approval ? live?.clarifications.find((item) => !item.answer) : undefined;
+  const askClarify = () => setClarifyDismissedId(null);
+
   const scopeLockedRef = useRef(false);
   const sessionMutationLockedRef = useRef(false);
   const schema = useSchema(client, { setPicker, setSelectedTable, setDataPage, scopeLockedRef, sessionMutationLockedRef });
@@ -147,7 +154,7 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
   const sessionStore = useSessions(client, { activeConnectionId, activeDatabase, databases, databaseReadyFor, setActiveConnectionId, setActiveDatabase, activeConnectionIdRef, preferredDatabaseRef }, { mode, setMode, live, turnRef, setLive, setApprovalQueue, setPicker, sessionMutationLockedRef, scopeLockedRef });
   const { sessions, setSessions, archivedSessions, setArchivedSessions, sessionView, setSessionView, sessionId, setSessionId, sessionMeta, setSessionMeta, messages, setMessages, sessionMutating, sessionQuery, setSessionQuery, renameTarget, setRenameTarget, sessionIdRef, refreshSessions, refreshArchivedSessions, refreshSession, openSession, newSession, deleteSession, archiveSession } = sessionStore;
   const { boot, loading, error, connected, setConnected, bootstrap, saveAgent } = useBootstrap(client, { setConnections, setSessions, setActiveConnectionId, setMode, activeConnectionIdRef, scopeLockedRef, sessionMutationLockedRef });
-  const { send, stop, cancelSend, resolveApproval, sending } = useAgentSocket(client, { live, mode, input, pendingImages, uploadingImageRef, approval, approvalQueue, setSessionId, setSessionMeta, setMessages, setInput, setPendingImages, setLive, setApprovalQueue, setConnected, loadSchema, refreshSession, refreshSessions, sessionIdRef, activeConnectionIdRef, activeDatabaseRef, turnRef, sessionMutationLockedRef, scopeLockedRef });
+  const { send, stop, cancelSend, resolveApproval, resolveClarification, sending } = useAgentSocket(client, { live, mode, input, pendingImages, uploadingImageRef, approval, approvalQueue, setSessionId, setSessionMeta, setMessages, setInput, setPendingImages, setLive, setApprovalQueue, setConnected, loadSchema, refreshSession, refreshSessions, sessionIdRef, activeConnectionIdRef, activeDatabaseRef, turnRef, sessionMutationLockedRef, scopeLockedRef });
   const scopeLocked = busy || sending;
   scopeLockedRef.current = scopeLocked;
   const interactionLocked = scopeLocked || sessionMutating;
@@ -279,6 +286,7 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
             uploadingImage={uploadingImage}
             onPickImage={() => void pickImage()}
             onRemoveImage={(id) => setPendingImages((prev) => prev.filter((item) => item.id !== id))}
+            onAskClarification={askClarify}
           />
           )
         ) : null}
@@ -475,6 +483,15 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
         <ApprovalSheet
           approval={approval}
           resolveApproval={resolveApproval}
+          insets={insets}
+        />
+      ) : null}
+
+      {pendingClarify && pendingClarify.id !== clarifyDismissedId ? (
+        <ClarificationSheet
+          card={pendingClarify}
+          resolveClarification={(answer) => resolveClarification(pendingClarify.id, answer)}
+          onClose={() => setClarifyDismissedId(pendingClarify.id)}
           insets={insets}
         />
       ) : null}

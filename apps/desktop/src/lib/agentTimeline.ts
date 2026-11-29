@@ -1,4 +1,4 @@
-import type { AgentMessageBlock, AgentPlanItem, Risk, ToolResult } from '@aidb/core';
+import type { AgentMessageBlock, AgentPlanItem, CaliberNote, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
 
 /**
  * 一条回合的渲染形状：按发生顺序排列的条目，图表也在它产生的位置上。
@@ -30,7 +30,13 @@ export type TurnEntry =
   | { kind: 'thinking'; key: string; text: string; step?: number }
   | { kind: 'text'; key: string; text: string; step?: number }
   | { kind: 'tool'; key: string; call: TurnTool }
-  | { kind: 'chart'; key: string; call: TurnTool };
+  | { kind: 'chart'; key: string; call: TurnTool }
+  /**
+   * 口径澄清卡（docs/28 C2）：它渲染在对话流里这一步该在的位置，
+   * 而不是弹遮罩——问的是「这句人话怎么理解」，属于对话的一部分，不是系统告警。
+   * 答完（answer 有值）卡片留在原地显示选定口径，历史里回看才知道那个数字按什么口径算的。
+   */
+  | { kind: 'clarify'; key: string; step?: number; clarification: Clarification; answer?: ClarificationAnswer; live?: boolean };
 
 export interface TurnView {
   /** 按发生顺序排列的时间线条目。 */
@@ -52,7 +58,15 @@ export interface TurnView {
 export type TimelineItem =
   | { kind: 'thinking'; text: string; step?: number }
   | { kind: 'text'; text: string; step?: number }
-  | { kind: 'tool'; callId: string };
+  | { kind: 'tool'; callId: string }
+  | { kind: 'clarify'; clarificationId: string };
+
+/** 正在跑的回合里挂着的澄清卡（答案到达前 answer 缺省）。 */
+export interface LiveClarification {
+  id: string;
+  clarification: Clarification;
+  answer?: ClarificationAnswer;
+}
 
 /** turnFromLive 需要的最小形状（避免为了类型反过来依赖 store）。 */
 export interface LiveTurnLike {
@@ -71,6 +85,7 @@ export interface LiveTurnLike {
   stream: string;
   streamThinking: string;
   plan: AgentPlanItem[];
+  clarifications?: LiveClarification[];
 }
 
 export function isChartResult(result?: ToolResult): boolean {
@@ -93,6 +108,10 @@ export function turnFromBlocks(blocks: AgentMessageBlock[]): TurnView {
       // 不带 step 的是旧数据里整回合合并的那一坨，由 legacyThinking 走老渲染
       if (block.step === undefined) return;
       entries.push({ kind: 'thinking', key, text: block.text, step: block.step });
+      return;
+    }
+    if (block.type === 'clarification' && block.clarification) {
+      entries.push({ kind: 'clarify', key, clarification: block.clarification as Clarification, ...(block.answer ? { answer: block.answer as ClarificationAnswer } : {}) });
       return;
     }
     if (block.type !== 'tool_call' || !block.callId) return;
@@ -122,7 +141,7 @@ export function turnFromBlocks(blocks: AgentMessageBlock[]): TurnView {
       entries[i + 1] = a;
     }
   }
-  const stepped = entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking');
+  const stepped = entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking' || entry.kind === 'clarify');
   const plan = [...blocks].reverse().find((block) => block.type === 'plan')?.items;
   return {
     entries,
@@ -136,8 +155,16 @@ export function turnFromBlocks(blocks: AgentMessageBlock[]): TurnView {
 /** 正在跑的回合 → 时间线。正在生成、还没到步骤边界的部分接在最后。 */
 export function turnFromLive(live: LiveTurnLike): TurnView {
   const byId = new Map(live.tools.map((tool) => [tool.callId, tool]));
+  const clarifies = new Map((live.clarifications ?? []).map((item) => [item.id, item]));
   const entries: TurnEntry[] = [];
   live.timeline.forEach((item, index) => {
+    if (item.kind === 'clarify') {
+      const pending = clarifies.get(item.clarificationId);
+      if (!pending) return;
+      clarifies.delete(item.clarificationId);
+      entries.push({ kind: 'clarify', key: `clarify_${item.clarificationId}`, clarification: pending.clarification, ...(pending.answer ? { answer: pending.answer } : {}), live: true });
+      return;
+    }
     if (item.kind === 'tool') {
       const tool = byId.get(item.callId);
       if (!tool) return;
@@ -151,6 +178,11 @@ export function turnFromLive(live: LiveTurnLike): TurnView {
     // 计划不进时间线：计划卡单独渲染在时间线外面（它要一直看得见，不该跟着步骤滚走）
     entries.push({ kind: item.kind, key: `${item.kind}_${index}`, text: item.text, step: item.step });
   });
+  // 回合被中止时 clarification_resolved 可能永远不会来：卡片留在回合里而不是凭空消失，
+  // 否则用户看到的现象是「问了我一句然后什么都没发生」。
+  for (const pending of clarifies.values()) {
+    entries.push({ kind: 'clarify', key: `clarify_${pending.id}`, clarification: pending.clarification, ...(pending.answer ? { answer: pending.answer } : {}), live: true });
+  }
   if (live.streamThinking) entries.push({ kind: 'thinking', key: 'thinking_live', text: live.streamThinking });
   if (live.stream) entries.push({ kind: 'text', key: 'text_live', text: live.stream });
   const stepped = entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking');

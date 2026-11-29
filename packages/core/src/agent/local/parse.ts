@@ -10,6 +10,7 @@ import { NO_FORBIDDEN, forbiddenTableReason, isColumnForbidden, isTableForbidden
 import type { TimeGrain } from '../../commands/timeWindow';
 import { resolvePeriod } from '../../commands/timeWindow';
 import { columnLabel, foreignKeyColumnsOf, isNumericColumn, isTimeColumn, tableLabel } from '../suggest';
+import type { CaliberNote } from '../clarify';
 
 /**
  * 离线推理器的自然语言解析：把一句话拆成查询模型的槽位，再交给编译器。
@@ -42,6 +43,8 @@ export interface PlanOutcome {
   dropped?: string[];
   /** 用户点名的图种（热力/雷达/堆叠…）；没点名时不设，由上层按数据形态选。 */
   chart?: ChartKind;
+  /** 本轮真正落进 SQL 的已确认口径（docs/28 C2）：结论里要亮出来，否则数字无法复核。 */
+  calibers?: CaliberNote[];
 }
 
 export interface PlanInput {
@@ -70,6 +73,13 @@ export interface PlanInput {
   replay?: boolean;
   /** 结果列业务名的语言；缺省中文。 */
   locale?: 'zh' | 'en';
+  /**
+   * 人已确认的业务口径（docs/28 C2）。
+   *
+   * 离线推理器没有提示词可读，口径只能钉槽位：金额/时间口径钉列，状态口径钉取值。
+   * 钉不上（列在这张表不存在）就当没有——红线是不编列，宁可不钉也不能查一个不存在的列。
+   */
+  calibers?: CaliberNote[];
 }
 
 /** 候选表池：FROM 起点在前，JOIN 进来的表追加在后，选列时按这个顺序优先。 */
@@ -754,8 +764,27 @@ function columnForValue(pool: Pool, main: TableInfo): ColumnRef | undefined {
  * 取值过滤。对不上真实取值、且这一列还没探测过时返回一次有界探测——
  * profile_column 只取 top 5 + distinct 计数，代价是一条只读聚合，换来的是「已支付」不再被当成字面量。
  */
+/**
+ * 人已确认过取值的列（docs/28 C2）。
+ *
+ * 这些列上「对不上枚举的说法」不该再走字面量兜底：「有效订单」这种业务限定词
+ * 正是澄清卡要问的东西，人已经点过一遍了，再拼一条 status='有效' 会把口径挤掉，
+ * 还保证查空。本轮真说了枚举里的值（「只看已退款的」）照旧按本轮走。
+ */
+function caliberValueColumns(input: PlanInput, pool: Pool, main: TableInfo): Set<string> {
+  const keys = new Set<string>();
+  for (const note of input.calibers ?? []) {
+    if ((note.kind ?? 'metric') !== 'status' || !note.column || !note.values?.length) continue;
+    const table = (note.table ? pool.tables.find((item) => item.name.toLowerCase() === note.table!.toLowerCase()) : undefined) ?? main;
+    const column = groundedColumns(table, pool.grounding).find((item) => item.name.toLowerCase() === note.column!.toLowerCase());
+    if (column) keys.add(`${table.name.toLowerCase()}.${column.name.toLowerCase()}`);
+  }
+  return keys;
+}
+
 function valueFilters(question: string, pool: Pool, main: TableInfo, input: PlanInput, dropped: string[]): { filters: FilterSpec[]; probe?: PlanProbe; unresolved?: { ref: ColumnRef; raw: string; candidates: Array<string | number> } } {
   const filters: FilterSpec[] = [];
+  const caliberOwned = caliberValueColumns(input, pool, main);
   for (const slot of valueSlots(question, pool, main)) {
     const hint = slot.columnHint ? findColumn(slot.columnHint, pool, main) : undefined;
     // 说法本身更像某一列的名字时，不要把它当取值瞎凑条件。
@@ -786,6 +815,11 @@ function valueFilters(question: string, pool: Pool, main: TableInfo, input: Plan
       continue;
     }
     // 探测过仍对不上：猜一个保证查空（或查错）的条件比不查更糟，交回上层列出候选让用户挑。
+    // 已确认取值口径的列例外——「有效」到底含哪几个取值，人在这轮已经点过了。
+    if (caliberOwned.has(`${ref.table.toLowerCase()}.${ref.column.toLowerCase()}`)) {
+      dropped.push(`「${slot.raw}」按你确认的口径统计`);
+      continue;
+    }
     if (alreadyProbed) return { filters, unresolved: { ref, raw: slot.raw, candidates } };
     filters.push({ col: ref, op: 'eq', values: [slot.raw], source: slot.raw });
   }
@@ -821,6 +855,49 @@ function inheritFrom(focus: QuerySpec | undefined, main: TableInfo): QuerySpec |
  * 解析 + 编译。status 为 gap 时不执行任何查询，只把 gap 这句话问回去；
  * 为 probe 时需要上层先发一次有界只读探测，再带着取值重新规划。
  */
+/**
+ * 已确认口径 → 这张表上真正可用的列（docs/28 C2）。
+ *
+ * 两道门槛：口径类别要和对上（拿金额口径钉时间列会编译出「按金额分桶」这种看着合理其实无意义的 SQL），
+ * 且列必须在本轮候选池里真实存在。钉不上就返回 undefined 走原有启发式——
+ * 人确认的口径是「别猜」，不是「猜得更大」，编一条查不存在列的 SQL 比不钉更糟。
+ */
+function caliberPin(kind: 'metric' | 'time' | 'status', input: PlanInput, pool: Pool, main: TableInfo): { note: CaliberNote; ref: ColumnRef } | undefined {
+  for (const note of input.calibers ?? []) {
+    if ((note.kind ?? 'metric') !== kind) continue;
+    if (!note.column) continue;
+    const table = (note.table ? pool.tables.find((item) => item.name.toLowerCase() === note.table!.toLowerCase()) : undefined) ?? main;
+    const column = groundedColumns(table, pool.grounding).find((item) => item.name.toLowerCase() === note.column!.toLowerCase());
+    if (!column) continue;
+    if (kind === 'time' && !isTimeColumn(column)) continue;
+    if (kind === 'metric' && !isNumericColumn(column)) continue;
+    return { note, ref: { table: table.name, column: column.name } };
+  }
+  return undefined;
+}
+
+/**
+ * 状态类口径 → WHERE 条件。
+ *
+ * 取值来自澄清卡上人选的那一项（不是列名猜测），所以这里照抄即可。
+ * 同一列本轮已给了取值条件时不叠加——「只看已退款的」这类追问以本轮为准。
+ */
+function caliberValueFilter(input: PlanInput, pool: Pool, main: TableInfo, filters: FilterSpec[]): { note: CaliberNote; ref: ColumnRef } | undefined {
+  for (const note of input.calibers ?? []) {
+    if ((note.kind ?? 'metric') !== 'status') continue;
+    if (!note.column || !note.values?.length) continue;
+    const table = (note.table ? pool.tables.find((item) => item.name.toLowerCase() === note.table!.toLowerCase()) : undefined) ?? main;
+    const column = groundedColumns(table, pool.grounding).find((item) => item.name.toLowerCase() === note.column!.toLowerCase());
+    if (!column) continue;
+    const ref: ColumnRef = { table: table.name, column: column.name };
+    const key = `${ref.table.toLowerCase()}.${ref.column.toLowerCase()}`;
+    if (filters.some((filter) => `${filter.col.table.toLowerCase()}.${filter.col.column.toLowerCase()}` === key)) continue;
+    filters.push({ col: ref, op: 'in', values: note.values, source: `${note.term}=${note.label}` });
+    return { note, ref };
+  }
+  return undefined;
+}
+
 export function planQuery(input: PlanInput): PlanOutcome {
   const { question, engine, grounding } = input;
   const forbidden = input.forbidden ?? NO_FORBIDDEN;
@@ -863,8 +940,13 @@ export function planQuery(input: PlanInput): PlanOutcome {
   const period = resolvePeriod({ topic: question, now: input.now });
   const bucketGrain = grainPhrase(question);
   const windowed = period.source !== 'default';
+  /** 本轮真正落地的口径，结论与执行过程要亮出来（docs/28 C2 验收②「回答注明口径」）。 */
+  const usedCalibers: CaliberNote[] = [];
 
-  const time = bucketGrain || windowed || TREND_WORDS.test(question) ? timeRef(question, pool, main) : undefined;
+  const timeWanted = Boolean(bucketGrain) || windowed || TREND_WORDS.test(question);
+  const timePin = timeWanted ? caliberPin('time', input, pool, main) : undefined;
+  const time = timeWanted ? timePin?.ref ?? timeRef(question, pool, main) : undefined;
+  if (timePin && time && timePin.ref.column === time.column && timePin.ref.table === time.table) usedCalibers.push(timePin.note);
   if (windowed && time) {
     filters.push({ col: time, op: 'between', window: { from: period.current.from, to: period.current.to }, source: period.current.label });
   }
@@ -872,6 +954,14 @@ export function planQuery(input: PlanInput): PlanOutcome {
   const dimension = dimensionRef(question, pool, main, visible, dropped);
   if (dimension.gap) return { status: 'gap', gap: dimension.gap };
   const measure = measureOf(question, pool, main, dimension.ref, dropped);
+  // 人选过金额口径时钉掉它的列：启发式挑出来的那列（pickMeasure 的兜底）正是「猜」，
+  // 而人已点过一遍了。只钉真正读这一列的聚合——COUNT 钉列会变成 SUM，
+  // COUNT(DISTINCT) 钉列会把「去重数」算成「不同金额数」。
+  const measurePin = caliberPin('metric', input, pool, main);
+  if (measurePin && measure && ['sum', 'avg', 'min', 'max'].includes(measure.fn)) {
+    usedCalibers.push(measurePin.note);
+    measure.col = measurePin.ref;
+  }
 
   const values = valueFilters(question, pool, main, input, dropped);
   if (values.probe) return { status: 'probe', probe: values.probe };
@@ -884,6 +974,9 @@ export function planQuery(input: PlanInput): PlanOutcome {
     };
   }
   filters.push(...values.filters);
+  // 状态取值口径排在解析出的条件之后：本轮明说的「只看已退款的」覆盖会话里的旧口径。
+  const statusPin = caliberValueFilter(input, pool, main, filters);
+  if (statusPin) usedCalibers.push(statusPin.note);
 
   const range = measure?.col ? rangeFilter(question, measure.col) : undefined;
   if (range) filters.push(range);
@@ -997,6 +1090,7 @@ export function planQuery(input: PlanInput): PlanOutcome {
     axisLabel: axisRefs[0] ? refLabel(pool, axisRefs[0]) : undefined,
     measureLabel: spec.measures[0] ? valueLabel(spec.measures[0]) : undefined,
     dropped: dropped.length ? dropped : undefined,
+    ...(usedCalibers.length ? { calibers: usedCalibers } : {}),
     ...(chart ? { chart } : {}),
   };
 }
