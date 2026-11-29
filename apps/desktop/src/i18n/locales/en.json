@@ -4328,5 +4328,10 @@
   "本回合预计成本：按模型档案里的单价估算，实际账单以服务商为准。": "Turn cost estimated from the unit prices in the model profile; the provider invoice is authoritative.",
   "本回合": "Turn",
   "本会话": "Session",
-  "本回合 token 预算：已用 {0} / 预算 {1}；超出后 Agent 会在执行工具前暂停询问。": "Turn token budget: {0} used / {1} budget; once exceeded, the Agent pauses before its next tool call and asks."
+  "本回合 token 预算：已用 {0} / 预算 {1}；超出后 Agent 会在执行工具前暂停询问。": "Turn token budget: {0} used / {1} budget; once exceeded, the Agent pauses before its next tool call and asks.",
+  "最近使用": "Recent",
+  "数据流": "Data flow",
+  "设置项": "Settings",
+  "布局切换": "Layout",
+  "输入动作或对象名；↑↓ 选择，Enter 执行。": "Type an action or object name; ↑↓ to choose, Enter to run."
 }
