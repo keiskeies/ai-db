@@ -436,6 +436,28 @@ test('状态口径按人选的取值写 IN，本轮明说的取值优先', () =>
   assert.equal(override.calibers, undefined, '口径这轮没落地就不报，否则结论会念一句没发生的话');
 });
 
+test('词典召回的状态口径没有表名，也钉在本轮查的表上', () => {
+  // calibersFromGlossary 只知道列名、不知道表：口径是从问题里的词召回的，
+  // 表要跟着这一问走。若因此钉不上，新会话里召回的口径就只是句空话。
+  const recalled = caliber({ key: 'status:有效', kind: 'status', term: '有效', label: '有效（paid/shipped）', column: 'status', values: ['已支付', '已发货'], source: 'memory' });
+  const result = plan('统计各城市的有效订单金额', { tables: enumTables, calibers: [recalled] });
+  assert.equal(result.status, 'ready');
+  assert.match(result.compiled!.sql, /"orders"\."status" IN \('已支付', '已发货'\)/);
+  assert.equal(result.calibers![0].source, 'memory', '来源要留得住，回答才说得出「术语词典」');
+});
+
+test('已确认取值口径的列不再探库：「有效」算哪些值人已经答过了', () => {
+  // 没有口径时这句要先探一次取值（enumTables 的列注释里写了枚举，所以用未注释的 tables）。
+  // 召回了口径还探测，等于把上一句刚答过的问题又问一遍（还多花一次只读查询）。
+  const plain = plan('统计有效订单的金额合计', { tables });
+  assert.equal(plain.status, 'probe', '没口径时才该发这次探测');
+  const recalled = caliber({ key: 'status:有效', kind: 'status', term: '有效', label: '有效（已支付/已退款）', column: 'status', values: ['已支付', '已退款'], source: 'memory' });
+  const result = plan('统计有效订单的金额合计', { tables, calibers: [recalled] });
+  assert.equal(result.status, 'ready', JSON.stringify(result));
+  assert.match(result.compiled!.sql, /"status" IN \('已支付', '已退款'\)/);
+  assert.equal(result.compiled!.sql.includes("= '有效'"), false, '绝不把「有效」当字面量拼进 WHERE，那保证查空');
+});
+
 test('钉不上的口径一律作废：类别不符、列不存在都不编 SQL', () => {
   // 金额口径指着时间列：既不符 kind 也不是数值列。
   const wrongKind = plan('统计各城市的订单金额合计', { tables: twinTables, calibers: [caliber({ kind: 'metric', label: '支付时间', table: 'orders', column: 'paid_at' })] });

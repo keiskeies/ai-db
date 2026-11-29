@@ -1219,8 +1219,8 @@ function StepNodeView({
           return foldTools ? <ChartBlock key={entry.key} call={entry.call} onOpenEditor={onOpenEditor} /> : null;
         }
         if (entry.kind === 'clarify') {
-          // 旧数据外壳（fold='none'）把澄清卡统一放在正文后面，与图表同一条规则
-          if (!foldTools) return null;
+          // 有澄清卡的回合一定是分段的（见 agentTimeline 的 stepped），因此总是走 foldTools
+          // 这条：卡片要拿 onAnswer 才可点。fold='none' 那个外壳服务的是 C2 之前的旧数据。
           return (
             <ClarifyCard
               key={entry.key}
@@ -1295,9 +1295,6 @@ function TurnBody({
         {view.entries.filter((entry) => entry.kind === 'chart').map((entry) => (
           <ChartBlock key={entry.key} call={entry.call} onOpenEditor={onOpenEditor} />
         ))}
-        {view.entries.filter((entry) => entry.kind === 'clarify').map((entry) =>
-          entry.kind === 'clarify' ? <ClarifyCard key={entry.key} clarification={entry.clarification} {...(entry.answer ? { answer: entry.answer } : {})} /> : null,
-        )}
         {children}
       </>
     );

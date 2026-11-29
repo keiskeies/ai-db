@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   caliberFromAnswer,
+  calibersFromGlossary,
+  visibleColumns,
   type AgentRunInput,
+  type CaliberNote,
   type ColumnInfo,
   type ConnectionConfig,
   type DatabaseSchema,
@@ -136,13 +139,48 @@ test('词典候选必须写出物理列，否则登记了一条执行不了的�
   assert.equal(withColumn?.kind, 'glossary');
   assert.equal(withColumn?.title, '销量');
   assert.match(withColumn!.content, /orders\.paid_at/);
-  assert.deepEqual(withColumn?.tags, ['caliber']);
+  assert.deepEqual(withColumn?.tags, ['caliber', 'caliber-kind:time']);
 
   const freeText = caliberGlossaryCandidate({ key: 'metric:x', term: '净额', label: '按退款后净额算', kind: 'metric', source: 'turn' });
   assert.equal(freeText?.content, '「净额」按 按退款后净额算 统计。');
   assert.equal(freeText!.content.includes('orders'), false, '人没指表就不能凭空写出表名');
 
   assert.equal(caliberGlossaryCandidate({ key: 'k', term: '   ', label: 'x', source: 'turn' }), undefined, '没有术语就别登记');
+});
+
+test('登记 → 召回完整往返：状态口径的取值与类别都要读得回来', () => {
+  // 状态口径的执行依据是取值，不是列：新会话里召回的口径若丢了 values，
+  // planner 没法写 WHERE，却照旧在回答里亮「口径」——查出一张没过滤的全量表还盖了假背书。
+  const note: CaliberNote = {
+    key: 'status:orders.status', term: '有效', label: '有效（paid/shipped/delivered/completed）',
+    kind: 'status', table: 'orders', column: 'status', values: ['paid', 'shipped', 'delivered', 'completed'], source: 'turn',
+  };
+  const candidate = caliberGlossaryCandidate(note)!;
+  const memory = { id: 'g1', kind: 'glossary', title: candidate.title, content: candidate.content, synonyms: candidate.synonyms, tags: candidate.tags, scopeType: 'database', scopeKey: 'conn-1/shop', importance: 1, confidence: 1, createdAt: '', updatedAt: '' } as unknown as Memory;
+  const [recalled] = calibersFromGlossary('有效订单有多少', [memory], visibleColumns(orders, undefined));
+  assert.ok(recalled, '登记的口径必须能被下一句召回');
+  assert.equal(recalled.kind, 'status', '类别丢了就钉不进 WHERE');
+  assert.equal(recalled.column, 'status');
+  assert.deepEqual(recalled.values, ['paid', 'shipped', 'delivered', 'completed'], '取值是状态口径的全部内容，丢一个口径就变了');
+  assert.equal(recalled.source, 'memory');
+});
+
+test('手写的词典条目（无类别标签）按列与取值推断，推不出来按 metric', () => {
+  const status = { id: 'g1', kind: 'glossary', title: '有效', content: '有效订单：status IN (paid, shipped)', createdAt: '', updatedAt: '' } as unknown as Memory;
+  const [note] = calibersFromGlossary('有效订单有多少', [status], visibleColumns(orders, undefined));
+  assert.equal(note?.kind, 'status', '带取值的条目就是取值口径');
+  assert.deepEqual(note.values, ['paid', 'shipped']);
+  const plain = { id: 'g2', kind: 'glossary', title: '订单额', content: '按 pay_cents 统计', createdAt: '', updatedAt: '' } as unknown as Memory;
+  assert.equal(calibersFromGlossary('订单额多少', [plain], visibleColumns(orders, undefined))[0]?.kind, 'metric');
+});
+
+test('召回的状态口径压住新会话的澄清卡', async () => {
+  const note: CaliberNote = { key: 'status:orders.status', term: '有效', label: '有效（paid/shipped）', kind: 'status', table: 'orders', column: 'status', values: ['paid', 'shipped'], source: 'turn' };
+  const candidate = caliberGlossaryCandidate(note)!;
+  const glossary: Memory[] = [{ id: 'g1', kind: 'glossary', title: candidate.title, content: candidate.content, synonyms: candidate.synonyms, tags: candidate.tags, scopeType: 'database', scopeKey: 'conn-1/shop', importance: 1, confidence: 1, createdAt: '', updatedAt: '' } as unknown as Memory];
+  // 取值探查为空也要压住：召回的取值本身就是证据，再要求探库等于把已答过的问题换个门要一遍。
+  const card = await detect({ userText: '有效订单有多少', calls: [sqlCall('SELECT COUNT(*) FROM orders')], glossary, known: [], manager: fakeManager([], []), statusValues: new Map() });
+  assert.equal(card, undefined, '新会话召回即视为已定口径，不再问第二遍');
 });
 
 test('结构化工具没有 SQL，也按 args.table 找到落脚点', async () => {

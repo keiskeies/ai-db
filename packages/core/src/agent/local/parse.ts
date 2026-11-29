@@ -807,6 +807,12 @@ function valueFilters(question: string, pool: Pool, main: TableInfo, input: Plan
     // 重放只是给追问算焦点，发不出探测查询：对不上真实取值就放弃这个条件。
     // 少继承一个条件只是口径宽一点，硬猜字面量会查出一个看起来合理的空答案。
     if (input.replay) continue;
+    // 人已确认过这一列的取值口径：「有效」到底算哪几个值这轮不用再问了——既不探库，
+    // 也不拼 status='有效' 这种保证查空的字面量。取值条件由 caliberValueFilter 统一加。
+    if (caliberOwned.has(`${ref.table.toLowerCase()}.${ref.column.toLowerCase()}`)) {
+      dropped.push(`「${slot.raw}」按你确认的口径统计`);
+      continue;
+    }
     const column = columnOf(pool, ref);
     const mayProbe = !slot.like && !alreadyProbed && !input.probeDone && candidates.length < 2 && column && !isNumericColumn(column) && !isTimeColumn(column);
     if (mayProbe) return { filters, probe: { table: ref.table, column: ref.column, raw: slot.raw } };
@@ -815,11 +821,6 @@ function valueFilters(question: string, pool: Pool, main: TableInfo, input: Plan
       continue;
     }
     // 探测过仍对不上：猜一个保证查空（或查错）的条件比不查更糟，交回上层列出候选让用户挑。
-    // 已确认取值口径的列例外——「有效」到底含哪几个取值，人在这轮已经点过了。
-    if (caliberOwned.has(`${ref.table.toLowerCase()}.${ref.column.toLowerCase()}`)) {
-      dropped.push(`「${slot.raw}」按你确认的口径统计`);
-      continue;
-    }
     if (alreadyProbed) return { filters, unresolved: { ref, raw: slot.raw, candidates } };
     filters.push({ col: ref, op: 'eq', values: [slot.raw], source: slot.raw });
   }

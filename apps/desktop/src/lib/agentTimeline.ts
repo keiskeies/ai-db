@@ -185,7 +185,10 @@ export function turnFromLive(live: LiveTurnLike): TurnView {
   }
   if (live.streamThinking) entries.push({ kind: 'thinking', key: 'thinking_live', text: live.streamThinking });
   if (live.stream) entries.push({ kind: 'text', key: 'text_live', text: live.stream });
-  const stepped = entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking');
+  // 澄清卡也算「有分段」：模型一句话没说就直接要工具时，只有卡片是可点的这一格。
+  // 若这里不算它，回合会退回旧版外壳——卡片被挪到「执行过程」之后渲染，且拿不到
+  // onAnswer，用户看到一张点不动的卡而回合一直停在「等你选」。与 turnFromBlocks 同一条规则。
+  const stepped = entries.some((entry) => entry.kind === 'text' || entry.kind === 'thinking' || entry.kind === 'clarify');
   return {
     entries,
     ...(live.plan.length ? { plan: live.plan } : {}),

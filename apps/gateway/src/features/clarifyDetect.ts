@@ -1,5 +1,6 @@
 import {
   applyTableVisibility,
+  caliberWhere,
   calibersFromGlossary,
   detectAmbiguity,
   focusTablesForQuestion,
@@ -196,14 +197,14 @@ export async function detectTurnClarification(opts: TurnClarifyInput): Promise<C
 /**
  * 口径 → 术语词典条目（用户勾了「以后都按这个口径」）。
  *
- * content 里必须写出物理列名：离线推理器与召回路径都靠字面列名把术语落到列上，
- * 只写一段中文解释等于登记了一条没法执行的定义。
+ * 这段 content 是召回路径唯一能机器读回的东西，所以两件事必须写进去：
+ * 物理列（caliberWhere 的 `orders.paid_at IN ('paid', …)`，状态口径的取值也在里面），
+ * 以及 tags 里的类别标签。缺一样，新会话就只是「不再弹卡」——
+ * 状态口径丢取值会查出一张没过滤的全量表，还照旧在回答里亮「口径」，比不问更糟。
  */
 export function caliberGlossaryCandidate(note: CaliberNote): { kind: 'glossary'; title: string; content: string; synonyms: string[]; tags: string[] } | undefined {
   if (!note.term.trim()) return undefined;
-  const where = note.column ? `${note.table ? `${note.table}.` : ''}${note.column}` : '';
-  const content = where
-    ? `「${note.term}」按 ${note.label} 统计，取 ${where}。`
-    : `「${note.term}」按 ${note.label} 统计。`;
-  return { kind: 'glossary', title: note.term, content, synonyms: [], tags: ['caliber'] };
+  const where = caliberWhere(note);
+  const content = note.column ? `「${note.term}」按 ${note.label} 统计，取 ${where}。` : `「${note.term}」按 ${note.label} 统计。`;
+  return { kind: 'glossary', title: note.term, content, synonyms: [], tags: ['caliber', `caliber-kind:${note.kind ?? 'metric'}`] };
 }

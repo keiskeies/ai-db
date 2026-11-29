@@ -124,6 +124,14 @@ test('自由输入成为口径，取消不改任何口径', () => {
   assert.equal(caliberFromAnswer(c, { kind: 'choice', optionId: 'col:orders.nope', remember: false }, c.options), undefined);
 });
 
+test('状态口径的说法带取值，模型与词典条目才抄得出同一个 WHERE', () => {
+  const note: CaliberNote = { key: 'status:orders.status', term: '有效', label: '有效（含已支付）', kind: 'status', table: 'orders', column: 'status', values: ['paid', 'shipped'], source: 'turn' };
+  const text = caliberInstruction([note]);
+  assert.match(text, /orders\.status IN \('paid', 'shipped'\)/, text);
+  // 只说「有效」等于让模型再猜一遍：取值就是这条口径的全部内容。
+  assert.equal(text.includes('IN (\'paid\''), true);
+});
+
 test('词典口径能作为已定口径召回，来源标 memory', () => {
   const glossary: Memory[] = [{ id: 'g1', kind: 'glossary', title: '订单额', content: '按 pay_cents 统计支付金额', createdAt: '', updatedAt: '' } as Memory];
   const notes = calibersFromGlossary('今年订单额多少', glossary, columns);

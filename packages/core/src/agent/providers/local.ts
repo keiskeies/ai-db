@@ -4,6 +4,7 @@ import { engineMeta, isSqlEngine } from '../../engines';
 import { quoteIdent, quoteLiteral } from '../../sql/ident';
 import type { ColumnInfo, ConnectionConfig, DatabaseSchema, Engine, TableInfo } from '../../types';
 import { expandTerms } from '../context';
+import { caliberWhere } from '../clarify';
 import type { CaliberNote } from '../clarify';
 import { groundedColumns, groundedTables, hiddenTableMention, matchColumn, matchTable, numericColumns, pickDimension, pickMeasure, pickTimeColumn, rankTables } from '../local/schema';
 import type { GroundingOptions } from '../local/schema';
@@ -584,11 +585,8 @@ function planNotes(plan: PlanOutcome, lang: LocalLang): string {
 
 /** 口径说明里的一条：来源必须写实，词典召回的不能显示成「用户刚点的」。 */
 function caliberText(note: CaliberNote, lang: LocalLang): string {
-  const where = note.column
-    ? `${note.table ? `${note.table}.` : ''}${note.column}${note.values?.length ? ` IN (${note.values.map((value) => `'${value}'`).join(', ')})` : ''}`
-    : note.label;
   const from = note.source === 'memory' ? (lang === 'en' ? 'glossary' : '术语词典') : note.source === 'session' ? (lang === 'en' ? 'earlier in this session' : '本会话早前已确认') : lang === 'en' ? 'confirmed now' : '本轮由用户确认';
-  return `「${note.term}」= ${note.label}（${where}，${from}）`;
+  return `「${note.term}」= ${note.label}（${caliberWhere(note)}，${from}）`;
 }
 
 /**
@@ -660,6 +658,20 @@ function windowText(plan: PlanOutcome, lang: LocalLang): string {
  * 否则「先算总额再按城市拆分」的第二半句会比直接问同一句话给出不同的图。
  * 返回 undefined 表示这张图/这份统计缺一个可用的数值列，调用方该定点追问。
  */
+/**
+ * 规划出来的查询有没有一根可画的横轴。
+ *
+ * 纯标量聚合（「统计订单金额合计」→ `SUM(...) AS value ... LIMIT 1`）没有分组、没有时间轴，
+ * 只有一个数字。analyze_chart 需要 x≠y 两根轴才能画序列，把标量塞进去只会得到网关那句
+ * 「无法确定 x/y 列」。这类问题本该按普通查询走 run_sql，结论模板（planConclusion）
+ * 本来就会把单行数字摆出来——口径也照常跟着念。
+ */
+function planHasSeries(plan: PlanOutcome): boolean {
+  const spec = plan.spec;
+  if (!spec) return false;
+  return spec.groupBy.length > 0 || Boolean(spec.timeBucket) || Boolean(spec.detail?.length);
+}
+
 function planStepCall(input: {
   intent: LocalIntent;
   plan: PlanOutcome;
@@ -671,6 +683,10 @@ function planStepCall(input: {
 }): { tool: string; args: Record<string, unknown> } | undefined {
   const compiled = input.plan.compiled!;
   if (input.intent !== 'chart' && input.intent !== 'analyze') {
+    return { tool: 'run_sql', args: { connectionId: input.connectionId, database: input.database, sql: compiled.sql, maxRows: 200 } };
+  }
+  // 标量的 analyze（无分组、无时间轴）没有序列可画，退回普通查询。
+  if (input.intent === 'analyze' && !planHasSeries(input.plan)) {
     return { tool: 'run_sql', args: { connectionId: input.connectionId, database: input.database, sql: compiled.sql, maxRows: 200 } };
   }
   const yField = compiled.valueAliases[0];
@@ -740,6 +756,11 @@ function planStepAnswer(input: { intent: LocalIntent; plan: PlanOutcome; result:
     return `${t.chartAnswer(chart?.title ?? (lang === 'en' ? 'Chart' : '分析图'), lines, note)}${input.probeNote}${cal}\n\n\`\`\`sql\n${sql}\n\`\`\``;
   }
   if (intent === 'analyze') {
+    // 标量的 analyze 走 run_sql（planHasSeries 为假），结果是 {columns, rows} 而非 analyze_chart
+    // 的 {x, y, …}。这时按普通结论念单行数字 + 口径，别再去读不存在的统计字段。
+    if (!planHasSeries(plan)) {
+      return `${planConclusion(plan, input.result.data, lang)}${input.probeNote}${cal}\n\n\`\`\`sql\n${sql}\n\`\`\``;
+    }
     const d = input.result.data as {
       x: string; y: string; rowCount: number; sum: number; avg: number; min: number; max: number; argmin: string; argmax: string;
       topShare?: Array<{ label: string; value: number; share: number }>;
@@ -1727,16 +1748,16 @@ export class LocalProvider implements LlmProvider {
 
       const preamble = planPreamble(intent, plan, plan.spec!.table, plan.axisLabel, lang);
       const probeNote = plan.dropped?.length ? `\n\n> ${plan.dropped.join('；')}。` : '';
-      const toolName = intent === 'chart' ? 'render_chart' : intent === 'analyze' ? 'analyze_chart' : 'run_sql';
-      const action = getOutcome(outcomes, toolName);
-      if (action) {
-        // 结果已经在上下文里（图表卡或 Bridge 统计量），照旧念数字；缺数值列的图早就发不出调用，这里不会空转。
-        yield* finish(planStepAnswer({ intent, plan, result: action.result, probeNote, lang }));
-        return;
-      }
       const step = planStepCall({ intent, plan, prompt, connectionId, database, bundle: ctx.agentContext, titleTable: table });
       if (!step) {
         yield* finish(clarifier(intent, question, tables, grounding, lang));
+        return;
+      }
+      // 结果已经在上下文里时照旧念数字（图表卡 / Bridge 统计量 / 普通查询）。工具名以
+      // planStepCall 为准——标量 analyze 现在走 run_sql，按意图硬编码 analyze_chart 会认不出上一轮。
+      const action = getOutcome(outcomes, step.tool);
+      if (action) {
+        yield* finish(planStepAnswer({ intent, plan, result: action.result, probeNote, lang }));
         return;
       }
       yield* callTool(mkCall(step.tool, step.args), preamble);

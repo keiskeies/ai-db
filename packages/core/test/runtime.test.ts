@@ -892,6 +892,7 @@ test('澄清卡在工具执行之前弹出，选定口径后那步不执行、�
     },
     detectClarification: async () => (asked++ === 0 ? timeClarification : undefined),
     requestClarification: async () => ({ kind: 'choice', optionId: 'col:orders.paid_at', remember: false }),
+    requestApproval: async () => ({ decision: 'deny', scope: 'once' }),
     emit: (event) => events.push(event),
     generateId: () => 'clar_1',
   });
@@ -910,12 +911,13 @@ test('澄清卡在工具执行之前弹出，选定口径后那步不执行、�
   assert.ok(resolved && resolved.type === 'clarification_resolved' && resolved.answer.kind === 'choice');
   // 口径进了会话上下文，重写那一次模型必须看得见
   assert.equal(provider.requests.length, 3);
-  assert.match(provider.requests[1].context.caliberNotes?.[0]?.column ?? '', /paid_at/);
-  const injected = provider.requests[1].messages.find((m) => m.role === 'user' && m.content.startsWith('[系统] '));
+  const rewritten = provider.requests[1]?.context?.caliberNotes?.[0]?.column ?? '';
+  assert.match(rewritten, /paid_at/);
+  const injected = provider.requests[1]?.messages.find((m) => m.role === 'user' && m.content.startsWith('[系统] '));
   assert.ok(injected, '要有一条 [系统] 口径提示，且不能顶掉用户原话');
   assert.match(injected.content, /paid_at/);
-  assert.ok(provider.requests[1].messages.some((m) => m.role === 'user' && m.content === baseInput.userText));
-  assert.equal(context.caliberNotes?.length, 1, '同一口径只能记一条：重复 push 会让提示词念两遍');
+  assert.ok(provider.requests[1]?.messages.some((m) => m.role === 'user' && m.content === baseInput.userText));
+  assert.equal((context.caliberNotes as unknown[] | undefined)?.length, 1, '同一口径只能记一条：重复 push 会让提示词念两遍');
 });
 
 test('取消澄清不改任何口径，按模型原意照常执行', async () => {
@@ -935,6 +937,7 @@ test('取消澄清不改任何口径，按模型原意照常执行', async () =>
     },
     detectClarification: async () => timeClarification,
     requestClarification: async () => ({ kind: 'cancel' }),
+    requestApproval: async () => ({ decision: 'deny', scope: 'once' }),
     emit: (event) => events.push(event),
     generateId: () => 'clar_2',
   });
@@ -961,6 +964,7 @@ test('同一个 key 一个回合只问一次，取消后不再追问', async () 
       return timeClarification;
     },
     requestClarification: async () => ({ kind: 'cancel' }),
+    requestApproval: async () => ({ decision: 'deny', scope: 'once' }),
     emit: () => {},
     generateId: () => 'clar_3',
   });
@@ -983,6 +987,7 @@ test('宿主没有澄清能力时行为与改造前一致', async () => {
       return result();
     },
     emit: (event) => events.push(event),
+    requestApproval: async () => ({ decision: 'deny', scope: 'once' }),
     generateId: () => 'x',
   });
   const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
@@ -1008,6 +1013,7 @@ test('等答复失败时按原意继续，不卡住回合', async () => {
     requestClarification: async () => {
       throw new Error('客户端断了');
     },
+    requestApproval: async () => ({ decision: 'deny', scope: 'once' }),
     emit: () => {},
     generateId: () => 'clar_4',
   });

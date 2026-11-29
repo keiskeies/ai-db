@@ -404,8 +404,9 @@ export function caliberFromAnswer(
  * 口径说明里的一条：`「订单额」= 支付金额（orders.pay_cents）`。
  * 状态类口径没有单一列可钉，能说的是它选了哪几个取值——把取值写出来，
  * 云端模型才会照抄这几个值写 WHERE，而不是又按「有效」自己发挥一遍。
+ * 记进术语词典时也用它：这段要能被 calibersFromGlossary 机器读回列与取值。
  */
-function caliberWhere(note: CaliberNote): string {
+export function caliberWhere(note: CaliberNote): string {
   if (note.column) return `${note.table ? `${note.table}.` : ''}${note.column}${note.values?.length ? ` IN (${note.values.map((value) => `'${value}'`).join(', ')})` : ''}`;
   return note.label;
 }
@@ -413,10 +414,7 @@ function caliberWhere(note: CaliberNote): string {
 /** 给云端模型的口径说明；离线推理器走 caliberNotes 与术语展开，不读这段文案。 */
 export function caliberInstruction(notes: CaliberNote[]): string {
   if (!notes.length) return '';
-  const lines = notes.map((note) => {
-    const where = note.column ? `${note.table ? `${note.table}.` : ''}${note.column}` : note.label;
-    return `「${note.term}」= ${note.label}（${where}）`;
-  });
+  const lines = notes.map((note) => `「${note.term}」= ${note.label}（${caliberWhere(note)}）`);
   return `口径已确认：${lines.join('；')}。SQL 与回答必须使用该口径，并在回答里注明「口径：${notes[notes.length - 1].label}」。`;
 }
 
@@ -428,13 +426,13 @@ export function caliberInstruction(notes: CaliberNote[]): string {
  * 把它们当成「已定口径」会把该问的问题静默猜掉。
  */
 export function calibersFromGlossary(question: string, glossary: Memory[], columns: ColumnInfo[]): CaliberNote[] {
-  const byTerm = new Map<string, Array<{ memory: Memory; column: ColumnInfo | undefined }>>();
+  const byTerm = new Map<string, Array<{ memory: Memory; column: ColumnInfo | undefined; values: string[] }>>();
   for (const memory of glossary) {
     const terms = [memory.title, ...(memory.synonyms ?? [])].map((term) => term.trim()).filter(Boolean);
     const hit = terms.filter((term) => term.length >= 2 && question.includes(term)).sort((a, b) => b.length - a.length)[0];
     if (!hit) continue;
     const list = byTerm.get(hit) ?? [];
-    list.push({ memory, column: columnInText(memory.content, columns) });
+    list.push({ memory, column: columnInText(memory.content, columns), values: valuesInText(memory.content) });
     byTerm.set(hit, list);
   }
   const out: CaliberNote[] = [];
@@ -444,7 +442,49 @@ export function calibersFromGlossary(question: string, glossary: Memory[], colum
     const distinct = new Set(resolved.map((entry) => `${entry.column!.name}`));
     if (distinct.size > 1) continue;
     const column = resolved[0].column!;
-    out.push({ key: `metric:${term}`, kind: 'metric', term, label: columnLabel(column), table: undefined, column: column.name, source: 'memory' });
+    const values = resolved.flatMap((entry) => entry.values);
+    const kind = caliberKind(resolved[0].memory, column, values);
+    out.push({
+      key: `${kind}:${term}`,
+      kind,
+      term,
+      label: columnLabel(column),
+      table: undefined,
+      column: column.name,
+      ...(values.length ? { values } : {}),
+      source: 'memory',
+    });
   }
   return out;
+}
+
+/** 口径记进术语词典时写下的类别标签（kind 在词典里唯一机器可读的落点）。 */
+const CALIBER_KIND_TAG = 'caliber-kind:';
+
+/**
+ * 词典条目 → 口径类别。
+ *
+ * 首选写入口径时打的标签；手写的术语条目没标签，只能按列与取值推断——
+ * 推错的代价是钉错槽位，所以拿不准时按 metric（钉数值列，planner 只接受数值列）。
+ */
+function caliberKind(memory: Memory, column: ColumnInfo, values: string[]): CaliberNote['kind'] {
+  const tagged = (memory.tags ?? []).find((tag) => tag.startsWith(CALIBER_KIND_TAG))?.slice(CALIBER_KIND_TAG.length);
+  if (tagged === 'status' || tagged === 'time' || tagged === 'metric') return tagged;
+  if (values.length) return 'status';
+  if (TIME_COLUMN.test(lower(column.name)) && /(date|time|timestamp)/i.test(column.type)) return 'time';
+  if (/^(status|state)$/.test(lower(column.name)) || /(status|state)$/.test(lower(column.name))) return 'status';
+  return 'metric';
+}
+
+/** `status IN ('paid', 'shipped')` → 那批取值；手写条目没有 IN 写法时为空。 */
+const GLOSSARY_VALUES_MAX = 24;
+
+function valuesInText(text: string): string[] {
+  const match = /\bin\s*\(([^)]*)\)/i.exec(text);
+  if (!match) return [];
+  return (match[1] ?? '')
+    .split(',')
+    .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean)
+    .slice(0, GLOSSARY_VALUES_MAX);
 }

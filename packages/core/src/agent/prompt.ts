@@ -1,6 +1,6 @@
 import type { AgentContextData, ProviderMessage, ProviderRequest } from './types';
 import type { CaliberNote } from './clarify';
-import { caliberInstruction } from './clarify';
+import { caliberInstruction, caliberWhere } from './clarify';
 import type { AgentContextBundle, ColumnInfo, ConnectionConfig, DatabaseSchema, Memory, PermissionMode, TableInfo } from '../types';
 import { isAgentContextActive } from '../types';
 import { engineMeta } from '../engines';
@@ -508,9 +508,8 @@ export function formatSqlExamples(memories: Memory[] | undefined): string {
 export function formatCalibers(notes: CaliberNote[] | undefined): string {
   if (!notes?.length) return '';
   const lines = notes.map((note) => {
-    const where = note.column ? `${note.table ? `${note.table}.` : ''}${note.column}` : note.label;
     const from = note.source === 'memory' ? '（来自术语词典）' : note.source === 'session' ? '（本会话早前已确认）' : '（本轮由用户确认）';
-    return `- 「${note.term}」= ${note.label}（${where}）${from}`;
+    return `- 「${note.term}」= ${note.label}（${caliberWhere(note)}）${from}`;
   });
   return `## Confirmed calibers (user-confirmed — authoritative)\n${lines.join('\n')}\n${caliberInstruction(notes)}`;
 }

@@ -75,6 +75,21 @@ test('live 回合：卡片挂在时间线原位并标记 live（才可点）', (
   assert.equal(entry.answer, undefined, '没答之前没有答案，不能显示成已选');
 });
 
+test('模型一句正文没说就要工具：只有澄清卡的 live 回合也是分段的，卡片才可点', () => {
+  // 这是「点了没反应」的根因场景：没有 step_text/step_thinking 时 stepped=false，
+  // 回合退回旧版外壳，卡片被挪到「执行过程」之后且不接 onAnswer ——
+  // 回合一直停在「等你选」，而界面上那张卡谁都点不动。
+  const view = turnFromLive(
+    live({
+      timeline: [{ kind: 'clarify', clarificationId: 'clar_1' }],
+      clarifications: [{ id: 'clar_1', clarification: card() }],
+    }),
+  );
+  assert.equal(view.stepped, true, '只有澄清卡的 live 回合也算分段，不能退回旧版分堆渲染');
+  assert.deepEqual(kinds(view), ['clarify']);
+  assert.equal((view.entries[0] as { live?: boolean }).live, true, '标记 live 才会拿到 onAnswer');
+});
+
 test('回合中止后 resolved 没来：卡片留在原地而不是消失', () => {
   // 中止清扫会把服务端的 pending 直接按 cancel 结算，但 SSE 也可能已经断了。
   // 无论哪种，界面上都不能出现「问了我一句然后什么都没发生」。

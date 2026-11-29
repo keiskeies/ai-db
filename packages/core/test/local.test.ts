@@ -826,6 +826,31 @@ test('离线时间口径落在人选的时间列上，术语词典口径写明�
   assert.match(textOf(final), /「近 3 个月」= 支付时间（orders\.paid_at，术语词典）/);
 });
 
+test('新会话从词典召回的取值口径直接进 SQL，并在结论里写明来自词典', async () => {
+  // 这是 docs/28 C2 验收④的执行侧：召回不止要压住澄清卡，SQL 必须真的按召回的取值过滤，
+  // 否则回答里的「口径」只是给一张没过滤的全量表盖了个假背书。
+  const provider = new LocalProvider();
+  const note = { key: 'status:有效', kind: 'status' as const, term: '有效', label: '有效（已支付/已退款）', column: 'status', values: ['已支付', '已退款'], source: 'memory' as const };
+  const context: AgentContextData = { ...richContext, caliberNotes: [note] };
+  const first = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: '统计有效订单的金额合计' }], tools: [], context }));
+  const call = first.find((e) => e.type === 'tool_call');
+  assert.ok(call && call.type === 'tool_call');
+  if (call?.type !== 'tool_call') return;
+  assert.notEqual(call.call.name, 'profile_column', '召回即视为已答，不该再探一次取值');
+  assert.match(String(call.call.args.sql), /"status" IN \('已支付', '已退款'\)/, String(call.call.args.sql));
+
+  const final = await collect(provider.stream({
+    system: '',
+    messages: [
+      { role: 'user', content: '统计有效订单的金额合计' },
+      toolMessage(String(call.call.name), { value: 123400 }, 'c1'),
+    ],
+    tools: [],
+    context,
+  }));
+  assert.match(textOf(final), /口径：.*「有效」= 有效（已支付\/已退款）（status IN \('已支付', '已退款'\)，术语词典）/, textOf(final));
+});
+
 test('口径与这轮查的表对不上时，回答不提口径', async () => {
   const provider = new LocalProvider();
   const note = { key: 'metric:结算额', kind: 'metric' as const, term: '结算额', label: '结算金额', table: 'ledger', column: 'settled_cents', source: 'session' as const };

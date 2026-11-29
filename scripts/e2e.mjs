@@ -2790,6 +2790,136 @@ check(
 );
 await page.fill('[data-testid="agent-input"]', '');
 
+// ---------------- C2 口径澄清：先问再执行；口径进术语词典后新会话召回（docs/30 §6） ----------------
+// 示例库造不出确定性的「有效」卡（种子 status 的宽/窄口径取值重合，候选塌成一个），
+// 所以造一个专用 SQLite 库：取值同时落在「有效」规则两侧——
+// 宽口径 paid/shipped/delivered/completed，窄口径 delivered/completed，
+// 其余 pending/refunded/cancelled——宽窄两个候选都出得来，卡才稳定弹。
+// 表名刻意叫 ship_orders：「订单」不会落到示例库的 orders 上。
+{
+  const c2File = join(home, `caliber-${Date.now().toString(36)}.sqlite`);
+  writeFileSync(c2File, Buffer.alloc(0));
+  const c2Conn = await api('/connections', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'C2 Caliber DB', engine: 'sqlite', database: c2File, groupName: 'C2', color: 'purple', environment: 'dev', readonly: false }),
+  });
+  if (c2Conn.status !== 201) throw new Error(`caliber fixture connection failed: ${JSON.stringify(c2Conn.body)}`);
+  const c2Id = c2Conn.body.connection.id;
+  for (const sql of [
+    'CREATE TABLE ship_orders (id INTEGER PRIMARY KEY, status TEXT, amount_cents INTEGER, created_at TEXT)',
+    // 宽口径四个取值行数严格递减（paid 4 > shipped 3 > delivered 2 > completed 1），
+    // 探查按 COUNT(*) DESC 排，保证 IN (…) 取值顺序确定，断言才不会随平票抖动；
+    // 其余取值（pending/refunded/cancelled）行数任意，会被「有效」规则滤掉。
+    "INSERT INTO ship_orders (id, status, amount_cents, created_at) VALUES (1,'paid',1000,'2026-01-05'),(2,'paid',1100,'2026-01-05'),(3,'paid',1200,'2026-01-05'),(4,'paid',1300,'2026-01-05'),(5,'shipped',2000,'2026-01-06'),(6,'shipped',2100,'2026-01-06'),(7,'shipped',2200,'2026-01-06'),(8,'delivered',3000,'2026-01-07'),(9,'delivered',3100,'2026-01-07'),(10,'completed',4000,'2026-01-08'),(11,'pending',500,'2026-01-09'),(12,'pending',510,'2026-01-09'),(13,'pending',520,'2026-01-09'),(14,'pending',530,'2026-01-09'),(15,'pending',540,'2026-01-09'),(16,'refunded',600,'2026-01-10'),(17,'refunded',610,'2026-01-10'),(18,'cancelled',700,'2026-01-11')",
+  ]) {
+    const r = await api('/query', { method: 'POST', body: JSON.stringify({ connectionId: c2Id, sql }) });
+    if (r.status !== 200) throw new Error(`caliber fixture seed failed: ${JSON.stringify(r.body)}`);
+  }
+
+  // 激活专用库：agent 作用域（activeConnectionId + agentDatabase）跟着走。
+  // 单库文件连接不渲染库下拉，等侧栏把表列出来（结构内省完成）再开新会话，
+  // 保证会话作用域落在这个库上而不是空串。
+  const c2Row = page.locator('.conn-row', { hasText: 'C2 Caliber DB' });
+  await c2Row.waitFor({ timeout: 15000 });
+  const isC2Active = async () =>
+    page
+      .waitForFunction(
+        () => {
+          const el = document.querySelector('.conn-row.active');
+          return el ? (el.textContent ?? '').includes('C2 Caliber DB') : false;
+        },
+        null,
+        { timeout: 3000 },
+      )
+      .then(() => true, () => false);
+  if (!(await isC2Active())) {
+    await c2Row.click();
+    await isC2Active();
+  }
+  // REST 建的连接首页可能停在「选择库/还没有表」，不会渲染出表行；但 Agent 回合是
+  // 服务端独立内省（schemaForTurn），不依赖桌面缓存。回合库作用域由网关回退到连接记录
+  // 里的 database（文件路径），会话与召回都按它落，因此只要 activeConnectionId 到本连接即可。
+  await page.click('[data-testid="agent-new-session"]');
+
+  // ① 含歧义的「有效订单」先出澄清卡，卡挂着时一条 SQL 都没跑（0 张工具卡）。
+  await page.fill('[data-testid="agent-input"]', '统计有效订单的金额合计');
+  await page.click('[data-testid="agent-send"]');
+  await page.waitForSelector('[data-testid="clarify-card"][data-kind="status"]', { timeout: 60000 });
+  const c2OptionIds = await page.$$eval('[data-testid^="clarify-option-"]', (els) => els.map((el) => el.getAttribute('data-testid')));
+  check(
+    'C2 澄清卡给出宽/窄两个「有效」取值候选',
+    c2OptionIds.includes('clarify-option-status:ship_orders.status.有效') && c2OptionIds.includes('clarify-option-status:ship_orders.status.有效:strict'),
+    c2OptionIds.join(' / '),
+  );
+  const c2CardsWhilePending = await page.locator('[data-testid="tool-card"]').count();
+  check('C2 ① 澄清卡挂着时没有任何工具卡（停在执行之前）', c2CardsWhilePending === 0, `${c2CardsWhilePending} tool cards`);
+  await page.screenshot({ path: join(shots, 'desktop-clarify.png') });
+
+  // ② 选「有效」并记进词典：猜着写的 SQL 不执行，带口径重算，回答注明口径。
+  await page.locator('[data-testid="clarify-remember"]').check();
+  await page.locator('[data-testid="clarify-option-status:ship_orders.status.有效"]').click();
+  const c2ChosenEl = page.locator('[data-testid="clarify-chosen"]').first();
+  const c2Chosen = ((await c2ChosenEl.waitFor({ timeout: 10000 }).then(() => c2ChosenEl.innerText()).catch(() => '')) ?? '').trim();
+  check('C2 选完口径的卡片写明口径与来源', c2Chosen.includes('口径') && c2Chosen.includes('来自术语词典'), c2Chosen);
+  await page.waitForSelector('.answer-actions', { timeout: 60000 });
+  await page.waitForFunction(() => document.querySelector('[data-testid="agent-send"]'), null, { timeout: 60000 });
+  const c2Answer1 = ((await page.locator('.msg-assistant .content').last().innerText()) ?? '').replace(/\s+/g, ' ');
+  check(
+    'C2 ② 回答注明口径，且 SQL 用了所选取值',
+    c2Answer1.includes('口径') && c2Answer1.includes("IN ('paid', 'shipped', 'delivered', 'completed')"),
+    c2Answer1.slice(0, 100),
+  );
+
+  // ④ 口径写进了术语词典（本库作用域）：来源只记会话 id，不记消息内容（红线）。
+  const c2Memory = await api('/agent/memories?q=' + encodeURIComponent('有效') + '&kind=glossary');
+  const c2Entry = (c2Memory.body?.memories ?? []).find((m) => m.title === '有效' && m.scopeType === 'database');
+  check('C2 ④ 口径进了术语词典且作用域是本库', Boolean(c2Entry) && String(c2Entry.scopeKey ?? '').startsWith(`${c2Id}/`), c2Entry ? `${c2Entry.scopeType}:${c2Entry.scopeKey}` : 'no entry');
+  check('C2 红线：词典来源只记会话，不采消息内容', Boolean(c2Entry?.sourceSession) && !c2Entry?.sourceMessage, `sourceSession=${c2Entry?.sourceSession ? 'set' : 'missing'} sourceMessage=${c2Entry?.sourceMessage ?? 'empty'}`);
+
+  // 新会话再问同一词：词典召回顶上来，不再弹卡，回答标「术语词典」。
+  await page.click('[data-testid="agent-new-session"]');
+  await page.fill('[data-testid="agent-input"]', '统计有效订单的金额合计');
+  await page.click('[data-testid="agent-send"]');
+  await page.waitForSelector('.answer-actions', { timeout: 60000 });
+  await page.waitForFunction(() => document.querySelector('[data-testid="agent-send"]'), null, { timeout: 60000 });
+  const c2CardsAfterRecall = await page.locator('[data-testid="clarify-card"]').count();
+  check('C2 ④ 新会话不再弹口径卡', c2CardsAfterRecall === 0, `${c2CardsAfterRecall} cards`);
+  const c2Answer2 = ((await page.locator('.msg-assistant .content').last().innerText()) ?? '').replace(/\s+/g, ' ');
+  check(
+    'C2 ④ 召回后回答注明口径来源为术语词典，SQL 仍带取值',
+    c2Answer2.includes('术语词典') && c2Answer2.includes("IN ('paid', 'shipped', 'delivered', 'completed')"),
+    c2Answer2.slice(0, 100),
+  );
+
+  // ③ 取消不是失败：开个全新会话（没有词典召回、没有会话口径），换个限定词再弹一次卡，
+  // 点「不选」照模型原意执行、卡片写明未选定。单独会话是为了排除 ④ 召回把 有效
+  // 口径带进这一回合，干扰 成交 的判定。
+  await page.click('[data-testid="agent-new-session"]');
+  await page.fill('[data-testid="agent-input"]', '统计成交订单的金额合计');
+  await page.click('[data-testid="agent-send"]');
+  await page.waitForSelector('[data-testid="clarify-card"][data-kind="status"]', { timeout: 60000 });
+  await page.locator('[data-testid="clarify-cancel"]').click();
+  await page.waitForSelector('.answer-actions', { timeout: 60000 });
+  await page.waitForFunction(() => document.querySelector('[data-testid="agent-send"]'), null, { timeout: 60000 });
+  const c2MutedEl = page.locator('[data-testid="clarify-chosen"].muted').first();
+  const c2Muted = ((await c2MutedEl.waitFor({ timeout: 10000 }).then(() => c2MutedEl.innerText()).catch(() => '')) ?? '').trim();
+  const c2Answer3 = ((await page.locator('.msg-assistant .content').last().innerText()) ?? '').replace(/\s+/g, ' ');
+  check('C2 ③ 取消口径卡写明「未选定」而非假装选了', c2Muted.includes('未选定口径'), c2Muted);
+  check('C2 ③ 取消后照模型原意执行，回答不标口径', c2Answer3.length > 0 && !c2Answer3.includes('口径：'), c2Answer3.slice(0, 80));
+
+  // 清理：删专用库、词典条目与临时文件，回到示例库的空会话，后面的用例才有确定作用域。
+  if (c2Entry?.id) await api(`/agent/memories/${c2Entry.id}`, { method: 'DELETE' }).catch(() => {});
+  await api(`/connections/${c2Id}`, { method: 'DELETE' }).catch(() => {});
+  try {
+    unlinkSync(c2File);
+  } catch {
+    /* ignore */
+  }
+  await activateDemoConnection(page);
+  await page.click('[data-testid="agent-new-session"]');
+  await page.fill('[data-testid="agent-input"]', '');
+}
+
 await page.fill('[data-testid="agent-input"]', '创建表 e2e_tasks，包含 id 自增主键, title 文本');
 await page.click('[data-testid="agent-send"]');
 await page.waitForSelector('[data-testid="approval-allow-once"]', { timeout: 25000 });
