@@ -707,6 +707,9 @@ export function Sidebar() {
                     <button
                       className="icon-btn"
                       style={{ width: 20, height: 20 }}
+                      title={tr("更多操作")}
+                      aria-label={`${tr("更多操作")}: ${conn.name}`}
+                      data-testid={`connection-menu-${conn.id}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         openMenu(e, connectionMenuItems(conn));

@@ -42,16 +42,43 @@ export function Modal({
 }) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const panelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const focusable = () =>
+      panelRef.current?.querySelectorAll<HTMLElement>(
+        'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
+      ) ?? [];
+    // 打开时把焦点放进弹窗：优先第一个可聚焦控件，兜底面板本身
+    const items = focusable();
+    (items[0] ?? panelRef.current)?.focus();
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') onCloseRef.current();
+      // Tab 焦点陷阱：在弹窗内可聚焦控件间循环，避免焦点漏到背景
+      if (event.key === 'Tab') {
+        const list = focusable();
+        if (!list.length) return;
+        const first = list[0];
+        const last = list[list.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      previous?.focus?.();
+    };
   }, []);
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal ${wide ? 'wide' : ''} ${className}`} role="dialog" aria-modal="true" data-testid={testId}>
+      <div ref={panelRef} tabIndex={-1} className={`modal ${wide ? 'wide' : ''} ${className}`} role="dialog" aria-modal="true" data-testid={testId}>
         <div className="modal-head">
           <h2>
             {icon}

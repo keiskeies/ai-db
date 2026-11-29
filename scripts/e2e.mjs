@@ -627,6 +627,77 @@ check('A1 首页次级动作降级为文字链（≤4 个）', homeLinkCount >= 
 // 首页时右栏 AI 面板不应再重复渲染「猜你想问」，避免两套入口打架
 check('A1 首页时右栏不重复渲染建议', (await page.locator('[data-testid="agent-suggestions"]').count()) === 0);
 
+// ---------------- B6 可访问性：四个核心页做一次等价扫描（axe-core 未引入，用内联规则核对同类项） ----------------
+// 放在 A1 之后：此时首页/连接树/Agent 面板都是确定态，不会被后面仪表盘 AI 生成的偶发挂起挡住。
+// 检查三类严重项：缺 alt 的图片、缺可访问名的交互控件、正文文本对比度 < 4.5:1。
+const auditA11y = async (label) => {
+  const result = await page.evaluate(() => {
+    const parse = (v) => { const m = /rgba?\(([^)]+)\)/.exec(v); if (!m) return null; const [r, g, b, a = '1'] = m[1].split(',').map((s) => Number(s.trim())); return { r, g, b, a: Number(a) }; };
+    const lum = ({ r, g, b }) => { const f = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+    const ratio = (a, b) => { const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x); return (l1 + 0.05) / (l2 + 0.05); };
+    const effBg = (el) => { let node = el; while (node && node !== document.documentElement) { const bg = parse(getComputedStyle(node).backgroundColor); if (bg && bg.a > 0.5) return bg; node = node.parentElement; } return null; };
+    const visible = (el) => { const s = getComputedStyle(el); const r = el.getBoundingClientRect(); return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) >= 0.5 && r.width > 1 && r.height > 1; };
+    function accessibleNameOf(el) {
+      return el.getAttribute('aria-label')?.trim() || el.getAttribute('title')?.trim() || (el.textContent ?? '').replace(/\s+/g, ' ').trim() || el.getAttribute('placeholder')?.trim() || null;
+    }
+    const locatorOf = (el) => el.getAttribute('data-testid') || el.getAttribute('id') || el.closest('[data-testid]')?.getAttribute('data-testid');
+    const imgIssues = [];
+    for (const img of document.querySelectorAll('img')) {
+      if (!visible(img)) continue;
+      if (!img.hasAttribute('alt')) imgIssues.push(`<img ${img.className || locatorOf(img)} 缺 alt`);
+    }
+    const controlIssues = [];
+    for (const el of document.querySelectorAll('button,a[href],input,select,textarea,[role="button"],[role="switch"]')) {
+      if (!visible(el)) continue;
+      const role = el.getAttribute('role') ?? el.tagName.toLowerCase();
+      // 纯装饰/隐藏语义的跳过；带文本或 label/title/aria-label 的都算有可访问名
+      if (el.type === 'hidden') continue;
+      if (!accessibleNameOf(el)) controlIssues.push(`<${role} ${el.getAttribute('type') ?? ''} testid=${locatorOf(el)} 缺可访问名`);
+    }
+    const contrastIssues = [];
+    for (const el of document.querySelectorAll('body *')) {
+      if (!el.childNodes.length) continue;
+      const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1);
+      if (!hasText || !visible(el)) continue;
+      const style = getComputedStyle(el);
+      const size = parseFloat(style.fontSize);
+      const fg = parse(style.color);
+      if (!fg || fg.a < 0.5) continue;
+      const bg = effBg(el);
+      if (!bg) continue;
+      // 大字号（≥18.66px 常规 / 14px 粗体）放宽到 3:1，正文按 4.5:1
+      const isLarge = size >= 18.66 || (size >= 14 && Number(style.fontWeight) >= 700);
+      const r = ratio(fg, bg);
+      if ((isLarge ? r < 3 : r < 4.5)) contrastIssues.push(`"${el.textContent.trim().slice(0, 18)}" ${r.toFixed(2)}:${size}px`);
+      if (contrastIssues.length > 20) break;
+    }
+    return { imgIssues, controlIssues, contrastIssues: contrastIssues.slice(0, 20) };
+  });
+  const problems = [...result.imgIssues, ...result.controlIssues, ...result.contrastIssues];
+  check(`B6 ${label} 无可访问性严重项（图片/控件名/对比度）`, problems.length === 0, problems.slice(0, 6).join(' | '));
+};
+
+// 欢迎页
+await auditA11y('welcome');
+// 数据页
+await openDemoTable(page);
+await page.waitForSelector('[data-testid="data-grid"] tbody tr', { timeout: 20000 });
+await page.waitForTimeout(500);
+await auditA11y('data');
+// 查询页
+await page.click('[data-testid="ribbon-new-query"]');
+await page.waitForSelector('[data-testid="query-run"]', { timeout: 10000 });
+await auditA11y('query');
+// Agent 面板：默认是开着的，agent-toggle 会把它关掉，所以只在不可见时才点开。
+if (!(await page.locator('[data-testid="agent-input"]').isVisible().catch(() => false))) {
+  await page.click('[data-testid="agent-toggle"]');
+}
+await page.waitForSelector('[data-testid="agent-input"]', { state: 'visible', timeout: 10000 });
+await auditA11y('agent');
+// B6 扫描过程中开了数据/查询标签页，切回欢迎页，避免影响后面依赖首页的用例。
+await page.locator('[data-testid="tab-welcome"]').click();
+await page.waitForSelector('[data-testid="home-ask-input"]', { timeout: 10000 });
+
 // 换一换（首页）：与助手面板同一套排除协议，刷新后必须看到新的一批
 await page.waitForSelector('.home-suggest-list .home-suggest-prompt', { timeout: 15000 });
 const homeSuggestBefore = await page.$$eval('.home-suggest-list .home-suggest-prompt', (els) => els.map((el) => (el.textContent ?? '').trim().replace(/\s+/g, ' ').toLowerCase()));
@@ -5117,6 +5188,8 @@ await page.waitForTimeout(900);
 const draggedConn = (await api('/connections')).body.connections.find((item) => item.id === groupConn.body.connection.id);
 check('dragging a connection onto a group moves it', draggedConn?.groupName === '示例', draggedConn?.groupName ?? 'missing');
 await api(`/connections/${groupConn.body.connection.id}`, { method: 'DELETE' });
+
+// B6 可访问性扫描放在前文 A1 之后（见 641 行附近），避免被仪表盘 AI 生成段的偶发挂起挡住。
 
 // ---------------- 只读连接：UI 收口写入入口 ----------------
 await api(`/connections/${demo.id}`, { method: 'PUT', body: JSON.stringify({ readonly: true }) });

@@ -1292,7 +1292,7 @@ details[open] > summary::before { transform: rotate(45deg); opacity: .7; }
 .statusbar {
   height: var(--statusbar-h); flex: 0 0 var(--statusbar-h); display: flex; align-items: center; gap: 12px;
   padding: 0 10px; border-top: 1px solid var(--border-panel); background: var(--bg-chrome);
-  font-size: 10.5px; color: var(--text-muted); user-select: none; overflow: hidden;
+  font-size: 11px; color: var(--text-muted); user-select: none; overflow: hidden;
 }
 .statusbar .item { display: flex; align-items: center; gap: 5px; white-space: nowrap; min-width: 0; }
 .statusbar .path { max-width: 260px; overflow: hidden; text-overflow: ellipsis; display: block; line-height: var(--statusbar-h); }

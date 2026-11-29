@@ -260,7 +260,12 @@ export function DataGrid({
             <th className="grid-rowno">#</th>
             {onToggleRow ? (
               <th className="grid-select">
-                <input type="checkbox" checked={rows.length > 0 && (selectedRows?.size ?? 0) === rows.length} onChange={() => onToggleAll?.()} />
+                <input
+                  type="checkbox"
+                  aria-label={tr("全选当前行")}
+                  checked={rows.length > 0 && (selectedRows?.size ?? 0) === rows.length}
+                  onChange={() => onToggleAll?.()}
+                />
               </th>
             ) : null}
             {visibleColumns.map(({ col, index }, colOffset) => {
@@ -344,7 +349,12 @@ export function DataGrid({
               <td className="grid-rowno">{rowNumberStart + rowIndex + 1}</td>
               {onToggleRow ? (
                 <td className="grid-select">
-                  <input type="checkbox" checked={selectedRows?.has(rowIndex) ?? false} onChange={() => onToggleRow(rowIndex)} />
+                  <input
+                    type="checkbox"
+                    aria-label={`${tr("选择第 {0} 行", [rowNumberStart + rowIndex + 1])}`}
+                    checked={selectedRows?.has(rowIndex) ?? false}
+                    onChange={() => onToggleRow(rowIndex)}
+                  />
                 </td>
               ) : null}
               {colSpacer(colStart, `left_${rowIndex}`)}
