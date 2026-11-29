@@ -307,6 +307,10 @@ export function ChatScreen({
         {messages.map((message) =>
           message.role === 'user' ? (
             <UserBubble key={message.id} client={client} text={message.content} images={message.blocks.flatMap((block) => block.type === 'image' && block.attachmentId ? [block.attachmentId] : [])} />
+          ) : message.role === 'system' ? (
+            // 宿主记的一句账（预算叫停）：不是模型说的话，不套回复外壳。
+            // 数字是 runtime 拼的，翻不动就原样显示——宁可看见中文，也不要编一句译文。
+            <Text key={message.id} style={styles.systemNotice}>{translate(message.content)}</Text>
           ) : (
             <AssistantMessage key={message.id} message={message} />
           ),

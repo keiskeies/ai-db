@@ -916,6 +916,15 @@ table.designer-grid { width: 100%; min-width: 700px; border-collapse: separate; 
 .pill-menu-item:hover { background: var(--bg-hover); color: var(--text-primary); }
 .pill-menu-item.active { color: var(--agent); }
 .pill-menu-item:disabled { opacity: .45; cursor: not-allowed; }
+/* 选型标签（C7）：模型名占满剩余宽度，标签贴右但可折，不跟 truncate 抢空间 */
+.pill-menu-item .model-traits { display: inline-flex; gap: 4px; flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; }
+.pill-menu-item .model-trait {
+  font-size: 9px; line-height: 14px; padding: 0 4px; white-space: nowrap;
+  border-radius: var(--radius-sm); color: var(--text-muted);
+  background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+}
+.pill-menu-item .model-trait.trait-long_context { color: var(--accent); border-color: var(--accent-soft); }
+.pill-menu-item .model-trait.trait-code { color: var(--success); border-color: var(--success-soft); }
 .pill-menu-sep { height: 1px; margin: 4px 6px; background: var(--border-subtle); }
 .pill-menu-hint { padding: 4px 9px 3px; font-size: 10px; color: var(--text-muted); }
 
@@ -952,6 +961,18 @@ table.designer-grid { width: 100%; min-width: 700px; border-collapse: separate; 
 }
 .composer-stats .stat-sep { width: 1px; height: 9px; background: var(--border-subtle); flex: 0 0 1px; }
 .composer-stats .stat-ring { display: inline-grid; place-items: center; color: var(--agent); }
+/* 成本估算：与 token 读数同色，只在有单价时出现，不做强调——它是估算不是账单 */
+.composer-stats .stat-cost { color: var(--text-secondary); }
+/* 「可复用上下文」是建议，不是错误：用 warn 色但不加底色，避免抢走真正的风险提示 */
+.composer-stats .stat-hint {
+  color: var(--warning); font-family: var(--font-ui);
+  border: 1px solid var(--warning-soft); border-radius: var(--radius-sm);
+  padding: 0 4px; cursor: help;
+}
+/* 预算读数：填了预算才出现，用满后转危险色，与弹窗的「停止/继续」形成前后呼应 */
+.composer-stats .stat-budget { color: var(--text-secondary); }
+.composer-stats .stat-budget.over { color: var(--danger); }
+.composer-stats .stat-budget .stat { color: inherit; }
 /* 风险提示靠右、可以压缩；窄面板下自然折到下一行而不会把状态挤没 */
 .composer-stats .stat-note {
   display: inline-flex; align-items: center; gap: 4px;
@@ -1163,6 +1184,8 @@ details[open] > summary::before { transform: rotate(45deg); opacity: .7; }
 .model-profile-head { display: flex; align-items: center; gap: 8px; }
 .model-profile-head label { margin: 0; font-size: 11.5px; font-weight: 600; color: var(--text-primary); }
 .model-profile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+/* 单价一行四个短数字：币种窄、三个价格等宽 */
+.model-profile-grid.pricing-grid { grid-template-columns: 88px repeat(3, 1fr); }
 .model-profile-switch { display: flex; align-items: center; gap: 8px; }
 .model-profile-switch label { margin: 0; display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; }
 .tip { width: 13px; height: 13px; display: inline-grid; place-items: center; border-radius: 50%; border: 1px solid var(--border-strong); color: var(--text-muted); font-size: 9px; cursor: help; }
@@ -1213,6 +1236,11 @@ details[open] > summary::before { transform: rotate(45deg); opacity: .7; }
 
 /* ---------- approval ---------- */
 .approval-modal { width: min(560px, 94vw); }
+/* 预算暂停弹窗：没有 SQL 也没有影响面，读数条就是它的主要内容 */
+.budget-block { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-elevated); padding: 10px; }
+.budget-meter { height: 6px; border-radius: var(--radius-sm); background: var(--bg-active); overflow: hidden; }
+.budget-fill { display: block; height: 100%; background: var(--warning); }
+.budget-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 11.5px; }
 .approval-risk { display: flex; align-items: center; gap: 8px; padding: 10px 0; }
 .approval-summary { font-size: 13px; margin: 4px 0 10px; }
 .approval-sql { max-height: 200px; overflow: auto; }

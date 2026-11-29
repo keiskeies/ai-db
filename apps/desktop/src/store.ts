@@ -264,6 +264,12 @@ interface AppStore {
   /** 首页正在展示的库。与 agentDatabase 解耦，只由侧栏点库 / 首页库下拉写。 */
   homeDatabase: string;
   live?: LiveTurn;
+  /**
+   * 上一回合的 token 用量定格。live 随回合收尾一起清掉，但「本回合」的读数
+   * （预计成本、预算进度）不能跟着蒸发——单次调用的回合里那格数字只存在
+   * 一帧，用户根本看不到。带 sessionId：切会话后不能把别处的上一回合带来。
+   */
+  agentLastTurnUsage?: { sessionId: string; tokensIn: number; tokensOut: number; cacheHitTokens?: number };
   agentStarting: boolean;
   agentStartingGeneration?: number;
   /** 本地已断流，但服务端是否结束尚未确认；确认前禁止换会话或作用域。 */
@@ -1644,7 +1650,22 @@ export const useApp = create<AppStore>((set, get) => ({
           live.modelDurationMs = event.modelDurationMs;
           if (event.cacheHitTokens !== undefined) live.cacheHitTokens = event.cacheHitTokens;
           if (event.cacheMissTokens !== undefined) live.cacheMissTokens = event.cacheMissTokens;
-          break;
+          // 定格这一回合的量：runtime 保证 turn_usage 紧跟在 done/aborted/error 之前发出，
+          // 所以这里拿到的就是该回合的最终值。回合收尾会清掉 live，「本回合」的读数
+          // 若只挂在 live 上，单次调用的回合里那格数字只存在一帧。
+          return {
+            live,
+            ...(prev.agentSessionId
+              ? {
+                  agentLastTurnUsage: {
+                    sessionId: prev.agentSessionId,
+                    tokensIn: event.tokensIn,
+                    tokensOut: event.tokensOut,
+                    ...(event.cacheHitTokens !== undefined ? { cacheHitTokens: event.cacheHitTokens } : {}),
+                  },
+                }
+              : {}),
+          };
         case 'done':
           live.status = 'done';
           live.stop = event.stop ?? 'end_turn';

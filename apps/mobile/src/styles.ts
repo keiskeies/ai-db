@@ -310,6 +310,7 @@ const makeStyles = () => StyleSheet.create({
   approvalTool: { color: colors.text, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', fontSize: 12, marginBottom: 4 },
   approvalSummary: { color: colors.secondary, fontSize: 12, lineHeight: 18, marginBottom: 8 },
   approvalSql: { maxHeight: 150, backgroundColor: colors.code, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.border, padding: 8 },
+  systemNotice: { color: colors.warning, backgroundColor: colors.warningSoft, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, paddingHorizontal: 10, paddingVertical: 7, fontSize: 11.5, lineHeight: 18 },
   settingValue: { color: colors.text, fontSize: 12.5, marginTop: 4 },
 });
 

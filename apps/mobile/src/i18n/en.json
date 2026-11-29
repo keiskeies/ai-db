@@ -563,5 +563,10 @@
   "默认值": "Default value",
   "默认权限": "Default Permissions",
   "（当前设备）": "(current device)",
-  "；主题只保存在本机。": "; the theme is saved on this device only."
+  "；主题只保存在本机。": "; the theme is saved on this device only.",
+  "已到达 token 预算": "Token budget reached",
+  "已用 {0} / 预算 {1} token": "{0} used of a {1} token budget",
+  "预算只统计 token 数量，不读取你的问题与查询结果。": "The budget only counts tokens. Your questions and query results are never read.",
+  "停止本回合": "Stop this turn",
+  "继续本回合": "Continue this turn"
 }

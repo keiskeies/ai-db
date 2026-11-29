@@ -16,6 +16,7 @@ import {
   Copy,
   Database,
   Download,
+  Gauge,
   History,
   ImagePlus,
   ListChecks,
@@ -40,10 +41,10 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment } from '@aidb/core';
+import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait } from '@aidb/core';
 import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel, buildFeedbackAttachment } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
-import { contextWindowOf, getModelProfile, isUnfinishedStop, supportsInput, buildQueryEvidence, hasUnverifiedWrite } from '@aidb/core';
+import { BUDGET_APPROVAL_TOOL, budgetSummaryPatterns, contextWindowOf, estimateTokenCost, formatTokenCost, formatTokensCompact, getModelProfile, isBudgetStopReason, isUnfinishedStop, modelTraits, supportsInput, buildQueryEvidence, hasUnverifiedWrite } from '@aidb/core';
 import { api, attachmentObjectUrl, type StoredAttachment } from '../lib/api';
 import { deliverExport } from '../lib/exportDelivery';
 import { desktopBridge, desktopDialogUi } from '../lib/desktop';
@@ -189,6 +190,9 @@ const SUMMARY_PATTERNS: Array<[RegExp, string]> = [
   [/^已创建连接 (.+)（(.+) (.+):(\d+)）；未保存密码，请在连接编辑器中补充$/, '已创建连接 {0}（{1} {2}:{3}）；未保存密码，请在连接编辑器中补充'], // i18n-ignore
   [/^已创建连接 (.+)（(.+) (.+):(\d+)）；按用户要求跳过了连通性测试$/, '已创建连接 {0}（{1} {2}:{3}）；按用户要求跳过了连通性测试'], // i18n-ignore
   [/^连接已存在$/, '连接已存在'], // i18n-ignore
+  // 预算超限的事由由 runtime 拼装（它才知道用了多少）。模板从 core 取，不在这里重抄一遍：
+  // 否则改了 runtime 的措辞，界面这里的模式就悄悄匹配不上，英文界面会漏出整句中文。
+  ...budgetSummaryPatterns(),
 ];
 
 function localizeSummary(text?: string): string | undefined {
@@ -446,20 +450,63 @@ function LiveActivity({ live }: { live: LiveTurn }) {
   );
 }
 
-/** 大数字压缩成 1.2k / 237M 这种一眼能读的形式。 */
-function compactTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '0';
-  if (n < 1000) return String(Math.round(n));
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
-  return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 1 : 0)}M`;
-}
-
 interface ComposerStatsInput {
   live?: LiveTurn;
   session?: { turns: number; steps: number; tokensIn: number; tokensOut: number; cacheHitTokens: number; cacheMissTokens: number; contextTokens: number };
   contextWindow?: number;
+  /** 当前模型的单价档案；没填单价时整格成本读数都不出现。 */
+  pricing?: ModelPricing;
+  /** 设置里的成本显示开关；关闭后即使有单价也不算。 */
+  showCost?: boolean;
+  /** 单会话 token 预算（输入+输出）；0/未填表示不限。 */
+  sessionTokenBudget?: number;
+  /** 单回合 token 预算（输入+输出）；0/未填表示不限。 */
+  turnTokenBudget?: number;
+  /**
+   * 上一个已结束回合定格的用量。回合收尾会把 live 清掉，「本回合」的读数若只挂
+   * 在 live 上，单次调用的回合里那格数字只存在一帧，等于没有这个功能。
+   */
+  lastTurnUsage?: { tokensIn: number; tokensOut: number; cacheHitTokens?: number };
   /** 右侧风险提示文案；由调用方按当前语言传入。 */
   disclaimer: string;
+}
+
+/** 缓存命中低于这个比例才提示，免得每回合都念一句「你可以复用上下文」。 */
+const LOW_CACHE_HIT_RATIO = 0.3;
+/** 命中量太小不提示：刚开场的回合本来就没有可复用的前缀。 */
+const LOW_CACHE_HINT_MIN_TOKENS = 4000;
+
+/** 选型标签文案：按渲染时取词，切换语言后不必重开面板。 */
+function modelTraitLabel(trait: ModelTrait): string {
+  if (trait === 'long_context') return tr("适合长上下文");
+  if (trait === 'fast_qa') return tr("适合快速问答");
+  return tr("适合代码");
+}
+
+/**
+ * 预算暂停弹窗的读数。runtime 用 BUDGET_APPROVAL_TOOL 走审批通道（复用超时、审计、跨设备推送），
+ * args 里带的是 scope/used/budget 三个数，不是工具入参——照工具那样 dump JSON 只会让人先去猜字段。
+ */
+function BudgetBlock({ args }: { args: Record<string, unknown> }) {
+  const used = Number(args.usedTokens ?? 0);
+  const budget = Number(args.budgetTokens ?? 0);
+  const ratio = budget > 0 ? Math.min(1, used / budget) : 0;
+  return (
+    <div className="budget-block" data-testid="approval-budget">
+      <div className="budget-meter">
+        <span className="budget-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
+      </div>
+      <div className="budget-line">
+        <span>{tr("已用 {0} / 预算 {1} token", [formatTokensCompact(used), formatTokensCompact(budget)])}</span>
+        <span className="muted">
+          {args.budgetScope === 'session' ? tr("会话预算") : tr("本回合预算")}
+        </span>
+      </div>
+      <p className="hint" style={{ marginTop: 6 }}>
+        {tr("预算只统计 token 数量，不读取你的问题与查询结果。选「继续本回合」后，同一档预算在本回合内不再重复询问。")}
+      </p>
+    </div>
+  );
 }
 
 /**
@@ -471,7 +518,7 @@ interface ComposerStatsInput {
  * 保证类措辞等于替产品背书，出事时反而成为把柄；权限档位已经由左侧胶囊直接标明，
  * 不需要再用文字重复一遍。
  */
-function ComposerStats({ live, session, contextWindow, disclaimer }: ComposerStatsInput) {
+function ComposerStats({ live, session, contextWindow, pricing, showCost, sessionTokenBudget, turnTokenBudget, lastTurnUsage, disclaimer }: ComposerStatsInput) {
   const running = live?.status === 'streaming' || live?.status === 'awaiting';
   // 运行中显示「会话累计 + 本轮」，结束后会话已刷新，直接用会话值，避免重复相加
   const turns = (session?.turns ?? 0) + (running ? 1 : 0);
@@ -495,6 +542,22 @@ function ComposerStats({ live, session, contextWindow, disclaimer }: ComposerSta
   // 没有真实占用时不显示这一格——一个空的 0% 只会误导人
   const showContext = Boolean(contextWindow && contextWindow > 0 && contextTokens > 0);
   const hasStats = Boolean(turns || steps || total);
+  // 成本按「会话累计」算：单价是每百万 token 的比率，累计与单次口径一致，
+  // 而用户关心的本来就是「这个会话花掉多少」。没单价 → undefined → 整格不渲染。
+  const cost = showCost === false ? undefined : estimateTokenCost({ tokensIn, tokensOut, cacheHitTokens: cacheHit }, pricing);
+  const costText = formatTokenCost(cost);
+  // 本回合那一栏只在回合真的有量时出现：session 是「累计」，回合成本得用回合自己的量算。
+  // 运行中取 live，收尾后取定格值——turn_usage 就是 live 的最终值，所以交接时读数不跳变；
+  // 新回合一开始 live 又是 0，这一格自动消失，不会把上一回合的数字挂在新回合上。
+  const turnUsage = running ? live : lastTurnUsage;
+  const turnTotal = (turnUsage?.tokensIn ?? 0) + (turnUsage?.tokensOut ?? 0);
+  const turnCost = showCost === false ? undefined : estimateTokenCost({ tokensIn: turnUsage?.tokensIn ?? 0, tokensOut: turnUsage?.tokensOut ?? 0, cacheHitTokens: turnUsage?.cacheHitTokens ?? 0 }, pricing);
+  const turnCostText = turnTotal > 0 ? formatTokenCost(turnCost) : '';
+  const budgetRatio = (sessionTokenBudget ?? 0) > 0 && total > 0 ? total / (sessionTokenBudget ?? 1) : 0;
+  const showBudget = budgetRatio > 0;
+  const turnBudgetRatio = (turnTokenBudget ?? 0) > 0 && turnTotal > 0 ? turnTotal / (turnTokenBudget ?? 1) : 0;
+  const cacheRatio = cacheTotal > 0 ? cacheHit / cacheTotal : 0;
+  const lowCacheHint = cacheTotal >= LOW_CACHE_HINT_MIN_TOKENS && cacheRatio < LOW_CACHE_HIT_RATIO;
 
   return (
     <div className="composer-stats" data-testid="composer-stats">
@@ -511,14 +574,78 @@ function ComposerStats({ live, session, contextWindow, disclaimer }: ComposerSta
               <span className="stat-sep" aria-hidden="true" />
               <span className="stat-group" title={tr("会话累计用量：输入 {0} · 输出 {1}", [tokensIn.toLocaleString(), tokensOut.toLocaleString()])}>
                 <Database size={10} />
-                <span className="stat">{compactTokens(total)} tok</span>
+                <span className="stat">{formatTokensCompact(total)} tok</span>
                 {cacheTotal > 0 ? (
-                  <span className="stat" title={tr("命中 {0} · 未命中 {1}（{2} 输入）", [cacheHit.toLocaleString(), cacheMiss.toLocaleString(), cacheTotal.toLocaleString()])}>
+                  <span
+                    className="stat"
+                    data-testid="composer-cache"
+                    title={
+                      cost?.cacheAtFullPrice
+                        ? tr("命中 {0} · 未命中 {1}（{2} 输入）；未配置缓存读单价，成本按输入单价估算，实际更低。", [
+                            cacheHit.toLocaleString(),
+                            cacheMiss.toLocaleString(),
+                            cacheTotal.toLocaleString(),
+                          ])
+                        : tr("命中 {0} · 未命中 {1}（{2} 输入）", [cacheHit.toLocaleString(), cacheMiss.toLocaleString(), cacheTotal.toLocaleString()])
+                    }
+                  >
                     {tr(" 缓存命中 ")}{((cacheHit / cacheTotal) * 100).toFixed(1)}%
+                  </span>
+                ) : null}
+                {turnCostText ? (
+                  <span className="stat stat-cost" data-testid="composer-turn-cost" title={tr("本回合预计成本：按模型档案里的单价估算，实际账单以服务商为准。")}>
+                    {tr("本回合")} ≈{turnCostText}
+                  </span>
+                ) : null}
+                {costText ? (
+                  <span className="stat stat-cost" data-testid="composer-cost" title={tr("按模型档案里的单价估算的会话累计成本；实际账单以服务商为准。")}>
+                    {tr("本会话")} ≈{costText}
+                  </span>
+                ) : null}
+                {lowCacheHint ? (
+                  <span
+                    className="stat stat-hint"
+                    data-testid="composer-cache-hint"
+                    title={tr("命中率偏低：把稳定的口径、术语与常用 SQL 存成记忆或术语，前缀就能复用。")}
+                  >
+                    {tr("可复用上下文")}
                   </span>
                 ) : null}
               </span>
             </>
+          ) : null}
+          {showBudget ? (
+            <>
+              <span className="stat-sep" aria-hidden="true" />
+              <span
+                className={`stat-group stat-budget ${budgetRatio >= 1 ? 'over' : ''}`}
+                data-testid="composer-budget"
+                title={tr("会话 token 预算：已用 {0} / 预算 {1}；超出后 Agent 会在下一个回合开始前暂停询问。", [
+                  formatTokensCompact(total),
+                  formatTokensCompact(sessionTokenBudget ?? 0),
+                ])}
+              >
+                <Gauge size={10} />
+                <span className="stat">
+                  {tr("本会话")} {formatTokensCompact(total)}/{formatTokensCompact(sessionTokenBudget ?? 0)}
+                </span>
+              </span>
+            </>
+          ) : null}
+          {turnBudgetRatio > 0 ? (
+            <span
+              className={`stat-group stat-budget ${turnBudgetRatio >= 1 ? 'over' : ''}`}
+              data-testid="composer-turn-budget"
+              title={tr("本回合 token 预算：已用 {0} / 预算 {1}；超出后 Agent 会在执行工具前暂停询问。", [
+                formatTokensCompact(turnTotal),
+                formatTokensCompact(turnTokenBudget ?? 0),
+              ])}
+            >
+              <Gauge size={10} />
+              <span className="stat">
+                {tr("本回合")} {formatTokensCompact(turnTotal)}/{formatTokensCompact(turnTokenBudget ?? 0)}
+              </span>
+            </span>
           ) : null}
           {showContext && contextWindow ? (
             <>
@@ -880,7 +1007,11 @@ function TurnStopNotice({ live, onContinue }: { live: LiveTurn; onContinue: () =
       ? tr("模型连接无响应，本回合已停止。已完成的步骤都算数。")
       : live.status === 'aborted' && live.abortCause === 'deadline'
         ? tr("本回合到达时间预算被中止。已完成的步骤都算数，未开始的写入不会自动恢复。")
-        : live.stop === 'max_steps'
+        : live.status === 'aborted' && isBudgetStopReason(live.abortReason)
+          // 预算停止走的是审批通道：弹窗一关，界面就只剩「已中止」。
+          // 这一句把「是你叫的停，不是模型断了」留在记录里，也免得用户以为是断线。
+          ? localizeSummary(live.abortReason)
+          : live.stop === 'max_steps'
         ? tr("已达到本次工具步数上限，剩下的步骤还没做。")
         : live.stop === 'empty_response' && !live.text.trim() && !live.tools.length
           ? tr("模型这一轮没有返回任何内容。")
@@ -1561,6 +1692,8 @@ export function AgentPanel() {
   const sessions = useApp((s) => s.sessions);
   const sessionsOpen = useApp((s) => s.sessionsOpen);
   const agentSessionId = useApp((s) => s.agentSessionId);
+  // 「本回合」读数在回合收尾后仍要留一会儿：live 会被清掉，用量在 store 里按会话定格。
+  const lastTurnUsage = useApp((s) => (s.agentLastTurnUsage?.sessionId === s.agentSessionId ? s.agentLastTurnUsage : undefined));
   const sessionMeta = useApp((s) => s.agentSessionMeta);
   const sessionTitle = (title?: string) => (title === '新会话' ? tr(title) : title);
   const settings = useApp((s) => s.settings);
@@ -1722,6 +1855,7 @@ export function AgentPanel() {
   const canAttachImage = supportsInput(profile, 'image');
   const modelConfigs = settings.agent.modelConfigs ?? [];
   const modelOptions = useMemo(() => {
+    const profiles = settings.agent.modelProfiles ?? {};
     const base = modelConfigs.flatMap((config) =>
       config.models.map((entry) => ({
         configId: config.id,
@@ -1730,6 +1864,8 @@ export function AgentPanel() {
         provider: config.name || config.baseUrl || config.id,
         // 离线演示模型：与真实模型分开展示（A4），避免共用同一套能力暗示
         offline: config.provider === 'local' || config.preset === 'local',
+        // 选型标签（C7）：长上下文由窗口推导，另外两个要在档案里勾，不猜
+        traits: modelTraits(profiles[entry.id]),
       })),
     );
     // 不同服务商可能有同名模型：只在重名时补上服务商，避免下拉里分不清。
@@ -1738,7 +1874,7 @@ export function AgentPanel() {
     const withProvider = base.map((item) => (counts.get(item.label)! > 1 ? { ...item, label: `${item.label} · ${item.provider}` } : item));
     // 云端模型在前，离线演示收尾（A4：配置云端后默认位置不占）
     return [...withProvider.filter((item) => !item.offline), ...withProvider.filter((item) => item.offline)];
-  }, [modelConfigs]);
+  }, [modelConfigs, settings.agent.modelProfiles]);
   const activeModelIndex = modelOptions.findIndex(
     (item) => item.configId === (settings.agent.activeModelId ?? modelConfigs[0]?.id) && item.model === settings.agent.model,
   );
@@ -2071,6 +2207,15 @@ export function AgentPanel() {
         .map((block) => (block.type === 'image' ? block.attachmentId : undefined))
         .filter((id): id is string => Boolean(id));
       return <UserMessage key={message.id} text={message.content} images={images.length ? images : undefined} />;
+    }
+    // 系统消息是宿主替用户记的一句账（目前只有预算叫停），不是模型说的话：
+    // 不套回复外壳、不给复制/导出，否则一句状态说明长得像答案。
+    if (message.role === 'system') {
+      return (
+        <div key={message.id} className="turn-notice" data-testid="transcript-system-notice">
+          <span className="turn-notice-text">{localizeSummary(message.content)}</span>
+        </div>
+      );
     }
     const view = turnFromBlocks(message.blocks);
     return (
@@ -2563,6 +2708,15 @@ export function AgentPanel() {
                                     }}
                                   >
                                     <span className="truncate">{item.label}</span>
+                                    {item.traits.length ? (
+                                      <span className="model-traits" data-testid="agent-model-traits">
+                                        {item.traits.map((trait) => (
+                                          <span key={trait} className={`model-trait trait-${trait}`}>
+                                            {modelTraitLabel(trait)}
+                                          </span>
+                                        ))}
+                                      </span>
+                                    ) : null}
                                     {index === activeModelIndex ? <Check size={11} /> : null}
                                   </button>
                                 ),
@@ -2694,7 +2848,17 @@ export function AgentPanel() {
         </div>
         {/* 窗口没填时用 core 的默认档位：算预算的是同一个数，占用读数也必须用它，
             否则界面显示「无窗口」而实际按 256K 压缩，两边对不上。 */}
-        <ComposerStats live={live} session={sessionMeta} contextWindow={contextWindowOf(profile)} disclaimer={t('aiDisclaimer')} />
+        <ComposerStats
+          live={live}
+          session={sessionMeta}
+          contextWindow={contextWindowOf(profile)}
+          pricing={profile?.pricing}
+          showCost={settings.agent.showCost}
+          sessionTokenBudget={settings.agent.sessionTokenBudget}
+          turnTokenBudget={settings.agent.turnTokenBudget}
+          lastTurnUsage={lastTurnUsage}
+          disclaimer={t('aiDisclaimer')}
+        />
       </div>
 
       {sessionsOpen ? (
@@ -2792,77 +2956,95 @@ export function AgentPanel() {
         </div>
       ) : null}
 
-      {approval ? (
-        <div className="overlay" style={{ zIndex: 70 }}>
-          <div className="modal approval-modal" role="dialog" aria-modal="true">
-            <div className="modal-head">
-              <h2>
-                <ShieldAlert size={15} style={{ color: 'var(--warning)' }} />
-                {t('approval')}
-              </h2>
-            </div>
-            <div className="modal-body">
-              <div className="approval-risk">
-                <RiskBadge risk={approval.risk} />
-                <span className="mono" style={{ fontSize: 12 }}>{approval.tool}</span>
-                <div className="spacer" />
-                <span className="muted" style={{ fontSize: 10.5 }}>{t('permission')}：{agentMode}</span>
+      {approval ? (() => {
+        const isBudgetApproval = approval.tool === BUDGET_APPROVAL_TOOL;
+        return (
+          <div className="overlay" style={{ zIndex: 70 }}>
+            <div className={`approval-modal${isBudgetApproval ? ' budget-modal' : ''}`} role="dialog" aria-modal="true">
+      <div className="modal-head">
+        <h2>
+          {isBudgetApproval ? <Gauge size={15} style={{ color: 'var(--warning)' }} /> : <ShieldAlert size={15} style={{ color: 'var(--warning)' }} />}
+          {isBudgetApproval ? tr("已到达 token 预算") : t('approval')}
+        </h2>
+      </div>
+      <div className="modal-body">
+        {isBudgetApproval ? null : (
+          <div className="approval-risk">
+            <RiskBadge risk={approval.risk} />
+            <span className="mono" style={{ fontSize: 12 }}>{approval.tool}</span>
+            <div className="spacer" />
+            <span className="muted" style={{ fontSize: 10.5 }}>{t('permission')}：{agentMode}</span>
+          </div>
+        )}
+        <div className="approval-summary">{localizeSummary(approval.summary)}</div>
+        {approval.reason ? (
+          <div className="risk-banner" style={{ marginBottom: 10 }} data-testid="approval-reason">{approval.reason}</div>
+        ) : null}
+        {isBudgetApproval ? (
+          <BudgetBlock args={(approval.args ?? {}) as Record<string, unknown>} />
+        ) : (
+          <>
+            <ImpactBlock impact={approval.impact} />
+            {approval.sql ? (
+              <div className="sql-block approval-sql">
+                {approval.sql}
+                <span style={{ position: 'absolute', top: 4, right: 4 }}><CopyButton text={approval.sql} /></span>
               </div>
-              <div className="approval-summary">{localizeSummary(approval.summary)}</div>
-              {approval.reason ? (
-                <div className="risk-banner" style={{ marginBottom: 10 }} data-testid="approval-reason">{approval.reason}</div>
-              ) : null}
-              <ImpactBlock impact={approval.impact} />
-              {approval.sql ? (
-                <div className="sql-block approval-sql">
-                  {approval.sql}
-                  <span style={{ position: 'absolute', top: 4, right: 4 }}><CopyButton text={approval.sql} /></span>
-                </div>
-              ) : (
-                <pre className="code-block-small" style={{ maxHeight: 180, overflow: 'auto' }}>{JSON.stringify(approval.args, null, 2)}</pre>
-              )}
-              {approval.risk === 'destructive' ? (
-                <div className="risk-banner" style={{ marginTop: 10 }}>
-                  {tr(" 这是破坏性操作，可能永久删除数据。确认前 Agent 已按设置尝试创建备份。 ")}</div>
-              ) : null}
-              {approvalQueue.length ? (
-                <div className="hint" style={{ marginTop: 10 }}>
-                  <span>{tr('还需确认 {0} 处：', [approvalQueue.length])}</span>
-                  <ul style={{ margin: '4px 0 0', paddingLeft: 16, listStyle: 'disc' }}>
-                    {approvalQueue.map((item) => (
-                      <li key={item.approvalId} style={{ fontSize: 10.5 }}>
-                        <span className="mono">{item.tool}</span>
-                        {item.summary ? ` · ${localizeSummary(item.summary)}` : ''}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-              <p className="hint" style={{ marginTop: 10 }}>{t('transactionNote')}</p>
-              {approval.tool === 'mcp_call' ? (
-                <p className="hint" style={{ marginTop: 6 }}>
-                  {tr(" 「始终允许」只影响工具调用审批，本次运行内有效；文件系统还需要在 设置 → MCP 与工具 单独配置允许目录。 ")}</p>
-              ) : null}
-            </div>
-            <div className="modal-foot" style={{ flexWrap: 'wrap' }}>
-              <button className="btn ghost" onClick={() => void resolveApproval('deny', 'once')} data-testid="approval-deny">
-                {t('deny')}
-              </button>
-              <div className="spacer" />
-              <button className="btn" onClick={() => void resolveApproval('deny', 'once')} style={{ display: 'none' }} />
-              <button className="btn" onClick={() => void resolveApproval('allow', 'once')} data-testid="approval-allow-once">
-                {t('allowOnce')}
-              </button>
-              <button className="btn" onClick={() => void resolveApproval('allow', 'session')}>
-                {t('allowSession')}
-              </button>
-              <button className="btn primary" onClick={() => void resolveApproval('allow', 'always')}>
-                {t('allowAlways')}
-              </button>
+            ) : (
+              <pre className="code-block-small" style={{ maxHeight: 180, overflow: 'auto' }}>{JSON.stringify(approval.args, null, 2)}</pre>
+            )}
+            {approval.risk === 'destructive' ? (
+              <div className="risk-banner" style={{ marginTop: 10 }}>
+                {tr(" 这是破坏性操作，可能永久删除数据。确认前 Agent 已按设置尝试创建备份。 ")}</div>
+            ) : null}
+          </>
+        )}
+        {approvalQueue.length ? (
+          <div className="hint" style={{ marginTop: 10 }}>
+            <span>{tr('还需确认 {0} 处：', [approvalQueue.length])}</span>
+            <ul style={{ margin: '4px 0 0', paddingLeft: 16, listStyle: 'disc' }}>
+              {approvalQueue.map((item) => (
+                <li key={item.approvalId} style={{ fontSize: 10.5 }}>
+                  <span className="mono">{item.tool}</span>
+                  {item.summary ? ` · ${localizeSummary(item.summary)}` : ''}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {isBudgetApproval ? null : <p className="hint" style={{ marginTop: 10 }}>{t('transactionNote')}</p>}
+        {approval.tool === 'mcp_call' ? (
+          <p className="hint" style={{ marginTop: 6 }}>
+            {tr(" 「始终允许」只影响工具调用审批，本次运行内有效；文件系统还需要在 设置 → MCP 与工具 单独配置允许目录。 ")}</p>
+        ) : null}
+      </div>
+      <div className="modal-foot" style={{ flexWrap: 'wrap' }}>
+        <button className="btn ghost" onClick={() => void resolveApproval('deny', 'once')} data-testid="approval-deny">
+          {isBudgetApproval ? tr("停止本回合") : t('deny')}
+        </button>
+        <div className="spacer" />
+        <button className="btn" onClick={() => void resolveApproval('allow', 'once')} data-testid="approval-allow-once">
+          {isBudgetApproval ? tr("继续本回合") : t('allowOnce')}
+        </button>
+        {isBudgetApproval ? (
+          <button className="btn primary" onClick={() => void resolveApproval('allow', 'session')} data-testid="approval-budget-session">
+            {tr("本会话内不再询问")}
+          </button>
+        ) : (
+          <>
+            <button className="btn" onClick={() => void resolveApproval('allow', 'session')}>
+              {t('allowSession')}
+            </button>
+            <button className="btn primary" onClick={() => void resolveApproval('allow', 'always')}>
+              {t('allowAlways')}
+            </button>
+          </>
+        )}
+      </div>
             </div>
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
     </aside>
   );
 }

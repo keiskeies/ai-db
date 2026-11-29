@@ -337,6 +337,15 @@ export type AgentEvent =
    */
   | { type: 'error'; code: string; message: string; retryable?: boolean; stop?: AgentStopReason };
 
+/**
+ * 预算暂停审批用的伪工具名。
+ *
+ * 它不是工具目录里的工具：预算超限要问的是「还继续吗」，与任何一次工具调用无关。
+ * 之所以复用审批通道，是因为界面、超时、审计、跨设备推送全都已经在这条路上跑通；
+ * 再造一条「暂停」事件只会多出一份要各自维护的状态。界面按这个名字换掉按钮文案。
+ */
+export const BUDGET_APPROVAL_TOOL = '__budget__';
+
 export interface AgentRunInput {
   sessionId: string;
   userText: string;
@@ -384,6 +393,21 @@ export interface AgentRuntimeDeps {
    * 0 或空也表示「不设限、不压缩」。
    */
   contextTokenBudget?: number;
+  /**
+   * 单回合 token 预算（输入+输出合计）。0/未填表示不限。
+   *
+   * 为什么用 token 而不是金额：金额要有单价才算得出，而多数模型没填单价；
+   * 预算这件事必须先能生效。超限的出口是「暂停并询问」，不是静默掐断——
+   * 长任务跑到第 9 步被硬停最气人，问一句「已用 X / 预算 Y，继续吗」才能接受。
+   */
+  turnTokenBudget?: number;
+  /**
+   * 本回合开始前会话已用的 tokens（累计输入+输出）。配合 sessionTokenBudget 使用；
+   * 未填按 0 算。
+   */
+  sessionTokensUsed?: number;
+  /** 单会话 token 预算（含本回合已烧掉的）。0/未填表示不限。 */
+  sessionTokenBudget?: number;
   reasoning?: ProviderReasoning;
   /** 本轮下发给模型的工具；缺省使用全局 40+ 工具目录。 */
   tools?: ProviderTool[];

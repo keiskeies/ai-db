@@ -14,6 +14,7 @@ import {
   getModelProfile,
   getTool,
   historyTokenBudget,
+  isBudgetStopReason,
   providerTools,
   redactToolSecrets,
   maxOutputTokensOf,
@@ -1283,6 +1284,12 @@ export class AgentHost {
       // 长回合的中途压缩线：contextTokens 超过它时折叠最早的工具往返，防止窗口顶穿。
       // 没填档案也开着（按默认档位算）——以前这条在最常见配置下是关的。
       contextTokenBudget: midContextTokenBudget(profile?.contextWindow, maxOutputTokensOf(settings.agent, profile)),
+      // token 预算（docs/28 C7）：超限不是掐断，是在下一个工具调用前问一句。
+      // 基准取回合开始时会话里已存的累计量——本回合结束时还要再累加一次，
+      // 若从会话的实时值取，同一批 token 会被算两遍。
+      turnTokenBudget: settings.agent.turnTokenBudget,
+      sessionTokenBudget: settings.agent.sessionTokenBudget,
+      sessionTokensUsed: (session.tokensIn ?? 0) + (session.tokensOut ?? 0),
       reasoning: activeReasoningTier(settings.agent, profile),
       generateId: () => randomUUID(),
       buildSystem: (run: AgentRunInput) => {
@@ -1445,7 +1452,17 @@ export class AgentHost {
         // 没有分段块的模型（不发 step_thinking 的旧路径/本地推理器）保留原兜底。
         const hasStepThinking = blocks.some((b) => b.type === 'thinking' && b.step !== undefined);
         const finalBlocks = thinking && !hasStepThinking ? [{ type: 'thinking' as const, text: thinking }, ...blocks] : blocks;
-        store.appendMessage({ sessionId, role: 'assistant', content: result.text, blocks: finalBlocks, tokens: result.usage.tokensOut });
+        // 空正文不落 assistant 消息：服务商侧本来就跳过无内容的 assistant（见 providerHistory），
+        // 界面只会多出一个空白气泡。会走到「空正文 + 未作废」的只有开口前就撞上会话预算。
+        if (result.text || finalBlocks.length) {
+          store.appendMessage({ sessionId, role: 'assistant', content: result.text, blocks: finalBlocks, tokens: result.usage.tokensOut });
+        }
+        // 预算叫停的事由必须活在弹窗之外：弹窗一关、live 被服务端历史替换，界面上就只剩
+        // 「已中止」。这一句让记录里始终看得见「是预算停的，不是模型断了」，也说明为什么
+        // 没有「继续」——那是用户自己点的停止。
+        if (result.status === 'aborted' && isBudgetStopReason(result.abortReason)) {
+          store.appendMessage({ sessionId, role: 'system', content: result.abortReason! });
+        }
         // 回合**没跑完就结束**时补一条续跑检查点。六种情况共用这一手：连接停摆、界面那侧
         // 连接断开、回复被输出上限截断、模型空返回、跑满步数、服务商未完成。共同点是「进度还在，但事没做完」。
         // 没有检查点的话，用户点「继续」时模型只能看到半截正文，等于把已烧掉的时间扔掉重来。

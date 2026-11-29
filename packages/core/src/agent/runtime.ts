@@ -1,4 +1,5 @@
 import type { AgentPlanItem, Risk } from '../types';
+import { BUDGET_STOP_SUFFIX, budgetExceeded, budgetMessage } from './cost';
 import { describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
 import { scanToolResultForInjection, toolTrust } from './injection';
 import { estimateMessageTokens } from './prompt';
@@ -16,7 +17,7 @@ import type {
   ToolCall,
   ToolResult,
 } from './types';
-import { isProviderIncompleteStop, isTruncatedStop } from './types';
+import { BUDGET_APPROVAL_TOOL, isProviderIncompleteStop, isTruncatedStop } from './types';
 
 export interface AgentRunResult {
   text: string;
@@ -45,6 +46,12 @@ export interface AgentRunResult {
   stop?: AgentStopReason;
   /** 中止原因；只有 status 为 aborted 时才有值，上次调用方据此决定是否写续跑检查点。 */
   abortCause?: AgentAbortCause;
+  /**
+   * 中止事由原文；只有 runtime 自己叫停的回合（目前是 token 预算）才带。
+   * 宿主把它作为一条 system 消息落库——弹窗关掉、live 被历史替换之后，
+   * 记录里仍要看得见「是谁叫的停」，否则用户只看到一坨半截正文。
+   */
+  abortReason?: string;
   error?: { code: string; message: string };
 }
 
@@ -505,6 +512,15 @@ export class AgentRuntime {
     let toolsSincePlan = 0;
     /** 本回合被 max_tokens 截断过几次；见循环里的截断续跑。 */
     let truncatedSteps = 0;
+    /**
+     * 预算超限提示已在本回合获放行的原因键。
+     *
+     * 为什么要有它：「继续」若只放行一个工具调用，超预算的长回合会在每一步再弹一次，
+     * 等于把人按在键盘上点按钮。放行按「原因 + 本回合」记一次；跨回合的免问仍然走
+     * 下面 sessionAllowed / alwaysAllowed 那两个集合（它们是跨回合复用的）。
+     * 键带冒号，而工具签名恒为 `name:conn:db:digest`，不会互相冒充。
+     */
+    const budgetCleared = new Set<string>();
 
     const usageSummary = () => ({
       tokensIn,
@@ -609,10 +625,10 @@ export class AgentRuntime {
      */
     const signaledAbortCause = (): AgentAbortCause =>
       (input.signal?.reason as { code?: unknown } | undefined)?.code === 'TURN_DEADLINE' ? 'deadline' : 'user';
-    const aborted = (cause: AgentAbortCause = signaledAbortCause()): AgentRunResult => {
+    const aborted = (cause: AgentAbortCause = signaledAbortCause(), reason?: string): AgentRunResult => {
       commitStep();
       emitTurnUsage();
-      deps.emit({ type: 'aborted', turnId, reason: abortReason(cause), cause });
+      deps.emit({ type: 'aborted', turnId, reason: reason ?? abortReason(cause), cause });
       return {
         text: finalText.trim(),
         status: 'aborted',
@@ -624,7 +640,48 @@ export class AgentRuntime {
         toolCalls: toolCount,
         plan,
         abortCause: cause,
+        // 「用户中止」这类事由界面本来就自己会说，不落库；只有预算这种带数字、
+        // 且只有 runtime 知道的句子才要求持久化，避免每回手停都多一条系统消息。
+        abortReason: reason,
       };
+    };
+
+    /**
+     * 预算超限 → 问一次。返回 'allow' 表示放行本回合余下步骤，'stop' 表示用户叫停。
+     *
+     * 两个调用点共用它：回合开始时（会话已超额，一个 token 都还没花）与工具执行前
+     * （本回合刚烧超）。放行按「原因 + 本回合」记一次，否则超预算的长回合会在每一步
+     * 再弹一次，等于把人按在键盘上点按钮；跨回合免问仍走 sessionAllowed / alwaysAllowed。
+     */
+    const askBudget = async (over: { key: string; message: string; used: number; budget: number; scope: 'turn' | 'session' }): Promise<'allow' | 'stop'> => {
+      if (budgetCleared.has(over.key) || input.sessionAllowed?.has(over.key) || input.alwaysAllowed?.has(over.key)) return 'allow';
+      const approvalId = deps.generateId();
+      const args = { budgetScope: over.scope, usedTokens: over.used, budgetTokens: over.budget };
+      deps.emit({
+        type: 'approval_required',
+        approvalId,
+        call: { tool: BUDGET_APPROVAL_TOOL, args, risk: 'read', summary: over.message },
+        expiresIn: 5 * 60 * 1000,
+      });
+      let decision: ApprovalDecision;
+      try {
+        decision = await deps.requestApproval({
+          id: approvalId,
+          call: { id: approvalId, name: BUDGET_APPROVAL_TOOL, args },
+          risk: 'read',
+          summary: over.message,
+          reason: over.message,
+          expiresAt: now() + 5 * 60 * 1000,
+        });
+      } catch {
+        decision = { decision: 'deny', scope: 'once' };
+      }
+      deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope });
+      if (decision.decision === 'deny') return 'stop';
+      budgetCleared.add(over.key);
+      if (decision.scope === 'session') input.sessionAllowed?.add(over.key);
+      if (decision.scope === 'always') input.alwaysAllowed?.add(over.key);
+      return 'allow';
     };
 
     /**
@@ -635,6 +692,19 @@ export class AgentRuntime {
      * 只是这次是模型听招呼，不是定时器动的手。长回合的收敛靠步数上限与上下文预算，
      * 两者都是「资源真的不够了」才说话，不是「时间到了」。
      */
+
+    // 会话预算在开口之前就问：累计已超限时，本回合一次模型调用都还没花，此时问一句
+    // 成本最低。「继续本回合」只放行这一次回合，下一回合还会再问，除非选「本会话不再询问」。
+    if (budgetExceeded(deps.sessionTokensUsed ?? 0, deps.sessionTokenBudget)) {
+      const over = {
+        key: 'budget:session',
+        message: budgetMessage('session', deps.sessionTokensUsed ?? 0, deps.sessionTokenBudget ?? 0),
+        used: deps.sessionTokensUsed ?? 0,
+        budget: deps.sessionTokenBudget ?? 0,
+        scope: 'session' as const,
+      };
+      if ((await askBudget(over)) === 'stop') return aborted('user', `${over.message}${BUDGET_STOP_SUFFIX}`);
+    }
 
     // 0 表示「无步数上限」：一直跑到模型主动结束、用户中止、或预算压缩后仍超窗为止。
     // 无限制不代表失去约束——真正约束来自上下文 token 预算（contextTokenBudget，见下）：
@@ -874,6 +944,39 @@ export class AgentRuntime {
       // 空响应要如实标出来：模型这一轮既没说正文也没发起工具调用，和「我说完了」不是一回事
       // ——界面拿它决定「这一步到底完成了没有」。
       if (!calls.length) return finish('done', undefined, stepText.trim() ? 'end_turn' : 'empty_response');
+
+      // token 预算检查点：放在这里，而不是回合开头或结束时。
+      // 开头还没烧 token，结束时事已做完、问也白问；只有「模型刚提出要动工具、
+      // 而我们已经花超了」这一刻，问一句「还继续吗」才有意义——此时一个写操作都还没执行。
+      const turnUsed = tokensIn + tokensOut;
+      const turnOver = budgetExceeded(turnUsed, deps.turnTokenBudget);
+      const sessionUsed = (deps.sessionTokensUsed ?? 0) + turnUsed;
+      const sessionOver = budgetExceeded(sessionUsed, deps.sessionTokenBudget);
+      const over =
+        turnOver
+          ? {
+              key: 'budget:turn',
+              message: budgetMessage('turn', turnUsed, deps.turnTokenBudget ?? 0),
+              used: turnUsed,
+              budget: deps.turnTokenBudget ?? 0,
+              scope: 'turn' as const,
+            }
+          : sessionOver
+            ? {
+                key: 'budget:session',
+                message: budgetMessage('session', sessionUsed, deps.sessionTokenBudget ?? 0),
+                used: sessionUsed,
+                budget: deps.sessionTokenBudget ?? 0,
+                scope: 'session' as const,
+              }
+            : undefined;
+      if (over) {
+        if ((await askBudget(over)) === 'stop') {
+          // 用户选择停：这就是用户中止（他确实点了一下），只是事由要说清是预算不是「点了停止键」。
+          // 不写续跑检查点也不许诺「可以继续」——那是他自己叫的停。
+          return aborted('user', `${over.message}${BUDGET_STOP_SUFFIX}`);
+        }
+      }
 
       // 步骤边界：这一步的话说完了，下面就是它的工具。放在这里而不是循环末尾——
       // 工具执行期间也可能被中止，先把边界发出去，中止后界面里这段还在。

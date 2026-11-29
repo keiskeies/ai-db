@@ -3562,6 +3562,270 @@ if (fbRow?.id) {
 }
 await api('/bench/reset', { method: 'POST', body: JSON.stringify(benchBody) });
 
+// ---------------- C7 成本、延迟与预算 ----------------
+// 三条验收：①预算超限回合暂停，可选继续/停止 ②成本可关闭，未知单价不显示假数字 ③只统计数量不采集内容。
+// 全程只走真实界面（设置 → 模型 → 单价/预算，胶囊 → 模型标签），数字一律来自本地离线推理器
+// 真实上报的 usage，不预填、不伪造。
+const c7StatsText = async () => ((await page.locator('[data-testid="composer-stats"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+const c7NoModal = async () => {
+  await page.waitForFunction(() => !document.querySelector('.settings-modal'), null, { timeout: 10000 });
+};
+const c7CloseSettings = async () => {
+  await page.locator('.settings-modal .modal-head .icon-btn').click();
+  await c7NoModal();
+};
+/** 单价三格（币种/输入/输出）：填值后必须 blur 才落进档案，Tab 是最接近人操作方式的离开方式。 */
+const c7FillPrice = async (testid, value) => {
+  await page.fill(`[data-testid="${testid}"]`, value);
+  await page.press(`[data-testid="${testid}"]`, 'Tab');
+  await page.waitForTimeout(120);
+};
+/** 模型能力编辑器：新加的行填完 ID 会自动展开，已存在的行要点一下才展开，两边都按当前状态判断。 */
+const c7OpenProfile = async () => {
+  await page.waitForSelector('[data-testid="settings-model-expand"]', { timeout: 5000 });
+  if ((await page.locator('[data-testid="model-profile"]').count()) === 0) {
+    await page.click('[data-testid="settings-model-expand"]');
+  }
+  await page.waitForSelector('[data-testid="model-profile"]', { timeout: 5000 });
+};
+const c7Send = async (text) => {
+  await page.fill('[data-testid="agent-input"]', text);
+  await page.click('[data-testid="agent-send"]');
+};
+const c7Sql = "SELECT COUNT(*) AS total FROM orders WHERE channel = 'online' AND total_cents > 100";
+
+// ②的后半句：没填单价时，哪怕会话已经跑了一堆 token，也不许出现成本读数或一个假的 0
+const c7StatsBefore = await c7StatsText();
+check('C7 会话已有用量（成本断言不是空判）', /\d+(\.\d+)?[kM]?\s*tok/.test(c7StatsBefore), c7StatsBefore.slice(0, 70));
+check('C7 未配单价时不显示成本估算', (await page.locator('[data-testid="composer-cost"]').count()) === 0 && (await page.locator('[data-testid="composer-turn-cost"]').count()) === 0 && !/≈/.test(c7StatsBefore), c7StatsBefore.slice(0, 70));
+// 离线服务商不返回缓存统计：整格不渲染，而不是报一个 0% 的假命中率
+check('C7 无缓存数据时不编造命中率', (await page.locator('[data-testid="composer-cache"]').count()) === 0 && !/缓存命中/.test(await c7StatsText()));
+
+// 单价 + 选型标签：一次设置里都填好，后面分别验证
+await page.click('[data-testid="open-settings"]');
+await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
+await page.click('[data-testid="settings-tab-agent"]');
+await page.click('[data-testid="model-config-edit-default"]');
+await c7OpenProfile();
+await c7FillPrice('model-pricing-currency', 'USD');
+await c7FillPrice('model-pricing-input', '3');
+await c7FillPrice('model-pricing-output', '12');
+await page.click('[data-testid="model-config-commit"]');
+await page.waitForSelector('[data-testid="model-config-editor"]', { state: 'detached', timeout: 10000 });
+await page.click('[data-testid="settings-add-model"]');
+await page.waitForSelector('[data-testid="model-config-editor"]', { timeout: 5000 });
+await page.click('[data-testid="settings-model-add"]');
+await page.fill('[data-testid="settings-model-id"]', 'e2e-long-ctx');
+await page.fill('[data-testid="settings-model-display"]', 'E2E 长文模型');
+await c7OpenProfile();
+await c7FillPrice('model-context-window', '128k');
+await page.click('[data-testid="model-trait-fast"]');
+check('C7 上下文 ≥128k 自动勾上「适合长上下文」', await page.locator('[data-testid="model-traits"] input[type="checkbox"]').first().isChecked(), 'long_context 由窗口推导');
+await page.click('[data-testid="model-config-commit"]');
+await page.waitForSelector('[data-testid="model-config-editor"]', { state: 'detached', timeout: 10000 });
+const c7Priced = await api('/settings');
+const c7AgentPriced = c7Priced.body.settings.agent;
+const c7CloudId = (c7AgentPriced.modelConfigs ?? []).find((item) => item.id !== 'default')?.id;
+check('C7 单价写入模型档案', c7AgentPriced.modelProfiles?.local?.pricing?.inputPer1M === 3 && c7AgentPriced.modelProfiles.local.pricing.outputPer1M === 12, JSON.stringify(c7AgentPriced.modelProfiles?.local?.pricing));
+check('C7 新增服务商不接管当前模型（离线演示仍在用）', c7AgentPriced.provider === 'local' && c7AgentPriced.model === 'local' && Boolean(c7CloudId), `active=${c7AgentPriced.activeModelId} cloud=${c7CloudId}`);
+// 关窗只影响界面；胶囊标签不依赖设置弹窗
+await c7CloseSettings();
+await page.click('[data-testid="agent-model-select"]');
+await page.waitForSelector('[data-testid="agent-model-menu"]', { timeout: 5000 });
+await page.click('[data-testid="agent-model-sub"]');
+await page.waitForSelector('[data-testid="agent-model-group-cloud"]', { timeout: 5000 });
+const c7CloudRow = await page.locator('[data-testid="agent-model-menu"] .pill-menu-item').filter({ hasText: 'E2E 长文模型' }).innerText();
+check('C7 模型选择器按档案显示选型标签', (await page.locator('[data-testid="agent-model-traits"]').count()) === 1 && /适合长上下文/.test(c7CloudRow) && /适合快速问答/.test(c7CloudRow), c7CloudRow.replace(/\s+/g, ' ').slice(0, 60));
+check('C7 云端与离线演示分组不混排', (await page.locator('[data-testid="agent-model-group-offline"]').count()) === 1 && c7CloudRow.includes('E2E 长文模型'), 'cloud + offline groups');
+await page.keyboard.press('Escape');
+await page.waitForFunction(() => !document.querySelector('[data-testid="agent-model-menu"]'), null, { timeout: 5000 });
+
+// 本回合成本是运行中的读数，回合一结束 live 就清了：用观察器把出现过的文案记下来，
+// 免得「两次读取之间刚好跑完」把断言变成随机红。收尾的 usage 紧贴 done，
+// 芯片挂载和卸载可能落在同一次 DOM 提交里，所以新增与移除的节点都要采样。
+const c7AnswersBeforeCost = await page.locator('[data-testid="answer-add-bench"]').count();
+await page.evaluate(() => {
+  window.__c7TurnCost = [];
+  const chipText = (node) => {
+    if (!(node instanceof HTMLElement)) return undefined;
+    const self = node.matches?.('[data-testid="composer-turn-cost"]') ? node : node.querySelector?.('[data-testid="composer-turn-cost"]');
+    return self?.textContent?.replace(/\s+/g, ' ').trim();
+  };
+  const remember = (text) => {
+    if (text && window.__c7TurnCost[window.__c7TurnCost.length - 1] !== text) window.__c7TurnCost.push(text);
+  };
+  window.__c7TurnCostObs = new MutationObserver((records) => {
+    remember(chipText(document.querySelector('[data-testid="composer-turn-cost"]')));
+    for (const record of records) {
+      record.removedNodes.forEach((node) => remember(chipText(node)));
+      record.addedNodes.forEach((node) => remember(chipText(node)));
+    }
+  });
+  window.__c7TurnCostObs.observe(document.body, { childList: true, subtree: true, characterData: true });
+});
+await c7Send(c7Sql);
+// 等的是「这一回合自己产出的新回答」，不是页面上已有的回答——否则等待立刻满足，
+// 观察器只采到发送前那几毫秒，读数根本没来得及出现。
+let c7CostTurnDone = 'ok';
+try {
+  await page.waitForFunction((count) => document.querySelectorAll('[data-testid="answer-add-bench"]').length > count, c7AnswersBeforeCost, { timeout: 60000 });
+} catch {
+  c7CostTurnDone = `回合未在 60s 内跑完（approval=${await page.locator('[data-testid="approval-budget"]').count()}）`;
+}
+const c7TurnCostSamples = await page.evaluate(() => {
+  window.__c7TurnCostObs?.disconnect();
+  return window.__c7TurnCost ?? [];
+});
+check('C7 运行中显示本回合预计成本', c7CostTurnDone === 'ok' && c7TurnCostSamples.some((text) => /本回合\s*≈/.test(text)), c7CostTurnDone === 'ok' ? (c7TurnCostSamples.slice(-1)[0] ?? '（未出现）') : c7CostTurnDone);
+const c7StatsPriced = await c7StatsText();
+check('C7 回合结束显示会话累计成本', (await page.locator('[data-testid="composer-cost"]').count()) === 1 && /本会话\s*≈[<$€¥£]/.test(await page.locator('[data-testid="composer-cost"]').innerText()), c7StatsPriced.slice(0, 80));
+
+// ②前半句：成本显示可以关掉——关掉之后有单价、有用量也不许再冒读数
+await page.click('[data-testid="open-settings"]');
+await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
+await page.click('[data-testid="settings-tab-agent"]');
+await page.click('[data-testid="settings-turn-budget"]', { clickCount: 3 });
+await page.fill('[data-testid="settings-turn-budget"]', '600');
+await page.uncheck('[data-testid="settings-show-cost"]');
+await page.click('[data-testid="settings-save"]');
+await c7NoModal();
+const c7StatsHidden = await c7StatsText();
+check('C7 关闭成本显示后读数消失', (await page.locator('[data-testid="composer-cost"]').count()) === 0 && !/≈/.test(c7StatsHidden), c7StatsHidden.slice(0, 80));
+check('C7 预算设置落库', (await api('/settings')).body.settings.agent.turnTokenBudget === 600, String((await api('/settings')).body.settings.agent.turnTokenBudget));
+
+// ①超限暂停：预算 600，第一次模型调用（含库表上下文）就已越过，于是卡在任何工具执行之前
+const c7CardsBeforeStop = await page.locator('[data-testid="tool-card"]').count();
+await c7Send(c7Sql);
+let c7BudgetShown = 'timeout';
+try {
+  await page.waitForSelector('[data-testid="approval-budget"]', { timeout: 60000 });
+  c7BudgetShown = 'ok';
+} catch {
+  c7BudgetShown = `未弹预算确认（activity=${await page.locator('[data-testid="agent-activity"]').count()}）`;
+}
+const c7ApprovalText = ((await page.locator('.approval-modal').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+const c7PanelText = ((await page.locator('[data-testid="agent-panel"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+check('C7 超出单回合预算时暂停并询问', c7BudgetShown === 'ok' && /已到达 token 预算/.test(c7ApprovalText), c7BudgetShown);
+check('C7 暂停发生在工具执行之前', (await page.locator('[data-testid="tool-card"]').count()) === c7CardsBeforeStop, `${c7CardsBeforeStop} -> ${await page.locator('[data-testid="tool-card"]').count()}`);
+check('C7 预算弹窗说清只数 token', /预算只统计 token 数量，不读取你的问题与查询结果/.test(c7ApprovalText) && /本回合预算/.test(c7ApprovalText) && /已用 .*\/ 预算 /.test(c7ApprovalText), c7ApprovalText.slice(0, 90));
+check('C7 预算不是伪装的工具体：界面上看不到内部标识', !c7PanelText.includes('__budget__') && !c7PanelText.includes('budgetScope'), c7PanelText.slice(0, 60));
+const c7TurnBudgetChip = ((await page.locator('[data-testid="composer-turn-budget"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+check('C7 运行中显示本回合预算进度', (await page.locator('[data-testid="composer-turn-budget"]').count()) === 1 && /本回合 .*\//.test(c7TurnBudgetChip), c7TurnBudgetChip);
+await page.screenshot({ path: join(shots, 'desktop-budget-approval.png') });
+
+// 选「停止」：留下一句是你叫的停，而且不给一个会把同一回合再烧一遍的假「继续」
+await page.click('[data-testid="approval-deny"]');
+// 等的是「落库的那一条」，不是运行中那条横幅：横幅随 aborted 事件立刻出现，而事由消息
+// 要等回合收尾（SSE 关闭 + 客户端重读历史）才进记录。只等横幅就立刻读消息，读到的永远是空的。
+let c7StopNoticed = 'timeout';
+try {
+  await page.waitForFunction(
+    () => [...document.querySelectorAll('[data-testid="transcript-system-notice"]')].some((node) => (node.textContent ?? '').includes('已按你的选择停止')),
+    null,
+    { timeout: 30000 },
+  );
+  c7StopNoticed = 'ok';
+} catch {
+  c7StopNoticed = `未留停止记录（横幅=${await page.locator('[data-testid="turn-stop-notice"]').count()}，${(await c7StatsText()).slice(0, 30)}）`;
+}
+const c7Notices = await page.locator('[data-testid="transcript-system-notice"]').allInnerTexts();
+check('C7 停止后在记录里写明超预算的是哪一档', c7StopNoticed === 'ok' && c7Notices.some((text) => /本回合已用 .*tokens，超出单回合预算/.test(text.replace(/\s+/g, ' '))), (c7Notices.slice(-1)[0] ?? '').replace(/\s+/g, ' ').slice(0, 70));
+check('C7 预算叫停不给「继续」按钮（不是断线，重跑会再花一遍）', (await page.locator('[data-testid="turn-continue"]').count()) === 0);
+// 度量事件是网关在回合收尾时写的，且 /telemetry 按新→旧排（ORDER BY created_at DESC）：
+// 取 ts 最新的一条 agent_turn 等它变成 user-stop。取末尾那条会永远盯住最老的事件。
+const c7StopAt = Date.now() - 3 * 60 * 1000;
+let c7LastTurnEvent = {};
+for (let i = 0; i < 40; i += 1) {
+  const events = ((await api('/telemetry')).body?.events ?? []).filter(
+    (event) => event.type === 'agent_turn' && Date.parse(event.ts) >= c7StopAt,
+  );
+  c7LastTurnEvent = events.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))[0] ?? {};
+  if (c7LastTurnEvent.stopReason === 'user-stop') break;
+  await new Promise((r) => setTimeout(r, 250));
+}
+check('C7 停止的回合计入本地度量而不是丢掉', c7LastTurnEvent.stopReason === 'user-stop' && Number(c7LastTurnEvent.steps) >= 0, JSON.stringify(c7LastTurnEvent));
+check('C7 验收③：度量只有计数与档位，不含问题/SQL 文本', Object.keys(c7LastTurnEvent).filter((key) => key !== 'type' && key !== 'ts').sort().join(',') === 'durationMs,modelTier,steps,stopReason,tokenBucket' && !JSON.stringify(c7LastTurnEvent).includes('orders'), JSON.stringify(c7LastTurnEvent));
+
+// 选「继续」：同一档预算在本回合内不再重复问，回合照常跑完
+const c7BenchBefore = await page.locator('[data-testid="answer-add-bench"]').count();
+const c7NoticesBefore = await page.locator('[data-testid="transcript-system-notice"]').count();
+await c7Send(c7Sql);
+let c7AskAgain = 'timeout';
+try {
+  await page.waitForSelector('[data-testid="approval-budget"]', { timeout: 60000 });
+  c7AskAgain = 'ok';
+} catch {
+  c7AskAgain = '第二次未再询问';
+}
+check('C7 上一回合的停止不影响下一回合的询问', c7AskAgain === 'ok', c7AskAgain);
+await page.click('[data-testid="approval-allow-once"]');
+let c7Resumed = 'timeout';
+try {
+  await page.waitForFunction((count) => document.querySelectorAll('[data-testid="answer-add-bench"]').length > count, c7BenchBefore, { timeout: 60000 });
+  c7Resumed = 'ok';
+} catch {
+  c7Resumed = `继续后回合未跑完（approval=${await page.locator('[data-testid="approval-budget"]').count()}）`;
+}
+check('C7 选择继续后本回合跑完且不再追问', c7Resumed === 'ok' && (await page.locator('[data-testid="approval-budget"]').count()) === 0 && (await page.locator('[data-testid="transcript-system-notice"]').count()) === c7NoticesBefore, c7Resumed);
+
+// 会话档：超限发生在回合开头（一次模型调用都没花），给的是「本会话内不再询问」
+await page.click('[data-testid="open-settings"]');
+await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
+await page.click('[data-testid="settings-tab-agent"]');
+await page.click('[data-testid="settings-turn-budget"]', { clickCount: 3 });
+await page.fill('[data-testid="settings-turn-budget"]', '0');
+await page.fill('[data-testid="settings-session-budget"]', '1');
+await page.check('[data-testid="settings-show-cost"]');
+await page.click(`[data-testid="model-config-delete-${c7CloudId}"]`);
+// 删的正是当前编辑的那份配置，编辑器会跟着收起——清单价前要重新展开 default
+await page.click('[data-testid="model-config-edit-default"]');
+await page.waitForSelector('[data-testid="model-config-editor"]', { timeout: 5000 });
+await c7OpenProfile();
+await c7FillPrice('model-pricing-input', '');
+await c7FillPrice('model-pricing-output', '');
+await c7FillPrice('model-pricing-currency', '');
+await page.click('[data-testid="model-config-commit"]');
+await page.waitForSelector('[data-testid="model-config-editor"]', { state: 'detached', timeout: 10000 });
+await page.click('[data-testid="settings-save"]');
+await c7NoModal();
+const c7RestoredAgent = (await api('/settings')).body.settings.agent;
+check('C7 单价清空后回到「不显示」', c7RestoredAgent.modelProfiles?.local?.pricing?.inputPer1M === undefined && !/≈/.test(await c7StatsText()), JSON.stringify(c7RestoredAgent.modelProfiles?.local?.pricing));
+check('C7 删掉的服务商不再出现在选择器里', (c7RestoredAgent.modelConfigs ?? []).length === 1, `${(c7RestoredAgent.modelConfigs ?? []).length} configs`);
+await c7Send('看看有哪些表');
+let c7SessionAsked = 'timeout';
+try {
+  await page.waitForSelector('[data-testid="approval-budget"]', { timeout: 40000 });
+  c7SessionAsked = 'ok';
+} catch {
+  c7SessionAsked = `回合开头未拦（${(await c7StatsText()).slice(0, 40)}）`;
+}
+const c7SessionText = ((await page.locator('.approval-modal').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+check('C7 会话预算在回合开头先问一次', c7SessionAsked === 'ok' && /会话预算/.test(c7SessionText) && /本会话累计已用/.test(c7SessionText), c7SessionText.slice(0, 80));
+await page.click('[data-testid="approval-budget-session"]');
+let c7SessionDone = 'timeout';
+try {
+  await page.waitForFunction(() => (document.querySelector('.agent-transcript')?.textContent ?? '').includes('张表'), null, { timeout: 40000 });
+  c7SessionDone = 'ok';
+} catch {
+  c7SessionDone = `放行后未跑完（approval=${await page.locator('[data-testid="approval-budget"]').count()}）`;
+}
+check('C7 会话内不再询问后同会话不再打断', c7SessionDone === 'ok' && (await page.locator('[data-testid="approval-budget"]').count()) === 0, c7SessionDone);
+check('C7 输入框上方显示会话预算进度', (await page.locator('[data-testid="composer-budget"]').count()) === 1 && /本会话 .*\//.test(await page.locator('[data-testid="composer-budget"]').innerText()), (await page.locator('[data-testid="composer-budget"]').innerText().catch(() => '')).replace(/\s+/g, ' '));
+
+// 收尾：预算清零、成本开关恢复，后面还有别的用例要用同一个网关设置
+await page.click('[data-testid="open-settings"]');
+await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
+await page.click('[data-testid="settings-tab-agent"]');
+await page.click('[data-testid="settings-session-budget"]', { clickCount: 3 });
+await page.fill('[data-testid="settings-session-budget"]', '0');
+await page.click('[data-testid="settings-save"]');
+await c7NoModal();
+const c7FinalAgent = (await api('/settings')).body.settings.agent;
+check('C7 预算恢复为不限', c7FinalAgent.turnTokenBudget === 0 && c7FinalAgent.sessionTokenBudget === 0 && c7FinalAgent.showCost === true, JSON.stringify({ t: c7FinalAgent.turnTokenBudget, s: c7FinalAgent.sessionTokenBudget, c: c7FinalAgent.showCost }));
+check('C7 推理档位未被成本/预算设置顺手清掉', (c7FinalAgent.modelProfiles?.local?.reasoningTiers ?? []).length === 4, `${(c7FinalAgent.modelProfiles?.local?.reasoningTiers ?? []).length} tiers`);
+// B2 那段要数「设置已保存」的条数：这里等自己的 toast 全部过期，别串台
+await page.waitForFunction(() => document.querySelectorAll('.toast').length === 0, null, { timeout: 8000 }).catch(() => {});
+
 await page.fill('[data-testid="agent-input"]', '给数据库做一次体检');
 await page.click('[data-testid="agent-send"]');
 await page.waitForFunction(() => document.querySelector('.agent-transcript')?.textContent?.includes('体检完成'), { timeout: 30000 });

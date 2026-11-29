@@ -522,6 +522,27 @@ export interface ModelReasoningTier {
 }
 
 /**
+ * 模型单价，单位是「每 100 万 token」。这是用户自己按服务商报价填的声明值：
+ * 我们不去抓价目表（会随页面改版悄悄失真），也不在没填时猜一个。
+ */
+export interface ModelPricing {
+  /** 币种代码（USD / CNY / …）；留空时界面不加货币符号。 */
+  currency?: string;
+  /** 输入单价；未填按 0 计（但只要有一项填了就算「有单价」，见 cost.ts）。 */
+  inputPer1M?: number;
+  /** 输出单价。 */
+  outputPer1M?: number;
+  /** 缓存命中读取单价；未填时命中的 token 按输入单价计，成本会偏高。 */
+  cacheReadPer1M?: number;
+}
+
+/**
+ * 模型档案里的能力标签。`long_context` 不在此列由用户勾选——它由 contextWindow
+ * 推导（见 cost.ts 的 modelTraits），避免勾选框和窗口数字各说一套。
+ */
+export type ModelTrait = 'long_context' | 'fast_qa' | 'code';
+
+/**
  * 单个模型的能力档案，按模型名存在 AgentSettings.modelProfiles 里。
  * 推理与输入模态缺省代表未知，调用方必须按最保守的行为处理（不发推理参数、不收图）；
  * 窗口与输出上限相反，缺省用 `providers/profile.ts` 的默认档位（256K/32K），
@@ -538,6 +559,10 @@ export interface ModelProfile {
   reasoning?: boolean;
   /** 档位表；顺序即界面顺序。 */
   reasoningTiers?: ModelReasoningTier[];
+  /** 单价；没填时界面无成本读数（不显示 0）。 */
+  pricing?: ModelPricing;
+  /** 能力标签，用于模型选择器辅助决策；long_context 由 contextWindow 推导，不必重复声明。 */
+  traits?: ModelTrait[];
 }
 
 /** 服务商下的一个模型：id 是发给接口的模型名，name 是界面展示名。 */
@@ -573,6 +598,15 @@ export interface AgentSettings {
   snapshotBeforeWrite: boolean;
   /** 上下文压缩阈值：占模型上下文窗口的百分比（0-100，默认 70）。超过即压缩历史。 */
   compactionThreshold: number;
+  /**
+   * 单回合 token 预算（输入+输出合计）。0 或未填表示不限。
+   * 用 token 而不是金额做单位：单价可能没填，而预算要在这之前就能生效。
+   */
+  turnTokenBudget?: number;
+  /** 单会话 token 预算（累计输入+输出）。0 或未填表示不限。 */
+  sessionTokenBudget?: number;
+  /** 是否在状态条显示成本估算。单价缺失时本来就不显示，这个开关管的是「有单价也不想看」。 */
+  showCost?: boolean;
   /** 按模型名保存的能力档案。 */
   modelProfiles?: Record<string, ModelProfile>;
   /** 当前模型选用的推理档位（对应 modelProfiles[model].reasoningTiers 的 level）。 */
@@ -739,6 +773,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     followUpSuggestions: true,
     snapshotBeforeWrite: true,
     compactionThreshold: 70,
+    // 预算默认关闭：0 在 runtime 里就是「不设限」，与改造前行为一致。
+    turnTokenBudget: 0,
+    sessionTokenBudget: 0,
+    showCost: true,
   },
   embedding: {
     provider: 'none',

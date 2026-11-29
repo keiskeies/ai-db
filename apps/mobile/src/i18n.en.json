@@ -352,5 +352,10 @@
   "模式 · @ 引用表 · 图片随消息发送": " mode · @ references a table · images send with the message",
   "当前库的数据库工具": "Database tools for the current connection",
   "需要数据源或参数？打开命令工作流": "Need a data source or parameters? Open command workflows",
-  "离线演示模型没有远程模型列表": "The offline demo model has no remote model list."
+  "离线演示模型没有远程模型列表": "The offline demo model has no remote model list.",
+  "已到达 token 预算": "Token budget reached",
+  "已用 {0} / 预算 {1} token": "{0} used of a {1} token budget",
+  "预算只统计 token 数量，不读取你的问题与查询结果。": "The budget only counts tokens. Your questions and query results are never read.",
+  "停止本回合": "Stop this turn",
+  "继续本回合": "Continue this turn"
 }

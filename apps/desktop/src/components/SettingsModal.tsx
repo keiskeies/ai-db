@@ -24,11 +24,12 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
-import type { AgentModelConfig, AgentModelEntry, AppSettings, AuditEntry, BackupInfo, ModelInputModality, ModelProfile, ModelReasoningTier, ProviderKind, ProviderPreset } from '@aidb/core';
+import type { AgentModelConfig, AgentModelEntry, AppSettings, AuditEntry, BackupInfo, ModelInputModality, ModelPricing, ModelProfile, ModelReasoningTier, ModelTrait, ProviderKind, ProviderPreset } from '@aidb/core';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_REASONING_TIERS,
+  LONG_CONTEXT_MIN_TOKENS,
   TIER_LEVELS,
   contextWindowOf,
   formatTokenSize,
@@ -910,6 +911,32 @@ export function SettingsModal() {
                     <input className="input" type="number" min={1} max={100} step={1} value={form.agent.compactionThreshold} onChange={(e) => setAgent({ compactionThreshold: Number(e.target.value) })} />
                     <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{tr("占模型上下文窗口的百分比，超过即压缩历史对话")}</div>
                   </div>
+                  <div className="field">
+                    <label>{tr("单回合 token 预算")}</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      step={1000}
+                      value={form.agent.turnTokenBudget ?? 0}
+                      onChange={(e) => setAgent({ turnTokenBudget: Math.max(0, Math.floor(Number(e.target.value) || 0)) })}
+                      data-testid="settings-turn-budget"
+                    />
+                    <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{tr("输入+输出合计。超限后 Agent 在下一次工具调用前暂停询问；0 = 不限。")}</div>
+                  </div>
+                  <div className="field">
+                    <label>{tr("单会话 token 预算")}</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      step={1000}
+                      value={form.agent.sessionTokenBudget ?? 0}
+                      onChange={(e) => setAgent({ sessionTokenBudget: Math.max(0, Math.floor(Number(e.target.value) || 0)) })}
+                      data-testid="settings-session-budget"
+                    />
+                    <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{tr("整个会话累计。超限后每回合开头会先问一次；0 = 不限。")}</div>
+                  </div>
                 </div>
                 <label className="checkbox">
                   <input type="checkbox" checked={form.agent.autoMemory} onChange={(e) => setAgent({ autoMemory: e.target.checked })} />
@@ -925,6 +952,14 @@ export function SettingsModal() {
                 <label className="checkbox">
                   <input type="checkbox" checked={form.agent.snapshotBeforeWrite} onChange={(e) => setAgent({ snapshotBeforeWrite: e.target.checked })} />
                   {t('snapshotBeforeWrite')}{tr("（破坏性操作前自动 SQL dump） ")}</label>
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={form.agent.showCost !== false}
+                    onChange={(e) => setAgent({ showCost: e.target.checked })}
+                    data-testid="settings-show-cost"
+                  />
+                  {tr("显示成本估算（按模型档案里的单价，仅当填了单价才显示；不上传任何内容，只统计 token 数量） ")}</label>
                 <p className="desc">{tr("权限策略：只读 → 拒绝写；询问 → 写/DDL 需确认；自动 → 仅破坏性需确认；全自动 → 全部放行（生产环境破坏性操作仍需确认）。所有调用写入审计。")}</p>
               </div>
                 <div className="settings-section settings-section-wide">
@@ -1363,6 +1398,29 @@ function ModelProfileEditor({
 
   const setTiers = (next: ModelReasoningTier[]) => onPatch({ reasoningTiers: next });
 
+  /** 单价输入：空串是「没填」而不是 0——填 0 是「这个模型不要钱」，两者在界面上必须区分。 */
+  const patchPrice = (key: 'inputPer1M' | 'outputPer1M' | 'cacheReadPer1M', raw: string) => {
+    const text = raw.trim();
+    const next: ModelPricing = { ...(profile?.pricing ?? {}) };
+    if (!text) delete next[key];
+    else {
+      const value = Number(text);
+      if (Number.isFinite(value) && value >= 0) next[key] = value;
+      else delete next[key];
+    }
+    onPatch({ pricing: next });
+  };
+
+  const toggleTrait = (trait: ModelTrait) => {
+    // long_context 由窗口推导，不在这里写：勾了也不生效，还会留下一个永远去不掉的标签
+    const next = new Set<ModelTrait>((profile?.traits ?? []).filter((item) => item !== 'long_context'));
+    if (next.has(trait)) next.delete(trait);
+    else next.add(trait);
+    onPatch({ traits: [...next] });
+  };
+
+  const longContext = (profile?.contextWindow ?? 0) >= LONG_CONTEXT_MIN_TOKENS;
+
   /** 标准档位用尽后仍要保证 level 唯一，否则聊天面板的下拉会出现重复 key。 */
   const nextLevel = (taken: Set<string>) => {
     const free = levels.find((level) => !taken.has(level));
@@ -1418,6 +1476,79 @@ function ModelProfileEditor({
             <input type="checkbox" checked={inputs.includes('image')} onChange={() => toggleInput('image')} data-testid="model-input-image" /> {tr(" 图片 ")}</label>
         </div>
         <span className="hint">{tr("勾选「图片」后聊天面板才能贴图；两项都不选按仅文本处理。")}</span>
+      </div>
+      <div className="field">
+        <label>{tr("能力标签")}</label>
+        <div className="row gap-6" data-testid="model-traits">
+          <label className="checkbox">
+            <input type="checkbox" checked={longContext} disabled /> {tr(" 适合长上下文 ")}
+            <span className="muted">{tr("（上下文窗口 ≥ 128k 自动标记） ")}</span>
+          </label>
+          <label className="checkbox">
+            <input type="checkbox" checked={(profile?.traits ?? []).includes('fast_qa')} onChange={() => toggleTrait('fast_qa')} data-testid="model-trait-fast" /> {tr(" 适合快速问答 ")}</label>
+          <label className="checkbox">
+            <input type="checkbox" checked={(profile?.traits ?? []).includes('code')} onChange={() => toggleTrait('code')} data-testid="model-trait-code" /> {tr(" 适合代码 ")}</label>
+        </div>
+        <span className="hint">{tr("模型选择器会按这些标签提示选型；标签由你声明，程序不猜。")}</span>
+      </div>
+      <div className="field">
+        <label>{tr("单价（每 100 万 token）")}</label>
+        <div className="model-profile-grid pricing-grid" data-testid="model-pricing">
+          <div className="field">
+            <label>{tr("币种")}</label>
+            <input
+              className="input mono"
+              key={`cur-${model}`}
+              defaultValue={profile?.pricing?.currency ?? ''}
+              placeholder="USD / CNY"
+              onBlur={(e) => onPatch({ pricing: { ...(profile?.pricing ?? {}), currency: e.target.value.trim() || undefined } })}
+              data-testid="model-pricing-currency"
+            />
+          </div>
+          <div className="field">
+            <label>{tr("输入")}</label>
+            <input
+              className="input mono"
+              key={`pin-${model}`}
+              type="number"
+              min={0}
+              step={0.01}
+              defaultValue={profile?.pricing?.inputPer1M ?? ''}
+              placeholder={tr("未填")}
+              onBlur={(e) => patchPrice('inputPer1M', e.target.value)}
+              data-testid="model-pricing-input"
+            />
+          </div>
+          <div className="field">
+            <label>{tr("输出")}</label>
+            <input
+              className="input mono"
+              key={`pout-${model}`}
+              type="number"
+              min={0}
+              step={0.01}
+              defaultValue={profile?.pricing?.outputPer1M ?? ''}
+              placeholder={tr("未填")}
+              onBlur={(e) => patchPrice('outputPer1M', e.target.value)}
+              data-testid="model-pricing-output"
+            />
+          </div>
+          <div className="field">
+            <label>{tr("缓存读（可选）")}</label>
+            <input
+              className="input mono"
+              key={`pcache-${model}`}
+              type="number"
+              min={0}
+              step={0.01}
+              defaultValue={profile?.pricing?.cacheReadPer1M ?? ''}
+              placeholder={tr("未填")}
+              onBlur={(e) => patchPrice('cacheReadPer1M', e.target.value)}
+              data-testid="model-pricing-cache"
+            />
+          </div>
+        </div>
+        <span className="hint">{tr("按服务商当前报价自行填写，程序不抓价目表：页面改版会让抓取到的价格悄悄失真。留空即不显示成本估算，也不会编一个数字。")}</span>
       </div>
       <div className="model-profile-switch">
         <label>
