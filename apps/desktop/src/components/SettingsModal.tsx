@@ -70,6 +70,8 @@ export function SettingsModal() {
   const settings = useApp((s) => s.settings);
   const t = useApp((s) => s.t);
   const density = useApp((s) => s.density);
+  const layout = useApp((s) => s.layout);
+  const setLayout = useApp((s) => s.setLayout);
   const setDensity = useApp((s) => s.setDensity);
   const setOpen = useApp((s) => s.setSettingsOpen);
   const saveSettings = useApp((s) => s.saveSettings);
@@ -778,6 +780,18 @@ export function SettingsModal() {
                     >
                       <Option value="compact">{tr("紧凑")}</Option>
                       <Option value="comfortable">{tr("舒适")}</Option>
+                    </Select>
+                  </div>
+                  <div className="field">
+                    <label>{tr("布局")}</label>
+                    <Select
+                      className="select"
+                      value={layout}
+                      onChange={(e) => setLayout(e.target.value as 'focus' | 'classic')}
+                      data-testid="layout-select"
+                    >
+                      <Option value="focus">{tr("专注")}</Option>
+                      <Option value="classic">{tr("经典")}</Option>
                     </Select>
                   </div>
                   <div className="field">

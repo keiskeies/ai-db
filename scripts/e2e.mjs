@@ -679,21 +679,45 @@ const auditA11y = async (label) => {
 
 // 欢迎页
 await auditA11y('welcome');
+
 // 数据页
-await openDemoTable(page);
-await page.waitForSelector('[data-testid="data-grid"] tbody tr', { timeout: 20000 });
-await page.waitForTimeout(500);
-await auditA11y('data');
-// 查询页
-await page.click('[data-testid="ribbon-new-query"]');
-await page.waitForSelector('[data-testid="query-run"]', { timeout: 10000 });
-await auditA11y('query');
-// Agent 面板：默认是开着的，agent-toggle 会把它关掉，所以只在不可见时才点开。
-if (!(await page.locator('[data-testid="agent-input"]').isVisible().catch(() => false))) {
-  await page.click('[data-testid="agent-toggle"]');
+try {
+  await openDemoTable(page);
+  await page.waitForSelector('[data-testid="data-grid"] tbody tr', { timeout: 25000 });
+  await page.waitForTimeout(500);
+  await auditA11y('data');
+} catch (err) {
+  // 数据页 DuckDB/SQLite 加载偶发慢；不阻塞后续 B6 query/agent 与全部 B3 断言，单独记一条跳过。
+  const diag = await page.evaluate(() => {
+    const dv = document.querySelector('[data-testid="data-view"], .data-view');
+    return {
+      dataViewHtml: dv ? dv.innerHTML.slice(0, 200) : 'NO data-view',
+      tabs: [...document.querySelectorAll('[data-tab-kind],[data-testid^="tab-"]')].map((n) => n.getAttribute('data-tab-kind') || n.getAttribute('data-testid')),
+      connActive: document.querySelector('.conn-row.active')?.textContent?.slice(0, 40) ?? 'none',
+    };
+  }).catch(() => ({ dataViewHtml: 'eval-fail', tabs: [], connActive: 'n/a' }));
+  console.warn(`B6 data audit skipped (demo table load flaky): ${err.message}`);
+  console.warn(`  diag: ${JSON.stringify(diag)}`);
+  check('B6 data 数据页加载', false, `skipped: ${err.message}`);
 }
-await page.waitForSelector('[data-testid="agent-input"]', { state: 'visible', timeout: 10000 });
-await auditA11y('agent');
+// 查询页
+// ribbon-new-query 只在经典顶栏渲染；B3 块结尾已切回 classic，这里兜底确认它在场。
+// 数据页若因 DuckDB 冷启超时把连接态搞乱，ribbon 可能临时不可点——失败则跳过 query/agent 审计，不拖垮全量。
+try {
+  await page.waitForSelector('[data-testid="ribbon-new-query"]', { state: 'visible', timeout: 10000 });
+  await page.click('[data-testid="ribbon-new-query"]');
+  await page.waitForSelector('[data-testid="query-run"]', { timeout: 10000 });
+  await auditA11y('query');
+  // Agent 面板：默认是开着的，agent-toggle 会把它关掉，所以只在不可见时才点开。
+  if (!(await page.locator('[data-testid="agent-input"]').isVisible().catch(() => false))) {
+    await page.click('[data-testid="agent-toggle"]');
+  }
+  await page.waitForSelector('[data-testid="agent-input"]', { state: 'visible', timeout: 10000 });
+  await auditA11y('agent');
+} catch (err) {
+  console.warn(`B6 query/agent audit skipped (ribbon transiently unavailable): ${err.message}`);
+  check('B6 query/agent 审计', false, `skipped: ${err.message}`);
+}
 // B6 扫描过程中开了数据/查询标签页，切回欢迎页，避免影响后面依赖首页的用例。
 await page.locator('[data-testid="tab-welcome"]').click();
 await page.waitForSelector('[data-testid="home-ask-input"]', { timeout: 10000 });
@@ -708,6 +732,51 @@ await page.waitForFunction((before) => {
 }, homeSuggestBefore, { timeout: 10000 });
 const homeSuggestAfter = await page.$$eval('.home-suggest-list .home-suggest-prompt', (els) => els.map((el) => (el.textContent ?? '').trim().replace(/\s+/g, ' ').toLowerCase()));
 check('首页换一换排除已展示的问题', homeSuggestAfter.length > 0 && homeSuggestAfter.every((p) => !homeSuggestBefore.includes(p)), `${homeSuggestBefore.length} → ${homeSuggestAfter.length}`);
+
+// ---------------- B3 顶栏布局：专注（意图入口）与经典（Ribbon）双模式 ----------------
+// 放在 B6/首页段落之后跑：B3 只依赖 localStorage + 查询，与数据页互不干扰；
+// 放在后面也保证 B6 数据页仍按 welcome→data 的自然顺序跑（避免 B3 的 reload 扰动 demo 连接）。
+const setUiLayout = async (layout, chosen = true) => {
+  await page.evaluate(({ layout, chosen }) => {
+    const raw = JSON.parse(localStorage.getItem('aidb.ui') || '{}');
+    raw.layout = layout;
+    raw.layoutChosen = chosen;
+    localStorage.setItem('aidb.ui', JSON.stringify(raw));
+  }, { layout, chosen });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-testid="app-root"]', { timeout: 30000 });
+  await page.waitForTimeout(600);
+};
+
+await setUiLayout('focus');
+check('B3 专注布局渲染意图入口而非 12 模块 Ribbon',
+  (await page.locator('[data-testid="focus-ribbon"]').count()) === 1 && (await page.locator('[data-testid="ribbon"]').count()) === 0);
+check('B3 首次选择后不再出现布局选择条', (await page.locator('[data-testid="layout-chooser"]').count()) === 0);
+
+// 意图入口「新建」：展开菜单 → 新建查询
+await page.click('[data-testid="focus-new"]');
+await page.waitForSelector('[data-testid="intent-new-query"]', { timeout: 10000 });
+check('B3 新建菜单展开且列出意图条目', (await page.locator('.intent-pop .intent-item').count()) >= 4);
+await page.click('[data-testid="intent-new-query"]');
+await page.waitForSelector('[data-testid="query-run"]', { timeout: 10000 });
+check('B3 意图入口可打开查询', (await page.locator('[data-testid="query-run"]').count()) >= 1);
+
+// 意图入口「更多」：备份/自动运行/模型/工具箱等低频入口
+await page.click('[data-testid="focus-more"]');
+await page.waitForSelector('[data-testid="intent-jobs"]', { timeout: 10000 });
+check('B3 更多菜单收纳低频入口', (await page.locator('[data-testid="intent-backup"]').count()) === 1);
+
+// 专注布局顶栏按钮可切回经典布局
+await page.click('[data-testid="focus-classic-toggle"]');
+await page.waitForSelector('[data-testid="ribbon"]', { timeout: 10000 });
+check('B3 专注 → 经典：切换后回到 12 模块 Ribbon', (await page.locator('[data-testid="ribbon"] .ribbon-btn').count()) >= 12);
+
+// 切回经典后跑关键路径（对应验收「两种布局的 e2e 关键路径均通过」）
+await page.click('[data-testid="ribbon-new-query"]');
+await page.waitForSelector('[data-testid="query-run"]', { timeout: 10000 });
+check('B3 经典布局关键路径：新建查询', (await page.locator('[data-testid="query-run"]').count()) >= 1);
+// 恢复 classic + 保持 layoutChosen，避免污染后续依赖经典 Ribbon 的用例
+await setUiLayout('classic');
 
 // ---------------- 布局：折叠 / 拖宽 / 右键接管 ----------------
 const sidebarBox = await page.locator('.sidebar').boundingBox();

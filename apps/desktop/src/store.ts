@@ -183,6 +183,10 @@ interface UiPrefs {
   filterStates?: Record<string, { draft: string; applied: string }>;
   /** 显示密度（docs/28 B6）：compact 保留默认紧凑，comfortable 放大行高；纯本机外观偏好 */
   density?: 'compact' | 'comfortable';
+  /** 顶栏布局（docs/28 B3）：focus=专注（意图入口），classic=经典（12 模块 Ribbon）；首次未选默认 classic */
+  layout?: 'focus' | 'classic';
+  /** 布局是否已被用户选定（首次启动选一次后即可跳过，之后在设置里切换） */
+  layoutChosen?: boolean;
   /** 首次运行 3 步引导（docs/28 A2）：只落本地，不上服务端；dismissed 一键关闭，completed 记录已完成的步骤 */
   onboarding?: { dismissed?: boolean; completed?: number[] };
 }
@@ -364,6 +368,12 @@ interface AppStore {
   /** 显示密度（docs/28 B6）：compact / comfortable，本机持久化并同步到 <html data-density> */
   density: 'compact' | 'comfortable';
   setDensity: (density: 'compact' | 'comfortable') => void;
+  /** 顶栏布局（docs/28 B3）：focus=专注，classic=经典 Ribbon */
+  layout: 'focus' | 'classic';
+  setLayout: (layout: 'focus' | 'classic') => void;
+  /** 布局是否已被用户选定（首次选一次后跳过引导卡） */
+  layoutChosen: boolean;
+  setLayoutChosen: () => void;
   setAgentWidth: (width: number, persist?: boolean) => void;
   openContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
   closeContextMenu: () => void;
@@ -693,6 +703,8 @@ export const useApp = create<AppStore>((set, get) => ({
   sidebarOpen: readUiPrefs().sidebarOpen ?? true,
   sidebarWidth: readUiPrefs().sidebarWidth ?? 244,
   density: readUiPrefs().density ?? 'compact',
+  layout: readUiPrefs().layout ?? 'classic',
+  layoutChosen: readUiPrefs().layoutChosen ?? false,
   groupOrder: readUiPrefs().groupOrder ?? [],
   connectionOrder: readUiPrefs().connectionOrder ?? [],
   hiddenColumns: readUiPrefs().hiddenColumns ?? {},
@@ -1295,6 +1307,17 @@ export const useApp = create<AppStore>((set, get) => ({
     set({ density });
     document.documentElement.dataset.density = density;
     saveUiPrefs({ density });
+  },
+
+  setLayout: (layout) => {
+    set({ layout, layoutChosen: true });
+    document.documentElement.dataset.layout = layout;
+    saveUiPrefs({ layout, layoutChosen: true });
+  },
+
+  setLayoutChosen: () => {
+    set({ layoutChosen: true });
+    saveUiPrefs({ layoutChosen: true });
   },
 
   setAgentWidth: (width, persist) => {

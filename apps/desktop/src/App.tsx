@@ -1,7 +1,8 @@
-import { useEffect, useState, lazy, Suspense, type ReactNode } from 'react';
+import { useEffect, useState, useRef, lazy, Suspense, type ReactNode } from 'react';
 import type { ContextMenuItem } from './store';
 import { desktopBridge, type OpenTablePayload } from './lib/desktop';
 import { installAppMenu, runMenuCommand } from './lib/appMenu';
+import { FOCUS_CREATE, FOCUS_MORE, runLayoutEntry, type LayoutEntry } from './layout/entries';
 import { PANE, computePaneLayout } from './lib/layout';
 import {
   Archive,
@@ -9,6 +10,7 @@ import {
   Boxes,
   Clipboard,
   Copy,
+  ChevronDown,
   PanelLeft,
   Scissors,
   Braces,
@@ -16,14 +18,18 @@ import {
   Clock,
   Eye,
   History,
+  Layout,
   LayoutDashboard,
   Moon,
+  MoreHorizontal,
   Network,
+  Plus,
   Settings,
   Sun,
   Table2,
   TerminalSquare,
   Users,
+  X,
 } from 'lucide-react';
 import { useApp } from './store';
 import { AskHost } from './components/AskDialog';
@@ -105,6 +111,76 @@ function RibbonButton({
       <span className="ribbon-icon">{icon}</span>
       <span className="ribbon-label">{label}</span>
     </button>
+  );
+}
+
+/**
+ * 专注布局的意图菜单（docs/28 B3）：「＋新建」「⋯更多」两个入口。
+ * 自包含的下拉——点击按钮展开，点外部 / Esc 关闭；条目走注册表 runLayoutEntry。
+ */
+function IntentMenu({
+  trigger,
+  triggerTestId,
+  entries,
+  menuTestId,
+  label,
+}: {
+  trigger: ReactNode;
+  triggerTestId: string;
+  entries: readonly LayoutEntry[];
+  menuTestId: string;
+  label: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const hostRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (hostRef.current && !hostRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  return (
+    <div className="intent-menu" ref={hostRef} data-testid={menuTestId}>
+      <button
+        className="intent-trigger"
+        data-testid={triggerTestId}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        {trigger}
+        <span className="intent-trigger-label">{label}</span>
+        <ChevronDown size={13} className={`intent-caret ${open ? 'open' : ''}`} />
+      </button>
+      {open ? (
+        <div className="intent-pop" role="menu">
+          {entries.map((entry) => (
+            <button
+              key={entry.id}
+              className="intent-item"
+              role="menuitem"
+              data-testid={`intent-${entry.id}`}
+              onClick={() => {
+                runLayoutEntry(entry.id);
+                setOpen(false);
+              }}
+            >
+              {tr(entry.label)}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -191,6 +267,10 @@ export default function App() {
   const sidebarOpen = useApp((s) => s.sidebarOpen);
   const toggleSidebar = useApp((s) => s.toggleSidebar);
   const density = useApp((s) => s.density);
+  const topLayout = useApp((s) => s.layout);
+  const setTopLayout = useApp((s) => s.setLayout);
+  const setLayoutChosen = useApp((s) => s.setLayoutChosen);
+  const layoutChosen = useApp((s) => s.layoutChosen);
   const sidebarWidth = useApp((s) => s.sidebarWidth);
   const setSidebarWidth = useApp((s) => s.setSidebarWidth);
   const agentWidth = useApp((s) => s.agentWidth);
@@ -418,7 +498,35 @@ export default function App() {
         </div>
       )}
 
-      <div className="ribbon-shell">
+      <div className={`ribbon-shell${topLayout === 'focus' ? ' layout-focus' : ' layout-classic'}`}>
+        {topLayout === 'focus' ? (
+          <div className="ribbon focus-ribbon" data-testid="focus-ribbon">
+            <RibbonGradients />
+            <IntentMenu
+              trigger={<Plus size={15} />}
+              triggerTestId="focus-new"
+              menuTestId="focus-new-menu"
+              label={tr("新建")}
+              entries={FOCUS_CREATE}
+            />
+            <IntentMenu
+              trigger={<MoreHorizontal size={15} />}
+              triggerTestId="focus-more"
+              menuTestId="focus-more-menu"
+              label={tr("更多")}
+              entries={FOCUS_MORE}
+            />
+            <div className="spacer" />
+            <button
+              className="icon-btn focus-layout-toggle"
+              data-testid="focus-classic-toggle"
+              title={tr("切换到经典布局")}
+              onClick={() => setTopLayout('classic')}
+            >
+              <Layout size={15} />
+            </button>
+          </div>
+        ) : (
         <div className="ribbon" data-testid="ribbon">
           <RibbonGradients />
           <RibbonButton icon={<Cable size={20} />} label={tr("连接")} tone="teal" onClick={() => openConnectionEditor('new')} />
@@ -458,13 +566,46 @@ export default function App() {
             onClick={() => openDashboard()}
             testId="ribbon-dashboard"
           />
+          <div className="spacer" />
+          <button
+            className="icon-btn focus-layout-toggle"
+            data-testid="classic-focus-toggle"
+            title={tr("切换到专注布局")}
+            onClick={() => setTopLayout('focus')}
+          >
+            <Layout size={15} />
+          </button>
         </div>
+        )}
         {nativeWindowChrome ? (
           <div className="ribbon-tools">
             {windowTools}
           </div>
         ) : null}
       </div>
+
+      {layoutChosen ? null : connections.length === 0 ? (
+        <div className="layout-chooser" data-testid="layout-chooser" role="note" aria-label={tr("选择顶栏布局")}>
+          <span className="layout-chooser-lead">{tr("首次使用：选择顶栏布局")}</span>
+          <button
+            className="layout-chooser-opt"
+            data-testid="layout-chooser-focus"
+            onClick={() => setTopLayout('focus')}
+          >
+            <Layout size={13} /> {tr("专注")} · {tr("意图入口 + 命令面板")}
+          </button>
+          <button
+            className="layout-chooser-opt"
+            data-testid="layout-chooser-classic"
+            onClick={() => setTopLayout('classic')}
+          >
+            <Layout size={13} /> {tr("经典")} · {tr("完整 Ribbon")}
+          </button>
+          <button className="icon-btn layout-chooser-skip" title={tr("跳过")} aria-label={tr("跳过")} onClick={setLayoutChosen}>
+            <X size={12} />
+          </button>
+        </div>
+      ) : null}
 
       <div className="shell" style={{ ['--sidebar-w' as string]: `${effectiveSidebar}px`, ['--agent-w' as string]: `${effectiveAgent}px` }}>
         {sidebarOpen ? (
