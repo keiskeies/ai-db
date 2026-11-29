@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Copy, Trash2 } from 'lucide-react';
 import type { ResultField } from '@aidb/core';
 import { formatCell, truncate } from '../lib/format';
@@ -28,6 +28,11 @@ export interface DataGridProps {
   onRowActivate?: (rowIndex: number) => void;
   /** 不渲染的列名；回调仍用原始列下标。 */
   hiddenColumns?: string[];
+  /** 用户已调整过宽度的列：列名 → 像素宽（docs/28 B4.4，由父组件按表持久化并回填）。 */
+  columnWidths?: Record<string, number>;
+  /** 调整列宽时回传「整张表」的列宽映射（列名→像素宽，含未动过的列的自然宽）；
+   *  提供后每列表头出现拖拽把手。父组件按表持久化，切 fixed 布局时未列的列也不会塌成等宽。 */
+  onColumnResize?: (widths: Record<string, number>) => void;
 }
 
 interface EditState {
@@ -56,6 +61,8 @@ export function DataGrid({
   textMode,
   onRowActivate,
   hiddenColumns,
+  columnWidths,
+  onColumnResize,
   testId = 'data-grid',
 }: DataGridProps) {
   const [edit, setEdit] = useState<EditState | null>(null);
@@ -67,6 +74,45 @@ export function DataGrid({
   const [scrollLeft, setScrollLeft] = useState(0);
   const [viewWidth, setViewWidth] = useState(1200);
   const [colState, setColState] = useState<{ key: string; widths: number[] }>({ key: '', widths: [] });
+  // docs/28 B4.4：用户拖出的列宽。liveWidths 由父组件按表持久化回填（columnWidths），
+  // 拖拽时先更新本地让表格即时变宽，同时回传父组件落库，刷新/重启后仍保留。
+  const [liveWidths, setLiveWidths] = useState<Record<string, number>>(() => columnWidths ?? {});
+  const dragRef = useRef<{ name: string; start: number; startWidth: number } | null>(null);
+  useEffect(() => setLiveWidths(columnWidths ?? {}), [columnWidths]);
+  const startResize = (name: string, e: React.MouseEvent) => {
+    if (!onColumnResize) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startWidth = liveWidths[name] ?? ((e.currentTarget as HTMLElement).offsetWidth || 160);
+    // 拖拽开始先把「所有可见列」的自然宽快照进 liveWidths，切到 fixed 布局时
+    // 未拖动的列才不会被塌成等宽；之后只改被拖的那列。
+    const snapshot: Record<string, number> = { ...liveWidths };
+    visibleColumns.forEach(({ col, index }) => {
+      if (snapshot[col.name] !== undefined) return;
+      const el = wrapRef.current?.querySelector(`th[data-grid-col="${index}"]`) as HTMLElement | null;
+      snapshot[col.name] = el?.offsetWidth || startWidth;
+    });
+    setLiveWidths(snapshot);
+    const dragStart = e.clientX;
+    dragRef.current = { name, start: dragStart, startWidth };
+    const clamp = (w: number) => Math.round(Math.min(900, Math.max(60, w)));
+    const onMove = (ev: MouseEvent) => {
+      const d = dragRef.current;
+      if (!d) return;
+      // 拖拽中只改本地，表格即时变宽；不落库，避免每次 mousemove 都写 localStorage。
+      setLiveWidths((prev) => ({ ...prev, [d.name]: clamp(d.startWidth + (ev.clientX - d.start)) }));
+    };
+    const onUp = (ev: MouseEvent) => {
+      const d = dragRef.current;
+      dragRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      // 释放时落库一次：整张表的列宽映射（被拖列的新宽 + 其余列的快照自然宽）。
+      if (d) onColumnResize({ ...snapshot, [d.name]: clamp(d.startWidth + (ev.clientX - dragStart)) });
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const inputRef = useRef<HTMLInputElement>(null);
   const visibleColumns = columns
     .map((col, index) => ({ col, index }))
@@ -153,6 +199,10 @@ export function DataGrid({
   }
   const renderedColumns = visibleColumns.slice(colStart, colEnd);
   const columnSpan = visibleColumns.length + 1 + (onToggleRow ? 1 : 0) + (onRowDelete ? 1 : 0);
+  /** 用户调整过列宽（docs/28 B4.4）：auto 布局下 td 会覆盖 th 宽，须切到 fixed 才锁得住。
+   *  窗口化（>40 列）的表本来就走 fixed，不在这里重复处理。 */
+  const hasUserWidths = Object.keys(liveWidths).length > 0;
+  const userLayout = hasUserWidths && !colWindowed;
   /** fixed 布局的表格总宽 = 各固定列 CSS 宽 + 实测数据列宽之和（与表头显式宽度一致）。 */
   const fixedTotal = colMeasured ? 38 + (onToggleRow ? 30 : 0) + colWidths.reduce((a, b) => a + b, 0) + (onRowDelete ? 40 : 0) : 0;
   const spacer = (height: number) => (
@@ -186,7 +236,13 @@ export function DataGrid({
       <table
         className="data-grid"
         data-testid={testId}
-        style={colMeasured ? { tableLayout: 'fixed', width: fixedTotal } : undefined}
+        style={
+          colMeasured
+            ? { tableLayout: 'fixed', width: fixedTotal }
+            : userLayout
+              ? { tableLayout: 'fixed' }
+              : undefined
+        }
       >
         <thead>
           <tr>
@@ -198,18 +254,33 @@ export function DataGrid({
             ) : null}
             {visibleColumns.map(({ col, index }, colOffset) => {
               const active = orderBy === col.name;
+              const userWidth = liveWidths[col.name];
+              const thStyle: React.CSSProperties | undefined = colMeasured
+                ? { width: userWidth ?? colWidths[colOffset] }
+                : userWidth
+                  ? { width: userWidth }
+                  : undefined;
               return (
                 <th
                   key={`${col.name}_${index}`}
                   data-grid-col={index}
                   className={onSort ? 'sortable' : ''}
-                  style={colMeasured ? { width: colWidths[colOffset] } : undefined}
+                  style={thStyle}
                   onClick={() => onSort?.(col.name)}
                   title={col.type ? `${col.name} · ${col.type}` : col.name}
                 >
                   {col.name}
                   {col.type ? <span className="th-type">{col.type}</span> : null}
                   {active ? <span className="sort">{orderDir === 'desc' ? <ArrowDown size={10} /> : <ArrowUp size={10} />}</span> : null}
+                  {onColumnResize ? (
+                    <span
+                      className="col-resize"
+                      onMouseDown={(e) => startResize(col.name, e)}
+                      onClick={(e) => e.stopPropagation()}
+                      title={tr("拖动调整列宽")}
+                      data-testid={`col-resize-${index}`}
+                    />
+                  ) : null}
                 </th>
               );
             })}

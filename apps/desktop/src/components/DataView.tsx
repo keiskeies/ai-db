@@ -91,6 +91,9 @@ export function DataView({ tab }: { tab: DataTab }) {
   const printRequested = useApp((s) => s.printRequested);
   const consumePrint = useApp((s) => s.consumePrint);
   const persistHiddenColumns = useApp((s) => s.setHiddenColumns);
+  const persistColumnWidths = useApp((s) => s.setColumnWidths);
+  const resetColumnLayout = useApp((s) => s.resetColumnLayout);
+  const storedColumnWidths = useApp((s) => s.columnWidths[columnKey]);
   const openContextMenu = useApp((s) => s.openContextMenu);
   const columnKey = `${tab.connectionId}:${tab.database ?? ''}:${tab.table}`;
 
@@ -287,6 +290,16 @@ export function DataView({ tab }: { tab: DataTab }) {
     persistHiddenColumns(columnKey, next);
   };
 
+  // docs/28 B4.4：列宽按表记忆，跨会话/重启保留。DataGrid 释放拖拽时回传整张表的列宽映射。
+  const handleColumnResize = (widths: Record<string, number>) => {
+    persistColumnWidths(columnKey, widths);
+  };
+
+  // 「恢复默认列」：同时清掉这张表记忆的隐藏列与列宽，回到引擎默认布局。
+  const handleResetColumns = () => {
+    resetColumnLayout(columnKey);
+    setHiddenColumns([]);
+  };
   const draftOfRow = (index: number): Record<string, string> => {
     const row = rows[index] ?? [];
     const draft: Record<string, string> = {};
@@ -949,6 +962,8 @@ export function DataView({ tab }: { tab: DataTab }) {
           rowNumberStart={offset}
           textMode={textMode}
           hiddenColumns={hiddenColumns}
+          columnWidths={storedColumnWidths}
+          onColumnResize={handleColumnResize}
         />
         )
       ) : loading ? (
@@ -1095,7 +1110,7 @@ export function DataView({ tab }: { tab: DataTab }) {
           onClose={() => setColumnsOpen(false)}
           footer={
             <>
-              <button className="btn" onClick={() => applyHiddenColumns([])} data-testid="columns-reset">{tr("全部显示")}</button>
+              <button className="btn" onClick={() => handleResetColumns()} data-testid="columns-reset">{tr("恢复默认列")}</button>
               <button className="btn primary" onClick={() => setColumnsOpen(false)}>{tr("完成")}</button>
             </>
           }

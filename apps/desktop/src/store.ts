@@ -163,6 +163,8 @@ interface UiPrefs {
   groupOrder?: string[];
   connectionOrder?: string[];
   hiddenColumns?: Record<string, string[]>;
+  /** 按表记忆的数据网格列宽（docs/28 B4.4）：key 同 hiddenColumns，值为 列名→像素宽。 */
+  columnWidths?: Record<string, Record<string, number>>;
   collapsedGroups?: string[];
   /** 上次使用的连接与每个连接各自记住的数据库 */
   activeConnectionId?: string;
@@ -239,8 +241,13 @@ interface AppStore {
   connectionOrder: string[];
   setConnectionOrder: (order: string[]) => void;
   hiddenColumns: Record<string, string[]>;
+  /** 按表记忆的数据网格列宽（docs/28 B4.4）：key 同 hiddenColumns，值为 列名→像素宽。 */
+  columnWidths: Record<string, Record<string, number>>;
   dashboardRange: Record<string, string>;
   setHiddenColumns: (key: string, columns: string[]) => void;
+  setColumnWidths: (key: string, widths: Record<string, number>) => void;
+  /** 恢复某张表的默认列布局：清空隐藏列与列宽（docs/28 B4.4）。 */
+  resetColumnLayout: (key: string) => void;
   collapsedGroups: string[];
   setCollapsedGroups: (groups: string[]) => void;
   /** 数据页签筛选草稿（draft/applied）的持久化，切回标签页时恢复 */
@@ -681,6 +688,7 @@ export const useApp = create<AppStore>((set, get) => ({
   groupOrder: readUiPrefs().groupOrder ?? [],
   connectionOrder: readUiPrefs().connectionOrder ?? [],
   hiddenColumns: readUiPrefs().hiddenColumns ?? {},
+  columnWidths: readUiPrefs().columnWidths ?? {},
   dashboardRange: readUiPrefs().dashboardRange ?? {},
   collapsedGroups: readUiPrefs().collapsedGroups ?? [],
   filterStates: readUiPrefs().filterStates ?? {},
@@ -1289,6 +1297,20 @@ export const useApp = create<AppStore>((set, get) => ({
     const next = { ...get().hiddenColumns, [key]: columns };
     set({ hiddenColumns: next });
     saveUiPrefs({ hiddenColumns: next });
+  },
+  setColumnWidths: (key, widths) => {
+    const next = { ...get().columnWidths, [key]: widths };
+    set({ columnWidths: next });
+    saveUiPrefs({ columnWidths: next });
+  },
+  resetColumnLayout: (key) => {
+    // 恢复默认列（docs/28 B4.4）：同时清掉这张表记忆的隐藏列与列宽，回到引擎默认布局。
+    const hidden = { ...get().hiddenColumns };
+    delete hidden[key];
+    const widths = { ...get().columnWidths };
+    delete widths[key];
+    set({ hiddenColumns: hidden, columnWidths: widths });
+    saveUiPrefs({ hiddenColumns: hidden, columnWidths: widths });
   },
   setFilterState: (key, state) => {
     const next = { ...get().filterStates, [key]: state };
