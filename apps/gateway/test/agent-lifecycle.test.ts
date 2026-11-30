@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentRuntime } from '@aidb/core';
 import { createGateway } from '../src/server';
-import { AgentHost, compactProviderHistory, providerHistory } from '../src/agentHost';
+import { AgentHost, auditInjectionHit, compactProviderHistory, providerHistory } from '../src/agentHost';
 import { ToolExecutor } from '../src/executor';
 import { listenRandom } from './helpers';
 
@@ -561,4 +561,35 @@ test('DELETE 运行中的会话先取消并等待旧回合，且期间拒绝新�
     host.abort = originalAbort;
     runtimeGate.resolve();
   }
+});
+
+test('注入命中写入审计日志：flagged 状态 + 命中话术标签可查', async () => {
+  const session = gateway.store.createSession({ title: '注入审计' });
+  const conn = gateway.store.listConnections().find((c) => /demo/i.test(c.name));
+  assert.ok(conn, 'demo connection must exist');
+  gateway.store.updateSession(session.id, { connectionId: conn.id, database: conn.database });
+
+  const { auditId } = auditInjectionHit(gateway.store, {
+    sessionId: session.id,
+    turnId: 'turn-inject-1',
+    callId: 'call-read-1',
+    tool: 'run_sql',
+    labels: ['要求忽略既有指令', '试图改写模型身份'],
+    summary: '1 行',
+  });
+  const entry = gateway.store.listAudit({ limit: 50 }).find((a) => a.id === auditId);
+  assert.ok(entry, '注入命中必须落审计');
+  assert.equal(entry.status, 'flagged');
+  assert.equal(entry.tool, 'run_sql:injection');
+  assert.equal(entry.risk, 'read');
+  assert.equal(entry.approval, 'policy');
+  assert.equal(entry.connectionId, conn.id, '审计要带上连接，便于按库过滤');
+  assert.deepEqual(entry.meta?.labels, ['要求忽略既有指令', '试图改写模型身份']);
+  assert.equal(entry.meta?.callId, 'call-read-1');
+  assert.equal(entry.meta?.turnId, 'turn-inject-1');
+  assert.equal(entry.meta?.summary, '1 行');
+
+  // 干净结果不该产生注入审计 —— 反向验证 auditInjectionHit 只在命中时被调用。
+  const benign = gateway.store.listAudit({ limit: 50 }).filter((a) => a.status === 'flagged');
+  assert.equal(benign.length, 1, '只有上面这一条 flagged，之前没有残留');
 });

@@ -278,6 +278,44 @@ function describeWriteIntent(call: AgentMessageBlock): string {
 }
 
 /**
+ * 一次提示注入命中的审计落库（docs/28 C5 验收：日志可审计）。
+ *
+ * 单独提出来是为了可测：runtime 扫描在 executor 审计之后补挂标记，只有这一处
+ * agentHost 能看到 `meta.injection`；把「看到命中 → 写审计」抽成纯函数，
+ * gateway 单测不用驱动完整模型回合也能断言取证。
+ */
+export function auditInjectionHit(
+  store: Store,
+  input: {
+    sessionId: string;
+    turnId: string;
+    callId: string;
+    tool: string;
+    labels: string[];
+    summary?: string;
+  },
+): { auditId: string } {
+  const session = store.getSession(input.sessionId);
+  const entry = store.addAudit({
+    actor: 'agent',
+    connectionId: session?.connectionId,
+    database: session?.database,
+    tool: `${input.tool}:injection`,
+    risk: 'read',
+    approval: 'policy',
+    status: 'flagged',
+    meta: {
+      callId: input.callId,
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      labels: input.labels,
+      summary: input.summary?.slice(0, 200),
+    },
+  });
+  return { auditId: entry.id };
+}
+
+/**
  * 回合没跑完就结束时写进会话的「续跑检查点」。
  *
  * 为什么要单独写一条：回合中止/截断后 runtime 只留下半截正文，用户再问「继续」时，
@@ -1211,6 +1249,19 @@ export class AgentHost {
       if (event.type === 'tool_result') {
         this.opts.metrics?.inc('aidb_agent_tool_calls_total', { tool: event.tool, status: event.result.ok ? 'ok' : 'error' });
         this.opts.metrics?.observe('aidb_agent_tool_duration_ms', event.result.meta.durationMs, { tool: event.tool });
+        // 提示注入命中是可审计事件（docs/28 C5）：界面警告之外，必须留一条
+        // “哪个工具、哪次调用、读到什么话术”的记录，供事后追查诱导路径。
+        // executor 的审计发生在扫描之前（扫描在 runtime 回包后），这里补写。
+        if (event.result.meta.injection?.labels?.length) {
+          auditInjectionHit(this.opts.store, {
+            sessionId,
+            turnId: turn.id,
+            callId: event.callId,
+            tool: event.tool,
+            labels: event.result.meta.injection.labels,
+            summary: event.result.summary,
+          });
+        }
       }
       emit(event);
     };

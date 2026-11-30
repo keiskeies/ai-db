@@ -1798,6 +1798,7 @@
   "可改用 Apple Silicon 版安装包。": "You can use the Apple Silicon version installation package instead.",
   "可核验": "Verifiable",
   "可用 {{ params.x }}、{{ state.max }}、{{ run.batchAt }}": "Available {{ params.x }}, {{ state.max }}, {{ run.batchAt }}",
+  "可疑内容": "Suspicious content",
   "可空": "Nullable",
   "可能已被清理": "It may have been deleted",
   "可能想用的表：{0}": "Tables you may want to use: {0}",

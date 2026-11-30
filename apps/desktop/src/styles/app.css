@@ -351,6 +351,7 @@ textarea.input { height: auto; padding: 6px 9px; line-height: 1.5; font-family: 
 .badge.write { color: var(--warning); background: var(--warning-soft); border-color: transparent; }
 .badge.ddl { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
 .badge.destructive { color: var(--danger); background: var(--danger-soft); border-color: transparent; }
+.badge.flagged { color: var(--danger); background: var(--warning-soft); border-color: transparent; }
 .badge.agent { color: var(--agent); background: var(--agent-soft); border-color: transparent; }
 
 /* ---------- data grid ---------- */

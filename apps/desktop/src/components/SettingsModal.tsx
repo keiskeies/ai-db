@@ -1333,10 +1333,15 @@ export function SettingsModal() {
                             <span className={`badge ${entry.actor === 'agent' ? 'agent' : ''}`}>{entry.actor}</span>
                             {entry.tool ? <span className="mono">{entry.tool}</span> : null}
                             <RiskBadge risk={entry.risk} />
-                            <span className={`badge ${entry.status === 'ok' ? 'read' : 'destructive'}`}>{entry.status}</span>
+                            <span className={`badge ${entry.status === 'ok' ? 'read' : entry.status === 'flagged' ? 'flagged' : 'destructive'}`}>{entry.status}</span>
                             <div className="spacer" />
                             <span className="muted">{formatRelative(entry.createdAt)}</span>
                           </div>
+                          {entry.status === 'flagged' && Array.isArray(entry.meta?.labels) ? (
+                            <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>
+                              {tr("可疑内容")}: {(entry.meta.labels as string[]).join(' / ')}
+                            </div>
+                          ) : null}
                           {entry.sql ? <div className="mono muted" style={{ fontSize: 10, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.sql}</div> : null}
                         </div>
                       ))}

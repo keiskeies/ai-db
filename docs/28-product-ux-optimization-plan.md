@@ -696,10 +696,10 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 每个含数字的结论都能展开到对应 SQL 与结果。
-- [ ] 无效引用不渲染，不出现“假装有证据”。
-- [ ] 写操作后默认验证；失败时明确显示“验证未通过”。
-- [ ] 仪表板/报告显示数据截至时间。
+- [x] 每个含数字的结论都能展开到对应 SQL 与结果。（AgentPanel.tsx EvidenceSection：每回合渲染证据折叠区，行内 SQL/行数/耗时 + “打开 SQL”跳转打开查询；报告 resultRef 均有 EvidenceTag 悬浮口径。evidence.test.ts 10 例覆盖。）
+- [x] 无效引用不渲染，不出现“假装有证据”。（buildQueryEvidence 无 SQL/无数据的调用不产出证据，AgentPanel 无证据不渲染折叠区；报告 resultRef 缺失时 EvidenceTag 返回 null，不渲染。见 evidence.test.ts “no data tools → no evidence”。）
+- [x] 写操作后默认验证；失败时明确显示“验证未通过”。（evidence.ts 三态：写后无核对=未验证，核对成功=已核对，核对查询失败=验证未通过——危险红色徽标区分于未验证；AgentPanel.tsx 汇总徽标 + 行内徽标。）
+- [x] 仪表板/报告显示数据截至时间。（DashboardView.tsx 每卡片 `dashboard-card-asof` 显示“数据截至 {0}”；ReportView.tsx 页眉取证据链最新 ranAt 显示“数据截至 {0}”；e2e.mjs 断言报告页眉含“数据截至”。）
 
 **工作量**：L（core 结果模型 + 前端渲染 + e2e）。
 

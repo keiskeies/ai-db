@@ -305,7 +305,7 @@ export interface AuditEntry {
   sql?: string;
   risk?: Risk;
   approval?: string;
-  status: 'ok' | 'denied' | 'error';
+  status: 'ok' | 'denied' | 'error' | 'flagged';
   durationMs?: number;
   meta?: Record<string, unknown>;
   createdAt: string;
