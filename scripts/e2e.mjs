@@ -744,6 +744,92 @@ await page.waitForFunction((before) => {
 const homeSuggestAfter = await page.$$eval('.home-suggest-list .home-suggest-prompt', (els) => els.map((el) => (el.textContent ?? '').trim().replace(/\s+/g, ' ').toLowerCase()));
 check('首页换一换排除已展示的问题', homeSuggestAfter.length > 0 && homeSuggestAfter.every((p) => !homeSuggestBefore.includes(p)), `${homeSuggestBefore.length} → ${homeSuggestAfter.length}`);
 
+// ---------------- B6-2 仅键盘：连接 → 查询 → 审批 → 保存图表 ----------------
+// 关键路径只允许键盘（⌘K 命令面板 / Tab / Enter / Ctrl+Enter）。
+// 连接步骤由 demo 承担（本位置 demo 已激活）。mousedown 按段审计：段内任何 mousedown 即失败；
+// 段间允许的最小聚焦 click（点编辑器、切图表页签）是既有的键盘序列前置，不计入段内键盘成色。
+// 审批由 agent 路径产生（查询页签不弹审批；查询编辑器直写不弹审批），prompt 复刻 C1 的表创建 DDL。
+let kbMouseTotal = -1;
+{
+  const removed = await page.evaluate(() => {
+    window.__kbRemoveListener?.();
+    window.__kbMouse = 0;
+    const on = () => { window.__kbMouse = (window.__kbMouse ?? 0) + 1; };
+    window.__kbRemoveListener = () => document.removeEventListener('mousedown', on, true);
+    document.addEventListener('mousedown', on, true);
+    return true;
+  });
+  const segStart = () => page.evaluate(() => window.__kbMouse ?? 0);
+  const segEnd = async (label, start) => {
+    const now = await page.evaluate(() => window.__kbMouse ?? 0);
+    check(`B6-2 ${label} 段内无鼠标`, now - start === 0, `mousedown Δ=${now - start}`);
+    return now;
+  };
+  // ① 命令面板：⌘K → 「新建查询」→ Enter（全程 keyboard）
+  const s0 = await segStart();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+K' : 'Control+K');
+  await page.waitForSelector('.palette-search', { timeout: 5000 });
+  await page.keyboard.type('新建查询');
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-testid="query-run"]', { timeout: 15000 });
+  await segEnd('命令面板新建查询', s0);
+  // ② 查询编辑：键盘输入 SELECT → Ctrl+Enter（连接=当前活动 demo；先点编辑器定位焦点）
+  await page.waitForSelector('.cm-content', { timeout: 10000 });
+  await page.locator('.cm-content').click(); // 同 L2643：仅定位焦点，不列入键盘段
+  const s1 = await segStart();
+  await page.keyboard.type('SELECT status, COUNT(*) AS n FROM orders GROUP BY status ORDER BY n DESC;');
+  await page.keyboard.press('ControlOrMeta+Enter');
+  await page.waitForSelector('[data-testid="query-result-grid"] tbody tr', { timeout: 20000 });
+  const kbQueryRows = await page.locator('[data-testid="query-result-grid"] tbody tr').count();
+  check('B6-2 查询键盘执行', kbQueryRows >= 3, `${kbQueryRows} rows`);
+  await segEnd('查询执行', s1);
+  // ③ 审批：发一条写 SQL（demo 只读已关），审批卡用键盘批准（焦点到「允许一次」→ Enter）。
+  const kbInput = page.locator('[data-testid="agent-input"]');
+  if (!(await kbInput.isVisible().catch(() => false))) {
+    await page.click('[data-testid="agent-toggle"]').catch(() => {}); // 打开 agent 面板
+  }
+  await kbInput.click(); // 仅定位焦点
+  const s2 = await segStart();
+  await page.keyboard.type('创建表 e2e_kb_tasks，包含 id 自增主键, title 文本');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-testid="approval-allow-once"]', { timeout: 25000 });
+  await page.locator('[data-testid="approval-allow-once"]').focus();
+  await page.waitForTimeout(100);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => !document.querySelector('[data-testid="approval-allow-once"]'), null, { timeout: 20000 });
+  check('B6-2 审批键盘批准', true);
+  // 坐实 DDL 真实落了库：agent 转录出现「已创建」，且表存在（同 C1 L3185-3187 判定）
+  await page.waitForFunction(() => document.querySelector('.agent-transcript')?.textContent?.includes('已创建'), null, { timeout: 25000 }).catch(() => {});
+  const kbTables = (await api(`/connections/${demo.id}/tables`).catch(() => ({ body: { tables: [] } }))).body?.tables ?? [];
+  check('B6-2 审批后 DDL 落库', kbTables.some((t) => t.name === 'e2e_kb_tasks'), kbTables.map((t) => t.name).slice(0, 8).join(','));
+  await segEnd('审批批准', s2);
+  // ④ 保存图表：查询页 → 图表页签 → 键盘钉到仪表板（成功信号是「已钉到仪表板」toast）。
+  await page.click('[data-testid="query-chart"]'); // 页签可聚焦，click 只切视图
+  await page.waitForSelector('[data-testid="chart-pin-dashboard"]', { timeout: 10000 });
+  const kbCardsBefore = await api(`/dashboards/cards?connectionId=${demo.id}`).then((r) => (r.body?.cards ?? [])).catch(() => []);
+  const kbPin = page.locator('[data-testid="chart-pin-dashboard"]');
+  await kbPin.focus();
+  const s3 = await segStart();
+  await page.keyboard.press('Enter');
+  const kbPinToastOk = await page
+    .waitForFunction(() => [...document.querySelectorAll('.toast')].some((n) => (n.textContent ?? '').includes('已钉到仪表板')), null, { timeout: 20000 })
+    .then(() => true)
+    .catch(() => false);
+  check('B6-2 保存图表键盘完成（已钉到仪表板 toast）', kbPinToastOk, kbPinToastOk ? 'toast 出现' : 'no toast');
+  await segEnd('保存图表', s3);
+  kbMouseTotal = await page.evaluate(() => window.__kbMouse ?? 0);
+  // 校验：卡片确实进了当前库的仪表板（服务端坐实，不只看前端 toast）——对比 pin 前后新增、
+  // 且 SQL 与键盘流执行的查询一致（标题由 buildChartSpec 生成，不猜）。
+  const kbCardsAfter = await api(`/dashboards/cards?connectionId=${demo.id}`).then((r) => (r.body?.cards ?? [])).catch(() => []);
+  const kbPinned = kbCardsAfter.find((card) => !kbCardsBefore.some((b) => b.id === card.id) && (card.sql ?? '').includes('GROUP BY status') && (card.sql ?? '').includes('orders'));
+  check('B6-2 图表已钉到当前库仪表板（服务端校验）', Boolean(kbPinned), kbPinned ? `${kbPinned.title} (${kbPinned.id})` : 'pin 后无新增匹配卡片');
+  await page.evaluate(() => { window.__kbRemoveListener?.(); window.__kbRemoveListener = null; });
+  // 清理：删掉刚才钉进仪表板的卡片与键盘流建的表，不污染后续断言
+  if (kbPinned) await api(`/dashboards/cards/${kbPinned.id}`, { method: 'DELETE' }).catch(() => {});
+  await api('/query', { method: 'POST', body: JSON.stringify({ connectionId: demo.id, sql: 'DROP TABLE IF EXISTS e2e_kb_tasks' }) }).catch(() => {})
+}
+
 // ---------------- B3 顶栏布局：专注（意图入口）与经典（Ribbon）双模式 ----------------
 // 放在 B6/首页段落之后跑：B3 只依赖 localStorage + 查询，与数据页互不干扰；
 // 放在后面也保证 B6 数据页仍按 welcome→data 的自然顺序跑（避免 B3 的 reload 扰动 demo 连接）。

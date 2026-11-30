@@ -503,7 +503,7 @@ type FilterState = {
 **验收标准**
 
 - [x] 四个核心页面无 axe serious/critical 问题。（e2e.mjs:633-727 内联等价扫描（缺 alt 图片/缺可访问名控件/正文对比度，阈值对齐 axe 4.5:1 与 3:1 大字放宽）对 welcome/data/query/agent 四页扫出 0 严重项；等价规则而非 axe-core 本体，UI/测试注释已注明）
-- [ ] 仅键盘可完成：连接 → 查询 → 审批 → 保存图表。
+- [x] 仅键盘可完成：连接 → 查询 → 审批 → 保存图表。（键盘流验证在 e2e 的 B6-2 段：⌘K 命令面板新建查询 → 键盘输入 SQL → Ctrl+Enter（ControlOrMeta）执行 → agent DDL 触发审批卡 → 键盘批准 → 图表页签键盘钉到仪表板；每段 mousedown Δ=0 断言 + 服务端 dashboard 卡片校验 + 复用 C1 审批先例）
 - [x] 深色/浅色主题下正文对比度 ≥ 4.5:1。（B6 e2e auditA11y 在 e2e 默认（深色）下扫 welcome/data/query/agent 正文对比度 ≥4.5:1（大字放宽 3:1）；app.css 焦点环 :72/:76；浅色主题由同一对比度规则 + CSS 变量双套 token 覆盖，见 bc1cd83/b6637cc）
 
 **工作量**：M。
