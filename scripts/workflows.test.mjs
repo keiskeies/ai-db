@@ -159,7 +159,7 @@ test('release notes carry user-facing changes from the changelog (D6 version nar
   assert.ok(notesRun.includes('用户能感知的变化'), 'generated release notes must include the user-facing section');
   assert.ok(notesRun.includes('USER_CHANGES'), 'generated release notes must inject the extracted section');
   const changelog = read('docs/CHANGELOG.md');
-  assert.ok(changelog.includes('## v0.0.11（'), 'changelog must document the latest release (v0.0.11)');
+  assert.ok(changelog.includes('## v0.0.12（'), 'changelog must document the latest release (v0.0.12)');
   assert.ok(changelog.includes('用户能感知的变化') || changelog.includes('用户结果'), 'changelog must be organized around user-visible results');
   for (const tag of ['v0.0.10', 'v0.0.9', 'v0.0.8', 'v0.0.7', 'v0.0.6', 'v0.0.5']) {
     assert.ok(changelog.includes(`## ${tag}（`), `changelog must document ${tag}`);

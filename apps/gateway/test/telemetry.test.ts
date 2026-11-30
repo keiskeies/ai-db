@@ -87,7 +87,7 @@ test('审批 / 工具 / 产物事件进聚合统计（不含任何字符串标�
 
 test('清空本地事件：清空后列表为空', () =>
   withStore((store) => {
-    store.recordTelemetry('app_launched', { version: '0.0.11', platform: 'win32', arch: 'x64' });
+    store.recordTelemetry('app_launched', { version: '0.0.12', platform: 'win32', arch: 'x64' });
     assert.equal(store.listTelemetry(10).length, 1);
     assert.equal(store.clearTelemetry(), 1);
     assert.equal(store.listTelemetry(10).length, 0);

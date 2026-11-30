@@ -2,7 +2,7 @@
   "expo": {
     "name": "AiDB Studio",
     "slug": "aidb-studio",
-    "version": "0.0.11",
+    "version": "0.0.12",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "scheme": "aidb",
@@ -19,7 +19,7 @@
     ],
     "android": {
       "package": "top.keiskei.aidb",
-      "versionCode": 11,
+      "versionCode": 12,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0B0E0D"

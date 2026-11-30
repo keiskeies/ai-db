@@ -1,6 +1,6 @@
 # AiDB Studio — 功能设计规格
 
-> 版本：v0.4-dev（对应应用 0.0.11） · 关联：[架构](./01-tech-architecture.md) · [UI/UX](./03-ui-ux-design.md) · [Agent](./04-ai-agent-design.md) · [发布记录](./CHANGELOG.md)
+> 版本：v0.4-dev（对应应用 0.0.12） · 关联：[架构](./01-tech-architecture.md) · [UI/UX](./03-ui-ux-design.md) · [Agent](./04-ai-agent-design.md) · [发布记录](./CHANGELOG.md)
 
 ## 1. 功能全景（Navicat 对标矩阵）
 

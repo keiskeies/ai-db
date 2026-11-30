@@ -1,6 +1,6 @@
 # AiDB Studio — 开发计划与验证方案
 
-> 版本：v0.3（对应应用 0.0.11） · 关联：[架构](./01-tech-architecture.md) · [发布记录](./CHANGELOG.md)
+> 版本：v0.3（对应应用 0.0.12） · 关联：[架构](./01-tech-architecture.md) · [发布记录](./CHANGELOG.md)
 
 ## 1. 里程碑
 
