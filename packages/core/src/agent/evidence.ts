@@ -33,6 +33,8 @@ export interface QueryEvidence {
   verified: boolean;
   /** 核对用的只读查询。 */
   verificationSql?: string;
+  /** 核对查询执行过但失败了（「验证未通过」）：区别于从未核对（未验证）。 */
+  verificationFailed?: boolean;
   /** 证据来源；回合内产出的都是 agent。 */
   source: 'agent';
 }
@@ -170,13 +172,17 @@ export function buildQueryEvidence(message: Pick<AgentMessage, 'blocks'>, engine
   return calls.map((call, index) => {
     const data = call.result?.data as { rowCount?: number; affected?: number; durationMs?: number; truncated?: boolean } | undefined;
     let verified = false;
+    let verificationFailed = false;
     let verificationSql: string | undefined;
     if (call.kind === 'write' || call.kind === 'destructive') {
       // 核对：这条写之后是否又出现一条针对同对象（或无法定位对象时）的只读查询。
-      const later = calls.slice(index + 1).find((n) => n.isVerificationRead && isOk(n) && sameScope(call, n));
+      // 执行失败的核对查询不算「已核对」，但必须单独标记——「验证未通过」与「从未验证」
+      // 是两种不同的信任状态：前者明示读者结论可能不对，后者只是没跑校验。
+      const later = calls.slice(index + 1).find((n) => n.isVerificationRead && sameScope(call, n));
       if (later) {
-        verified = true;
         verificationSql = later.sql;
+        if (isOk(later)) verified = true;
+        else verificationFailed = true;
       }
     }
     return {
@@ -194,21 +200,34 @@ export function buildQueryEvidence(message: Pick<AgentMessage, 'blocks'>, engine
       ok: isOk(call),
       verified,
       ...(verificationSql ? { verificationSql } : {}),
+      ...(verificationFailed ? { verificationFailed } : {}),
       source: 'agent' as const,
     };
   });
 }
 
-/** 判定一个证据集合里是否存在未验证写。 */
+/** 判定一个证据集合里是否存在未验证写（从未跑核对查询）。「验证未通过」不算未验证。 */
 export function unverifiedWrites(evidence: QueryEvidence[]): UnverifiedWrite[] {
   return evidence
-    .filter((row) => (row.kind === 'write' || row.kind === 'destructive') && !row.verified && row.ok)
+    .filter((row) => (row.kind === 'write' || row.kind === 'destructive') && !row.verified && !row.verificationFailed && row.ok)
+    .map((row) => ({ queryId: row.queryId, sql: row.sql, objects: row.objects, kind: row.kind }));
+}
+
+/** 一个回合里是否存在验证未通过的写：核对查询跑过但失败了。 */
+export function verificationFailedWrites(evidence: QueryEvidence[]): UnverifiedWrite[] {
+  return evidence
+    .filter((row) => (row.kind === 'write' || row.kind === 'destructive') && row.verificationFailed)
     .map((row) => ({ queryId: row.queryId, sql: row.sql, objects: row.objects, kind: row.kind }));
 }
 
 /** 一个回合里是否存在未验证写：供界面决定挂不挂「未验证」徽标。 */
 export function hasUnverifiedWrite(message: Pick<AgentMessage, 'blocks'>, engine?: Engine): boolean {
   return unverifiedWrites(buildQueryEvidence(message, engine)).length > 0;
+}
+
+/** 一个回合里是否存在验证未通过的写：供界面挂「验证未通过」徽标。 */
+export function hasVerificationFailed(message: Pick<AgentMessage, 'blocks'>, engine?: Engine): boolean {
+  return verificationFailedWrites(buildQueryEvidence(message, engine)).length > 0;
 }
 
 function isOk(call: ParsedCall): boolean {

@@ -354,6 +354,11 @@ export function ReportView({ spec }: { spec: ReportSpec }) {
   const sections = spec.sections.filter((section) => section.blocks.length > 0);
   const hiddenSections = Math.max(0, sections.length - density.sections);
   const visibleSections = showAllSections ? sections : sections.slice(0, density.sections);
+  // 「数据截至」= 证据里最后一次数据查询的 ranAt；这是读者能拿到的最高新鲜度，
+  // 比报告生成时间更诚实（生成可能落在查询之后很久）。
+  const asOf = spec.meta.evidence
+    ? Object.values(spec.meta.evidence).reduce((latest, e) => (e.ranAt && (!latest || e.ranAt > latest) ? e.ranAt : latest), '' as string | undefined)
+    : undefined;
   return (
     <div data-testid="report-view">
       <div style={{ marginBottom: 8 }}>
@@ -361,6 +366,7 @@ export function ReportView({ spec }: { spec: ReportSpec }) {
         <div className="muted" style={{ fontSize: 10 }}>
           {spec.sources.map((source) => `${source.label} · ${source.engine}`).join(' / ')}
           {period ? ` · ${period.label ?? `${period.from} ~ ${period.to}`}` : ''} · {new Date(spec.meta.createdAt).toLocaleString()}
+          {asOf ? ` · ${tr("数据截至 {0}", [new Date(asOf).toLocaleString()])}` : ''}
           {spec.meta.audience ? ` · ${AUDIENCE_LABELS[spec.meta.audience]?.()}` : ''}
         </div>
       </div>

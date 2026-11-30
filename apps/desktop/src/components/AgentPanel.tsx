@@ -44,7 +44,7 @@ import {
 import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait, Clarification, ClarificationAnswer } from '@aidb/core';
 import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel, buildFeedbackAttachment } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
-import { BUDGET_APPROVAL_TOOL, budgetSummaryPatterns, contextWindowOf, estimateTokenCost, formatTokenCost, formatTokensCompact, getModelProfile, isBudgetStopReason, isUnfinishedStop, modelTraits, supportsInput, buildQueryEvidence, hasUnverifiedWrite } from '@aidb/core';
+import { BUDGET_APPROVAL_TOOL, budgetSummaryPatterns, contextWindowOf, estimateTokenCost, formatTokenCost, formatTokensCompact, getModelProfile, isBudgetStopReason, isUnfinishedStop, modelTraits, supportsInput, buildQueryEvidence, hasUnverifiedWrite, hasVerificationFailed } from '@aidb/core';
 import { api, attachmentObjectUrl, type StoredAttachment } from '../lib/api';
 import { deliverExport } from '../lib/exportDelivery';
 import { desktopBridge, desktopDialogUi } from '../lib/desktop';
@@ -1599,6 +1599,7 @@ function EvidenceSection({ message, live }: { message?: AgentMessage; live?: Liv
   const evidence = buildQueryEvidence({ blocks: source }, engine);
   if (!evidence.length) return null;
   const unverified = hasUnverifiedWrite({ blocks: source }, engine);
+  const verificationFailed = hasVerificationFailed({ blocks: source }, engine);
   const totalMs = evidence.reduce((sum, row) => sum + row.durationMs, 0);
 
   const openSql = (row: QueryEvidence) =>
@@ -1609,7 +1610,11 @@ function EvidenceSection({ message, live }: { message?: AgentMessage; live?: Liv
       <summary>
         <Search size={11} />
         {tr(" 证据 ")}· {evidence.length}{tr(" 次查询 ")}· {formatDuration(totalMs)}
-        {unverified ? (
+        {verificationFailed ? (
+          <span className="evidence-unverified failed" title={tr("核对查询执行失败：结论可能不对，建议让 Agent 修正后重跑。")} data-testid="agent-evidence-verification-failed">
+            {tr("验证未通过")}
+          </span>
+        ) : unverified ? (
           <span className="evidence-unverified" title={tr("建议让 Agent 再跑一次校验查询")} data-testid="agent-evidence-unverified">
             {tr("未验证")}
           </span>
@@ -1628,6 +1633,8 @@ function EvidenceSection({ message, live }: { message?: AgentMessage; live?: Liv
             </span>
             {row.verified ? (
               <span className="evidence-verified" title={row.verificationSql}>{tr("已核对")}</span>
+            ) : row.verificationFailed ? (
+              <span className="evidence-verified" style={{ color: 'var(--danger)' }} title={`${tr("核对查询失败")}: ${row.verificationSql ?? ''}`}>{tr("验证未通过")}</span>
             ) : null}
             <span className="evidence-actions">
               <button className="link-like" onClick={() => openSql(row)} data-testid={`agent-evidence-open-sql-${index}`}>{tr("打开 SQL")}</button>

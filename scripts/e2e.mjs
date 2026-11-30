@@ -4702,6 +4702,9 @@ if (generatedReportId) {
   const desktopReport = page.getByTestId('report-view');
   const visibleCharts = await desktopReport.getByTestId('chart-svg').count();
   check('desktop report renders meaningful charts', visibleCharts >= minimumCharts, `${visibleCharts}/${minimumCharts} charts`);
+  // C3 验收 4：报告显示「数据截至」时间（取证据查询里最新的 ranAt，诚实的新鲜度标注）。
+  const desktopReportHeader = await desktopReport.innerText();
+  check('desktop report shows data as-of time', /数据截至/.test(desktopReportHeader) || /Data as of/.test(desktopReportHeader), desktopReportHeader.slice(0, 200));
   const reportOverflow = await desktopReport.evaluate((element) => ({ width: element.clientWidth, scrollWidth: element.scrollWidth }));
   check('desktop report keeps wide tables inside the panel', reportOverflow.scrollWidth <= reportOverflow.width + 1, `${reportOverflow.scrollWidth}/${reportOverflow.width}px`);
   const plan = page.getByTestId('report-analysis-plan');

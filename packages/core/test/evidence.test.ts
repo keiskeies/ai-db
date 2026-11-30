@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentMessageBlock, ToolResult } from '../src';
-import { buildQueryEvidence, hasUnverifiedWrite, unverifiedWrites } from '../src/agent/evidence';
+import { buildQueryEvidence, hasUnverifiedWrite, hasVerificationFailed, unverifiedWrites, verificationFailedWrites } from '../src/agent/evidence';
 
 function callBlock(callId: string, tool: string, args: unknown): AgentMessageBlock {
   return { type: 'tool_call', callId, tool, args };
@@ -66,6 +66,38 @@ test('a read against a different object does not verify the write', () => {
     resultBlock('v1', 'run_sql', sqlResult(true, { rowCount: 1 })),
   ];
   assert.equal(hasUnverifiedWrite({ blocks }), true);
+});
+
+test('a write followed by a FAILED verification read is "verification failed", not "unverified"', () => {
+  // 核对查询执行过但报错了：信任状态是「验证未通过」，不是「从未验证」。
+  // 界面据此显示危险徽标，而不是轻量的「未验证」。
+  const blocks: AgentMessageBlock[] = [
+    callBlock('w1', 'run_sql', { sql: 'UPDATE orders SET a = 1 WHERE id = 2' }),
+    resultBlock('w1', 'run_sql', sqlResult(true, { affected: 1 })),
+    callBlock('v1', 'run_sql', { sql: 'SELECT COUNT(*) FROM orders' }),
+    resultBlock('v1', 'run_sql', { ok: false, summary: 'error', error: { code: 'SQL_ERROR', message: 'boom' }, meta: { durationMs: 5 } }),
+  ];
+  const ev = buildQueryEvidence({ blocks });
+  const write = ev.find((r) => r.queryId === 'w1');
+  assert.ok(write);
+  assert.equal(write.verified, false, '失败的核对不算已核对');
+  assert.equal(write.verificationFailed, true, '必须标记验证未通过');
+  assert.equal(write.verificationSql?.includes('COUNT(*)'), true, '仍要给出是哪个核对查询失败了');
+  assert.equal(hasVerificationFailed({ blocks }), true);
+  assert.equal(hasUnverifiedWrite({ blocks }), false, '验证未通过不是未验证');
+  assert.equal(unverifiedWrites(ev).length, 0);
+  assert.equal(verificationFailedWrites(ev).length, 1);
+});
+
+test('a write with NO verification read is unverified, not verification-failed', () => {
+  const blocks: AgentMessageBlock[] = [
+    callBlock('w1', 'run_sql', { sql: 'UPDATE orders SET a = 1 WHERE id = 2' }),
+    resultBlock('w1', 'run_sql', sqlResult(true, { affected: 1 })),
+  ];
+  const ev = buildQueryEvidence({ blocks });
+  assert.equal(hasUnverifiedWrite({ blocks }), true);
+  assert.equal(hasVerificationFailed({ blocks }), false);
+  assert.equal(verificationFailedWrites(ev).length, 0);
 });
 
 test('a failed write query still counts as an unverified write (not silently verified)', () => {
