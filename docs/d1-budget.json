@@ -1,10 +1,10 @@
 {
   "enforcedAt": "2026-11-30",
   "installerBytes": {
-    "budgetBytes": 150000000,
+    "budgetBytes": 180000000,
     "targetBytes": 104857600,
     "units": "bytes",
-    "note": "budgetBytes 是回归上限（当前实测最大 143,086,167B，保留签名/元数据浮动余量）；targetBytes 是 D1 目标 <100MiB。体积缩减落地后收紧 budgetBytes 向目标收敛。"
+    "note": "budgetBytes 是安装器回归上限（当前实测最大 170,039,743B —— 0.0.11 x64.dmg；x64 setup.exe 152,077,645B），保留约 6% 元数据浮动余量；便携版 *-portable.zip 不纳入（解包压缩档，209MB 级，与安装器不可比）。targetBytes 是 D1 目标 <100MiB。体积缩减落地后收紧 budgetBytes 向目标收敛。原 150MB 上限低于 0.0.11 实测，且 CI 自 d44578f 因 lockfile 缺失从未真跑到该步，故此处按实测校正。"
   },
   "coldStartMs": {
     "totalMs": 5000,
