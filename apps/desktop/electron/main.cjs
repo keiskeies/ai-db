@@ -8,6 +8,7 @@ const { spawn } = require('node:child_process');
 const { backupBeforeUpgrade, markVersion } = require('./upgrade.cjs');
 const { installMenu, configureAboutPanel } = require('./menu.cjs');
 const bridgeLan = require('./bridge-lan.cjs');
+const remoteAccessWizard = require('./remote-access-wizard.cjs');
 const updater = require('./updater.cjs');
 const sshKeyImport = require('./ssh-key-import.cjs');
 const { SshKeyImportError, addPrivateKeyDirectory } = sshKeyImport;
@@ -366,6 +367,79 @@ ipcMain.handle('bridge:set-lan', async (event, payload) => {
     port: gatewayInfo?.port ?? null,
     addresses: bridgeLan.hostAddresses(),
   };
+});
+
+// 外网访问向导（docs/28 D5）：读当前配置（env 优先）、测连通、写配置、清空撤销。
+// 写入/重启必须由主窗口发起——改公网地址等于改变配对二维码指向的地址，不能让任意子窗口改。
+ipcMain.handle('remote-access:get', async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
+  }
+  const { publicUrl, persisted, env } = remoteAccessWizard.readWizardConfig(app.getPath('userData'), process.env.AIDB_PUBLIC_URL);
+  return { ok: true, publicUrl, persisted, env };
+});
+
+// 只测不写：UI 先「试连」，用户确认重启后再保存。探测只请求免鉴权 /api/health。
+ipcMain.handle('remote-access:test', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
+  }
+  return remoteAccessWizard.testPublicReachability(String(payload?.publicUrl ?? ''));
+});
+
+ipcMain.handle('remote-access:set', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
+  }
+  const value = String(payload?.publicUrl ?? '').trim();
+  if (value && value.length > remoteAccessWizard.MAX_URL_LENGTH) {
+    return { ok: false, code: 'REMOTE_ACCESS_URL_TOO_LONG' };
+  }
+  if (value) {
+    // 保存前复刻网关 publicUrlOf 的非 TLS 公网拒绝：写盘会让网关下次启动失败。
+    const pattern = remoteAccessWizard.validatePublicUrlPattern(value);
+    if (!pattern.ok) {
+      return { ok: false, code: pattern.code, message: pattern.message };
+    }
+  }
+  try {
+    if (value) remoteAccessWizard.writeWizardConfig(app.getPath('userData'), value);
+    else remoteAccessWizard.clearWizardConfig(app.getPath('userData'));
+  } catch (err) {
+    return { ok: false, code: 'REMOTE_ACCESS_PERSIST_FAILED' };
+  }
+  const { publicUrl } = remoteAccessWizard.readWizardConfig(app.getPath('userData'), process.env.AIDB_PUBLIC_URL);
+  return { ok: true, publicUrl };
+});
+
+ipcMain.handle('remote-access:clear', async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
+  }
+  remoteAccessWizard.clearWizardConfig(app.getPath('userData'));
+  return { ok: true };
+});
+
+// Tailscale 地址探测（docs/28 D5 Tailscale 路径）：有则拿来填公网地址，没有也无妨。
+ipcMain.handle('remote-access:tailscale', async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
+  }
+  const ip = await remoteAccessWizard.detectTailscaleIp();
+  return { ok: true, ip };
+});
+
+// 重启 Bridge（向导保存/撤销公网地址后让新 env 生效）：端口与令牌沿用，代价是正在跑的 Agent 回合中断。
+ipcMain.handle('bridge:restart', async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'BRIDGE_RESTART_UNAVAILABLE' };
+  }
+  try {
+    await restartGatewayForBinding(gatewayInfo);
+    return { ok: true, port: gatewayInfo?.port ?? null };
+  } catch (err) {
+    return { ok: false, code: 'BRIDGE_RESTART_FAILED', message: err?.message ?? String(err) };
+  }
 });
 
 // 更新：检查 / 下载 / 安装都由主进程执行，进度通过 update:event 推给渲染层。
@@ -843,6 +917,9 @@ async function startEmbeddedGateway(keep = {}) {
     AIDB_TOKEN: token,
     AIDB_STATIC_DIR: staticDir,
     AIDB_ALLOW_LOCAL_KEY: '1',
+    // 外网访问向导（docs/28 D5）：写了公网地址就作为 publicUrl 注入网关，
+    // 配对二维码/反向代理 CORS 都固定指向它；环境变量本身永远优先于向导配置。
+    AIDB_PUBLIC_URL: remoteAccessWizard.resolvePublicUrl(userData, process.env.AIDB_PUBLIC_URL),
   }, userData);
   // 复用用户已有的 OpenSSH 信任库；文件不存在时保持未知主机拒绝，绝不自动信任。
   if (!env.AIDB_SSH_KNOWN_HOSTS_FILE && fs.existsSync(defaultKnownHosts)) {

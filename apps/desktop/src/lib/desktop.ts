@@ -152,6 +152,17 @@ export interface DesktopBridge {
     get: () => Promise<BridgeLanInfo>;
     set: (mode: BridgeBindMode) => Promise<BridgeLanInfo>;
   };
+  /** 外网访问向导（docs/28 D5）：读写持久化 publicUrl + 连通性测试，全部由主进程执行。 */
+  remoteAccess?: {
+    get: () => Promise<RemoteAccessInfo>;
+    test: (publicUrl: string) => Promise<RemoteAccessProbeResult>;
+    set: (publicUrl: string) => Promise<RemoteAccessSetResult>;
+    clear: () => Promise<{ ok: boolean }>;
+    /** Tailscale 地址探测：取本机 tailnet IPv4，装/未登录时为 null。 */
+    tailscale: () => Promise<{ ok: boolean; ip?: string | null; code?: string }>;
+  };
+  /** 重启 Bridge：公网地址保存/撤销后让新 env 生效；正在跑的 Agent 回合会中断。 */
+  bridgeRestart?: () => Promise<{ ok: boolean; port?: number | null; code?: string; message?: string }>;
   updater?: DesktopUpdaterBridge;
   onOpenTable: (callback: (payload: OpenTablePayload) => void) => () => void;
   /** 首屏连接列表缓存：gateway 未就绪时先从主进程读上一轮落盘的脱敏缓存。 */
@@ -159,6 +170,26 @@ export interface DesktopBridge {
     read: () => Promise<{ connections: Array<Record<string, unknown>> } | undefined>;
   };
 }
+
+/** 外网访问向导当前状态：env 与向导持久化都读出来，界面据此决定可否修改。 */
+export interface RemoteAccessInfo {
+  ok: boolean;
+  /** 生效中的公网地址：env 优先于向导持久化。 */
+  publicUrl: string | null;
+  /** 向导自己持久化的地址；env 给出时以 env 为准。 */
+  persisted?: string | null;
+  /** 来自进程环境变量的地址（部署方指定，界面只读）。 */
+  env?: string | null;
+  code?: string;
+}
+
+export type RemoteAccessSetResult =
+  | { ok: true; publicUrl: string | null }
+  | { ok: false; code: string; message?: string };
+
+export type RemoteAccessProbeResult =
+  | { ok: true; status: number }
+  | { ok: false; code: string; message?: string; status?: number };
 
 export const desktopBridge: DesktopBridge | undefined = (window as unknown as { aidbDesktop?: DesktopBridge }).aidbDesktop;
 

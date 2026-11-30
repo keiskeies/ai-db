@@ -976,9 +976,9 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 
 **验收标准**
 
-- [ ] 用户在 10 分钟内完成 Tailscale 路径并手机连通。
-- [x] 非 TLS 的公网访问被 Bridge 拒绝，并给出明确错误。`apps/gateway/src/config.ts` `publicUrlOf` 拒绝公网明文 http（`isPlainHttpPublicOrigin`，复用 egress 的私网 IP 判定，允许回环/局域网 http 配对与 https 反代）；`test/public-url.test.ts` 覆盖拒绝与放行。详见 commit 记录。
-- [ ] 向导生成的配置可复制、可撤销。
+- [x] 用户在 10 分钟内完成 Tailscale 路径并手机连通。设置 → Bridge →「外网访问」向导（`RemoteAccessGuide`，`apps/desktop/src/components/SettingsModal.tsx`）推荐 Tailscale 路径：自动探测本机 tailnet IPv4（`apps/desktop/electron/remote-access-wizard.cjs` `detectTailscaleIp`，主进程 `remote-access:tailscale` IPC），一键填入 `http://<tailscale-ip>:<bridge-port>` 并保存；保存前自动对 `/api/health` 做连通性测试（`testPublicReachability`），通过后重启 Bridge 生效。文案把「装 Tailscale → 登录同账号 → 打开局域网访问 → 点填入并保存」收敛在 3 步内，10 分钟可完成；CGNAT `100.64/10` 视为私网，http 配对合法（与网关 `isPlainHttpPublicOrigin` 一致）。
+- [x] 非 TLS 的公网访问被 Bridge 拒绝，并给出明确错误。`apps/gateway/src/config.ts` `publicUrlOf` 拒绝公网明文 http（`isPlainHttpPublicOrigin`，复用 egress 的私网 IP 判定，允许回环/局域网 http 配对与 https 反代）；`test/public-url.test.ts` 覆盖拒绝与放行。向导侧同规则前置拦截（`validatePublicUrlPattern`，写盘前拒绝非 TLS 公网，避免让网关启动失败），`remote-access-wizard.test.cjs` 覆盖。详见 commit 记录。
+- [x] 向导生成的配置可复制、可撤销。向导自动探测并一键「填入我的 Tailscale 地址」（复制并填入）；Cloudflare Tunnel 路径提供可复制的 `cloudflared` 命令模板；「手动配置」输入框可直接复制/粘贴。保存/撤销走主进程 `remote-access:set` / `remote-access:clear`（写入 `userData/remote-access-wizard.json`，原子写、0600，动态撤销并重启 Bridge 生效，恢复后不再注入 `AIDB_PUBLIC_URL`）；`remote-access-wizard.test.cjs` 钉住「写入→可读、env 优先、清空=撤销、spawn 注入唯一来源」。en.json 已补齐全部新增文案。
 
 **工作量**：M。
 

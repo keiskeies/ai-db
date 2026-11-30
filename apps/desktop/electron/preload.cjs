@@ -59,6 +59,16 @@ contextBridge.exposeInMainWorld('aidbDesktop', {
     get: () => ipcRenderer.invoke('bridge:get-lan'),
     set: (mode) => ipcRenderer.invoke('bridge:set-lan', { mode }),
   },
+  // 外网访问向导：读写持久化配置 + 连通性测试都走主进程，渲染层不直接碰 env 或文件。
+  remoteAccess: {
+    get: () => ipcRenderer.invoke('remote-access:get'),
+    test: (publicUrl) => ipcRenderer.invoke('remote-access:test', { publicUrl }),
+    set: (publicUrl) => ipcRenderer.invoke('remote-access:set', { publicUrl }),
+    clear: () => ipcRenderer.invoke('remote-access:clear'),
+    tailscale: () => ipcRenderer.invoke('remote-access:tailscale'),
+  },
+  // 重启 Bridge（公网地址保存/撤销后让新 env 生效）。
+  bridgeRestart: () => ipcRenderer.invoke('bridge:restart'),
   // 网关生命周期事件（{type:'fatal'|'recovered', message?}），渲染层据此提示崩溃/恢复。
   onGatewayEvent: (callback) => {
     gatewayListeners.add(callback);
