@@ -297,6 +297,13 @@ export class BenchRepo {
       .map((row) => this.rowToRun(row));
   }
 
+  /** 该连接下存在题目集的全部分组库（含默认分组空串）。工作区导出/导入枚举用。 */
+  listBenchDatabases(connectionId: string): string[] {
+    return this.db
+      .all<{ database_name: string }>('SELECT DISTINCT database_name FROM bench_questions WHERE connection_id = ?', [connectionId])
+      .map((row) => row.database_name || '');
+  }
+
   /** 清空某连接（可选某库）的题集与历史；删连接与「重置评测」都走这里。 */
   removeBenchScope(connectionId: string, database?: string): { questions: number; runs: number } {
     const scope = this.scopeKey(connectionId, database);

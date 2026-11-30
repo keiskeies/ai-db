@@ -149,8 +149,9 @@ export function createApiRouter(deps: ApiDeps): Router {
           });
           return;
         }
-        const readOnlyGet = req.method === 'GET' && ((p === '/health') || !!connectionRead || p === '/export/file');
+        const readOnlyGet = req.method === 'GET' && ((p === '/health') || !!connectionRead || p === '/export/file' || p === '/workspace/manifest');
         if (readOnlyGet) return next();
+        if (req.method === 'POST' && p === '/workspace/diff') return next();
         if (req.method === 'POST' && (p === '/query' || p === '/export')) {
           const sql = req.body && typeof req.body === 'object' ? String((req.body as Record<string, unknown>).sql ?? '') : '';
           if (sql) {
@@ -383,7 +384,9 @@ export function createApiRouter(deps: ApiDeps): Router {
   router.use(createCommandsRouter(deps));
   router.use(createBotsRouter(deps));
   router.use(createSkillsRouter(deps));
-  router.use(createMcpRouter(deps));
+  // MCP 路由整体挂到 /mcp 前缀下拦截：无前缀挂载会让 requireAdmin 顶层中间件
+  // 挡住所有非 admin 请求（包括 cli:readonly 的 /workspace/*）。
+  router.use('/mcp', createMcpRouter(deps));
   router.use(createNotificationsRouter(deps));
 
   router.use(createFeatureRouter({ store, manager, config, scheduler }));

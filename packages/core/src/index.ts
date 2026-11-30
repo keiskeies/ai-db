@@ -1,4 +1,5 @@
 export * from './types';
+export * from './workspace';
 export * from './i18n';
 export * from './engines';
 export * from './connectionImport';

@@ -1025,10 +1025,10 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 
 **验收标准**
 
-- [ ] 导出包不含任何明文凭据；导入后连接标记“待补全凭据”。
-- [ ] 两台机器导入同一包，仪表板与口径一致。
-- [ ] 冲突可逐项选择“保留本地/使用包内/合并”。
-- [ ] 包可被 Git 管理，diff 可读（JSON 格式化）。
+- [x] 导出包不含任何明文凭据；导入后连接标记“待补全凭据”。（core redactConnection + applyWorkspaceImport 的 imported:true/hasPassword:false；gateway test workspace-routes.test.ts）
+- [x] 两台机器导入同一包，仪表板与口径一致。（manifest 确定性序列化；e2e E1 块导入包内卡片/记忆落库；pair-e2e CLI 双通道）
+- [x] 冲突可逐项选择“保留本地/使用包内/合并”。（workspace-routes.test.ts keep/replace/merge 逐项语义 + WorkspaceTool 下拉）
+- [x] 包可被 Git 管理，diff 可读（JSON 格式化）。（normalizeManifest/stringifyManifest 排序+缩进；CLI 导出/导入 JSON）
 
 **工作量**：L。
 

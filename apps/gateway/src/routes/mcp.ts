@@ -22,12 +22,12 @@ export function createMcpRouter(deps: ApiDeps): Router {
   };
   router.use(requireAdmin);
 
-  router.get('/mcp/servers', (_req, res) => {
+  router.get('/servers', (_req, res) => {
     res.json({ servers: store.listMcpServers() });
   });
 
   router.post(
-    '/mcp/servers',
+    '/servers',
     ah(async (req, res) => {
       const body = obj(req.body, 'body');
       const name = String(body.name ?? '').trim();
@@ -49,7 +49,7 @@ export function createMcpRouter(deps: ApiDeps): Router {
   );
 
   router.put(
-    '/mcp/servers/:id',
+    '/servers/:id',
     ah(async (req, res) => {
       const current = store.getMcpServer(req.params.id);
       if (!current) throw Object.assign(new Error('MCP Server 不存在'), { code: 'MCP_SERVER_NOT_FOUND', status: 404 });
@@ -75,7 +75,7 @@ export function createMcpRouter(deps: ApiDeps): Router {
     }),
   );
 
-  router.delete('/mcp/servers/:id', (req, res) => {
+  router.delete('/servers/:id', (req, res) => {
     const current = store.getMcpServer(req.params.id);
     if (current?.builtin) {
       res.status(400).json({ error: { code: 'INVALID_INPUT', message: '内置 MCP 不能删除，请在列表中停用' } });
@@ -86,7 +86,7 @@ export function createMcpRouter(deps: ApiDeps): Router {
   });
 
   router.get(
-    '/mcp/servers/:id/tools',
+    '/servers/:id/tools',
     ah(async (req, res) => {
       res.json(await listMcpTools(store, req.params.id));
     }),

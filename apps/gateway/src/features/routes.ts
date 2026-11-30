@@ -10,6 +10,7 @@ import { compareSchemas } from './schemaCompare';
 import { searchDatabase } from './search';
 import { transferData, TransferAbortedError, type TransferEvent, type TransferResult } from './transfer';
 import { createPipelinesRouter } from './pipelines';
+import { createWorkspaceRouter } from '../routes/workspace';
 import { generateData } from './generate';
 import { killSession, monitorConnection } from './monitor';
 import { listUsers, manageUser } from './users';
@@ -550,6 +551,9 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
 
   // 数据流处理不要求 SQL 引擎：HTTP 取数 + 内存 DuckDB 计算对任何连接都成立。
   router.use('/pipelines', createPipelinesRouter({ store, manager, config }));
+
+  // 工作区包（docs/28 E1）：导出/差异/导入。导入是批量写，落在 store 上。
+  router.use('/workspace', createWorkspaceRouter({ store, config }));
 
   router.post(
     '/backups/:id/restore',

@@ -769,10 +769,14 @@ let kbMouseTotal = -1;
   const s0 = await segStart();
   await page.keyboard.press(process.platform === 'darwin' ? 'Meta+K' : 'Control+K');
   await page.waitForSelector('.palette-search', { timeout: 5000 });
+  // palette 的 inputRef 聚焦是 20ms 异步；这里显式聚焦，确保输入进搜索框而非当前焦点元素。
+  await page.locator('.palette-search').focus();
   await page.keyboard.type('新建查询');
   await page.waitForTimeout(300);
   await page.keyboard.press('Enter');
+  const paletteStillOpen = await page.locator('.palette-search').count();
   await page.waitForSelector('[data-testid="query-run"]', { timeout: 15000 });
+  if (paletteStillOpen > 0) throw new Error('palette did not close after Enter');
   await segEnd('命令面板新建查询', s0);
   // ② 查询编辑：键盘输入 SELECT → Ctrl+Enter（连接=当前活动 demo；先点编辑器定位焦点）
   await page.waitForSelector('.cm-content', { timeout: 10000 });
@@ -4295,6 +4299,73 @@ for (const name of ['dbeaver-mysql-e2e', 'dbeaver-sqlite-e2e']) {
   if (target) await api(`/connections/${target.id}`, { method: 'DELETE' });
 }
 await page.screenshot({ path: join(shots, 'desktop-connection-import.png') });
+// E1 验收：工作区包。先造一份"另一台机器"导出过的包（基线 = 当前 manifest，
+// 包内新增一张仪表板卡 + 一根记忆），通过设置 → 数据 → 导入工作区包 上传，
+// 看到 diff 逐项列出来，选「使用包内」导入，服务端断言卡片/记忆落库。
+{
+  const manifest = (await api('/workspace/manifest')).body.manifest;
+  const demoKey = manifest.connections.find((c) => c.engine === 'sqlite')?.key;
+  const wsManifest = {
+    version: manifest.version,
+    exportedAt: new Date().toISOString(),
+    connections: manifest.connections,
+    dashboards: [
+      ...(manifest.dashboards ?? []),
+      {
+        connectionKey: demoKey,
+        database: demo.database,
+        cards: [{ title: 'E1 工作区导入卡', sql: 'SELECT COUNT(*) AS n FROM orders', chartType: 'bar' }],
+      },
+    ],
+    benches: manifest.benches ?? [],
+    pipelines: manifest.pipelines ?? [],
+    memories: [
+      ...(manifest.memories ?? []),
+      { scopeType: 'connection', scopeKey: demoKey, kind: 'glossary', title: 'E1口径', content: '工作区 e2e 口径' },
+    ],
+    aiDb: manifest.aiDb ?? [],
+    reports: manifest.reports ?? [],
+  };
+  const wsFile = join(home, 'workspace-e2e.json');
+  writeFileSync(wsFile, JSON.stringify(wsManifest, null, 2) + '\n');
+  await page.setInputFiles('[data-testid="workspace-file"]', wsFile);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workspace-tool"]')?.innerText.includes('E1 工作区导入卡'),
+    null, { timeout: 15000 },
+  );
+  const wsToolText = (await page.locator('[data-testid="workspace-tool"]').innerText()).replace(/\s+/g, ' ');
+  check('E1 workspace import shows per-item diff',
+    wsToolText.includes('差异') && wsToolText.includes('E1 工作区导入卡') && wsToolText.includes('仪表板'),
+    wsToolText.slice(0, 90));
+  // 默认 merge 会新增卡片/记忆；直接把所有冲突项设为「使用包内」再导入。
+  const triggers = page.locator('[data-testid="workspace-choice"]');
+  const choiceSelects = await triggers.count();
+  check('E1 冲突项有可逐项选择的下拉', choiceSelects >= 2, `${choiceSelects} selects`);
+  const choiceValues = await triggers.evaluateAll((els) =>
+    els.map((el) => ({ value: el.getAttribute('data-value') ?? '' })));
+  check('E1 默认冲突策略为合并/选择项已填充', choiceValues.some((v) => v.value === 'merge'), JSON.stringify(choiceValues));
+  // 自绘 Select：逐个打开菜单，点击「使用包内」（data-value=replace）
+  for (let i = 0; i < choiceSelects; i += 1) {
+    await triggers.nth(i).click();
+    await page.locator('.select-menu .select-menu-item[data-value="replace"]').click();
+  }
+  await page.click('[data-testid="workspace-import"]');
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="workspace-tool"]')?.innerText.includes('导入完成'),
+    null, { timeout: 20000 },
+  );
+  const wsImported = (await api(`/dashboards/cards?connectionId=${demo.id}`)).body?.cards ?? [];
+  check('E1 包内仪表板卡导入落库', wsImported.some((c) => c.title === 'E1 工作区导入卡'), `cards=${wsImported.length}`);
+  const wsMemories = (await api('/agent/memories?q=E1口径')).body?.memories ?? [];
+  check('E1 包内记忆（口径）导入落库', wsMemories.some((m) => m.title === 'E1口径'));
+  // 导出包不含明文密码：直接断言 manifest 的连接里无 password 字段
+  check('E1 导出包不含明文凭据字段', manifest.connections.every((c) => !('password' in c) && !(c.ssh && 'password' in c.ssh)));
+  // 清理：删掉 e2e 建出来的卡片与记忆，避免污染后续断言
+  const e2eCards = (await api(`/dashboards/cards?connectionId=${demo.id}`)).body?.cards ?? [];
+  for (const card of e2eCards) if (card.title === 'E1 工作区导入卡') await api(`/dashboards/cards/${card.id}`, { method: 'DELETE' }).catch(() => {});
+  for (const mem of wsMemories) await api(`/agent/memories/${mem.id}`, { method: 'DELETE' }).catch(() => {});
+  await page.screenshot({ path: join(shots, 'desktop-workspace-tool.png') });
+}
 // A6 验收 5：应用内「关于」页内置离线安装指引，断网也能看，且命令可复制。
 // 指引按当前平台高亮对应步骤块，因此断言只校验所有平台都恒有的元素：
 // 标题、未签名徽标、构建来源证明命令（gh attestation verify）与至少一个可复制命令块。

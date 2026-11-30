@@ -93,9 +93,10 @@ export function DataView({ tab }: { tab: DataTab }) {
   const persistHiddenColumns = useApp((s) => s.setHiddenColumns);
   const persistColumnWidths = useApp((s) => s.setColumnWidths);
   const resetColumnLayout = useApp((s) => s.resetColumnLayout);
+  // columnKey 必须先于任何引用它的 selector 初始化，压缩器重排时也会先赋值。
+  const columnKey = `${tab.connectionId}:${tab.database ?? ''}:${tab.table}`;
   const storedColumnWidths = useApp((s) => s.columnWidths[columnKey]);
   const openContextMenu = useApp((s) => s.openContextMenu);
-  const columnKey = `${tab.connectionId}:${tab.database ?? ''}:${tab.table}`;
 
   const conn = connections.find((c) => c.id === tab.connectionId);
   const tableInfo: TableInfo | undefined = useMemo(() => {

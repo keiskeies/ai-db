@@ -53,6 +53,10 @@ import type {
   SkillSummary,
   TableInfo,
   ToolResult,
+  WorkspaceImportDecision,
+  WorkspaceImportResult,
+  WorkspaceManifest,
+  WorkspaceDiff,
 } from '@aidb/core';
 import { t as tr } from '../i18n';
 import {
@@ -618,6 +622,10 @@ export const api = {
     request<{ server: McpServerInfo }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteMcpServer: (id: string) => request<void>(`/mcp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   mcpTools: (id: string) => request<{ server: McpServerInfo; tools: Array<{ name: string; description?: string; inputSchema?: unknown; risk?: 'read' | 'write' | 'destructive' }> }>(`/mcp/servers/${encodeURIComponent(id)}/tools`),
+  workspaceManifest: () => request<{ manifest: WorkspaceManifest }>('/workspace/manifest'),
+  workspaceDiff: (manifest: WorkspaceManifest) => request<WorkspaceDiff>('/workspace/diff', { method: 'POST', body: JSON.stringify({ manifest }) }),
+  workspaceImport: (manifest: WorkspaceManifest, decisions: WorkspaceImportDecision[]) =>
+    request<WorkspaceImportResult>('/workspace/import', { method: 'POST', body: JSON.stringify({ manifest, decisions }) }),
   notificationChannels: () => request<{ channels: NotificationChannelInfo[] }>('/notifications/channels'),
   createNotificationChannel: (body: { name: string; type: NotificationChannelType; config: Record<string, unknown>; enabled?: boolean }) =>
     request<{ channel: NotificationChannelInfo }>('/notifications/channels', { method: 'POST', body: JSON.stringify(body) }),

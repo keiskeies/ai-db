@@ -87,6 +87,13 @@ export class DashboardsRepo {
     return rows.map((row) => this.rowToDashboardCard(row));
   }
 
+  /** 该连接下存在卡片的全部分组库（含默认分组空串）。工作区导出/导入枚举用。 */
+  listDashboardDatabases(connectionId: string): string[] {
+    return this.db
+      .all<{ database_name: string }>('SELECT DISTINCT database_name FROM dashboard_cards WHERE connection_id = ?', [connectionId])
+      .map((row) => row.database_name || '');
+  }
+
   dashboardCard(id: string): DashboardCard | undefined {
     const row = this.db.one<DashboardCardRow>('SELECT * FROM dashboard_cards WHERE id = ?', [id]);
     return row ? this.rowToDashboardCard(row) : undefined;

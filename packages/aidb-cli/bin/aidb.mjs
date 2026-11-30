@@ -13,6 +13,9 @@ const USAGE = `用法:
   aidb query --connection <id> --sql "..." [--limit N] [--format json|table]
   aidb run --connection <id> --file report.sql [--limit N] [--format json|table]
   aidb export --connection <id> --table <t> [--format csv|json] [--limit N] [--output path]
+  aidb workspace export --output file.json         导出工作区包（仅连接定义、仪表板、口径等；不含凭据）
+  aidb workspace import --input file.json [--decisions k1=v1,k2=v2]  按差异决策导入（默认全部 merge）
+  aidb workspace diff --input file.json           对比当前工作区与包内内容，输出差异
   aidb serve                                 启动无头网关（仅本机构建）
   aidb mcp                                   以 stdio 运行 MCP Server（复用 @aidb-studio/aidb-studio）
 
@@ -127,6 +130,44 @@ if (sub === 'pair') {
       process.stdout.write(`已导出 ${output}（${buffer.length} 字节）\n`);
     } else {
       printResult(data, 'json');
+    }
+  } catch (err) {
+    fail(String(err?.message ?? err), err?.exitCode ?? 1);
+  }
+} else if (sub === 'workspace') {
+  const action = process.argv[3];
+  const output = arg('output');
+  const input = arg('input');
+  const client = await requireCredentials();
+  try {
+    if (action === 'export') {
+      if (!output) fail('workspace export 需要 --output file.json');
+      const data = await client.api('/workspace/manifest');
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(output, JSON.stringify(data.manifest ?? data, null, 2) + '\n', 'utf8');
+      process.stdout.write(`已导出工作区包到 ${output}\n`);
+    } else if (action === 'diff') {
+      if (!input) fail('workspace diff 需要 --input file.json');
+      const manifest = JSON.parse(readFileSync(input, 'utf8'));
+      const data = await client.api('/workspace/diff', { method: 'POST', body: { manifest } });
+      printResult(data, 'json');
+    } else if (action === 'import') {
+      if (!input) fail('workspace import 需要 --input file.json');
+      const manifest = JSON.parse(readFileSync(input, 'utf8'));
+      const decisions = String(arg('decisions', '')).split(',').filter(Boolean).map((pair) => {
+        const sep = pair.lastIndexOf('=');
+        if (sep === -1) return null;
+        const kindKey = pair.slice(0, sep);
+        const choice = pair.slice(sep + 1);
+        const idx = kindKey.lastIndexOf(':');
+        if (idx === -1) return null;
+        return { kind: kindKey.slice(0, idx), key: kindKey.slice(idx + 1), choice };
+      }).filter(Boolean);
+      const data = await client.api('/workspace/import', { method: 'POST', body: { manifest, decisions } });
+      printResult(data, 'json');
+      if (data.pendingConnections?.length) process.stderr.write(`提示：${data.pendingConnections.length} 个连接在本地缺失，请先导入连接\n`);
+    } else {
+      fail('workspace 需要子命令：export | import | diff', 2);
     }
   } catch (err) {
     fail(String(err?.message ?? err), err?.exitCode ?? 1);

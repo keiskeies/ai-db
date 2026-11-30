@@ -144,6 +144,29 @@ test('CLI 用法错误退出码 2', () => {
   assert.match(out.stderr, /需要 --connection/);
 });
 
+test('CLI workspace 导出/diff 只读可用；import 写操作被只读凭据拒绝', async () => {
+  await pairCli();
+  const wsFile = join(home, 'workspace.json');
+  const exported = runCli(['workspace', 'export', '--output', wsFile]);
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.match(exported.stdout, /已导出工作区包/);
+  const manifest = JSON.parse(readFileSync(wsFile, 'utf8'));
+  assert.equal(manifest.version, 1);
+  assert.ok(Array.isArray(manifest.connections));
+  assert.ok(manifest.connections.every((c) => !('password' in c)), '导出连接不含明文密码');
+
+  // diff 是只读比较，CLI 只读凭据应可用
+  const diff = runCli(['workspace', 'diff', '--input', wsFile]);
+  assert.equal(diff.status, 0, diff.stderr);
+  const parsedDiff = JSON.parse(diff.stdout);
+  assert.ok(Array.isArray(parsedDiff.items));
+
+  // import 是写操作，CLI 只读凭据必须被服务端拒绝
+  const imported = runCli(['workspace', 'import', '--input', wsFile]);
+  assert.equal(imported.status, 1);
+  assert.match(imported.stderr, /READONLY|SCOPE_DENIED|只读/);
+});
+
 // live-engine CI（external-engines.yml）注入 PostgreSQL 服务后，cli-gateway
 // fixture 会种一个 PG 连接（engine=postgresql）；本地没有 PG 时该测试跳过。
 // 这是 D3「CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确」的 PostgreSQL 半边。

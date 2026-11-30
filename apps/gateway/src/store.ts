@@ -485,6 +485,11 @@ export class Store {
     return this.dashboards.listDashboardCards(connectionId, database);
   }
 
+  /** 该连接下存在卡片的全部分组库（含默认分组空串）。工作区导出/导入枚举用。 */
+  listDashboardDatabases(connectionId: string): string[] {
+    return this.dashboards.listDashboardDatabases(connectionId);
+  }
+
   dashboardCard(id: string): DashboardCard | undefined {
     return this.dashboards.dashboardCard(id);
   }
@@ -535,6 +540,11 @@ export class Store {
   // ---------- accuracy bench (docs/28 C4) ----------
   listBenchQuestions(connectionId: string, database?: string): BenchQuestion[] {
     return this.bench.listBenchQuestions(connectionId, database);
+  }
+
+  /** 该连接下存在题目集的全部分组库（含默认分组空串）。工作区导出/导入枚举用。 */
+  listBenchDatabases(connectionId: string): string[] {
+    return this.bench.listBenchDatabases(connectionId);
   }
 
   replaceBenchQuestions(connectionId: string, database: string | undefined, questions: BenchQuestionInput[]): BenchQuestion[] {

@@ -58,6 +58,7 @@ import { NotificationsTool } from './tools/NotificationsTool';
 import { UpdateCard } from './UpdateCard';
 import { InstallGuide } from './InstallGuide';
 import { ConnectionImportCard } from './ConnectionImportCard';
+import { WorkspaceTool } from './WorkspaceTool';
 import { TelemetryCard } from './TelemetryCard';
 import { t as tr } from '../i18n';
 
@@ -1316,6 +1317,7 @@ export function SettingsModal() {
             {tab === 'data' ? (
               <div className="settings-section">
                 <h3>{t('dataSettings')} & {t('audit')}</h3>
+                <WorkspaceTool />
                 <ConnectionImportCard />
                 <div className="row gap-8">
                   <button className="btn small" onClick={() => void downloadAudit()}>
@@ -1712,7 +1714,7 @@ function RemoteAccessGuide() {
             <span className="badge read">{tr("未检测到")}</span>
           )}
         </div>
-        <ol style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12, color: 'var(--muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+        <ol style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
           <li>{tr("电脑与手机都安装 Tailscale，并登录同一个账号。")}</li>
           <li>{tr("打开上方「局域网访问」：Bridge 需要监听所有网卡（含 Tailscale 虚拟网卡）。")}</li>
           <li>{tr("点击「填入我的 Tailscale 地址」并保存，手机在同一个 tailnet 内无需公网端口。")}</li>
@@ -1730,7 +1732,7 @@ function RemoteAccessGuide() {
           </button>
         </div>
         <p className="hint" style={{ marginTop: 6 }}>{tr("安装 cloudflared 后，在机器上运行（它会得到一个 https:// 公网地址，且已在 Cloudflare Access 后面要求登录）：")}</p>
-        <code className="mono" style={{ display: 'block', fontSize: 11, padding: '6px 8px', background: 'var(--bg)', borderRadius: 6, marginTop: 4 }}>{TUNNEL_CMD}</code>
+        <code className="mono" style={{ display: 'block', fontSize: 11, padding: '6px 8px', background: 'var(--bg-app)', borderRadius: 6, marginTop: 4 }}>{TUNNEL_CMD}</code>
         <p className="hint" style={{ marginTop: 6 }}>{tr("把 cloudflared 输出的 https 地址填到下面的「公网地址」并保存；手机经由 Cloudflare 访问，不暴露数据库端口。")}</p>
       </div>
 
@@ -1749,7 +1751,7 @@ function RemoteAccessGuide() {
         <div className="row" style={{ gap: 6, marginTop: 6 }}>
           <input
             className="mono"
-            style={{ flex: 1, fontSize: 11.5, padding: '5px 8px', background: 'var(--bg)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: 'inherit' }}
+            style={{ flex: 1, fontSize: 11.5, padding: '5px 8px', background: 'var(--bg-app)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: 'inherit' }}
             placeholder="https://db.example.com"
             value={draft}
             onChange={(e) => { setDraft(e.target.value); setError(''); setProbeOk(null); }}
@@ -1769,7 +1771,7 @@ function RemoteAccessGuide() {
       </div>
 
       {/* 安全清单 */}
-      <p className="hint" style={{ marginTop: 10, color: 'var(--muted)' }}>
+      <p className="hint" style={{ marginTop: 10, color: 'var(--text-muted)' }}>
         {tr("安全清单：默认只读令牌，写权限需在「设备」里单独开启；对外永远只暴露 Bridge（8787），不要把数据库端口直接暴露到公网；外网访问务必置于 TLS 反代（Tailscale / Cloudflare / nginx）之后。")}
       </p>
     </div>
