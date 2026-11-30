@@ -1,0 +1,16 @@
+{
+  "version": "0.0.12",
+  "description": "AI-native database studio with an autonomous agent",
+  "homepage": "https://github.com/keiskeies/ai-db",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/keiskeies/ai-db/releases/download/v0.0.12/AiDB-Studio-0.0.12-x64-portable.zip",
+      "hash": "ce1d9307510837463fc56108716ffb78f537d5568f9a6a5a72dd7a7b628d5bc0"
+    }
+  },
+  "bin": [
+    "AiDB Studio.exe"
+  ],
+  "notes": "The portable zip is the NSIS installer content without an installer: no registry entries, no admin rights, and uninstalling is just deleting the folder. User data still lives in your user profile (%APPDATA%\\AiDB Studio), so Scoop does not need to persist anything."
+}
