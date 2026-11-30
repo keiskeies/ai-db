@@ -30,6 +30,24 @@ seed.exec("INSERT INTO orders (product, qty) VALUES ('widget', 3), ('gadget', 7)
 seed.close();
 gateway.store.createConnection({ name: 'CLI e2e', engine: 'sqlite', database: dbFile });
 
+// live-engine CI（external-engines.yml）注入 PG 服务后，再种一个 PostgreSQL 连接，
+// 让 `aidb query` 对真实 PostgreSQL 的只读退出码可以被 e2e 断言（D3 验收）。
+const pgPort = process.env.AIDB_TEST_PG_TX_PORT ? Number(process.env.AIDB_TEST_PG_TX_PORT) : undefined;
+if (pgPort) {
+  gateway.store.createConnection({
+    name: 'CLI e2e PG',
+    engine: 'postgresql',
+    host: '127.0.0.1',
+    port: pgPort,
+    username: 'postgres',
+    password: process.env.AIDB_TEST_PG_TX_PASSWORD ?? 'testpass',
+    database: 'aidb_tx',
+    groupName: 'live',
+    color: 'blue',
+    environment: 'dev',
+  });
+}
+
 const port = await listenRandom(gateway.server);
 writeFileSync(process.env.AIDB_CLI_PORT_FILE!, String(port));
 process.on('SIGTERM', () => { gateway.close().then(() => process.exit(0)); });

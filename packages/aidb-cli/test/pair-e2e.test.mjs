@@ -26,6 +26,8 @@ const gw = spawn(process.execPath, ['--import', 'tsx', join(gatewayRoot, 'test/f
     AIDB_CLI_HOME: home,
     AIDB_CLI_TOKEN: TOKEN,
     AIDB_CLI_PORT_FILE: portFile,
+    AIDB_TEST_PG_TX_PORT: process.env.AIDB_TEST_PG_TX_PORT,
+    AIDB_TEST_PG_TX_PASSWORD: process.env.AIDB_TEST_PG_TX_PASSWORD,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
   windowsHide: true,
@@ -140,4 +142,61 @@ test('CLI 用法错误退出码 2', () => {
   const out = runCli(['query']);
   assert.equal(out.status, 2);
   assert.match(out.stderr, /需要 --connection/);
+});
+
+// live-engine CI（external-engines.yml）注入 PostgreSQL 服务后，cli-gateway
+// fixture 会种一个 PG 连接（engine=postgresql）；本地没有 PG 时该测试跳过。
+// 这是 D3「CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确」的 PostgreSQL 半边。
+test('CLI 对 PostgreSQL 连接跑只读查询，成功退出码 0；写 SQL 仍被拒', { skip: !process.env.AIDB_TEST_PG_TX_PORT }, async () => {
+  const connections = runCli(['connections', '--json']);
+  assert.equal(connections.status, 0, connections.stderr);
+  const list = JSON.parse(connections.stdout);
+  const pg = list.connections.find((item) => item.engine === 'postgresql');
+  assert.ok(pg, 'PG 连接应由 fixture 种入');
+  const id = pg.id;
+
+  // 先建一张真实 PG 表用于查询（用只读 query 无法建表，直接走管理令牌/HTTP 也违反本测试语义；
+  // 这里沿用外部引擎测试的做法，由 fixture 用 SQLite 种子保证存在一张表——但 PG 连接是空的，
+  // 因此在测试前置通过 /connections/:id/schema 存在性校验并构造查询前，先确保库里有表）。
+  const seedCreate = await fetch(`${BASE}/api/query`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TOKEN },
+    body: JSON.stringify({
+      connectionId: id,
+      database: 'aidb_tx',
+      sql: 'CREATE TABLE IF NOT EXISTS cli_pg_probe (id INT PRIMARY KEY, note VARCHAR(32))',
+    }),
+  });
+  assert.equal(seedCreate.status, 200, await seedCreate.text());
+  const seedInsert = await fetch(`${BASE}/api/query`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TOKEN },
+    body: JSON.stringify({
+      connectionId: id,
+      database: 'aidb_tx',
+      sql: "INSERT INTO cli_pg_probe VALUES (1, 'seed') ON CONFLICT DO NOTHING",
+    }),
+  });
+  assert.equal(seedInsert.status, 200, await seedInsert.text());
+
+  const query = runCli(['query', '--connection', id, '--sql', 'SELECT id, note FROM cli_pg_probe ORDER BY id', '--format', 'json']);
+  assert.equal(query.status, 0, query.stderr);
+  const body = JSON.parse(query.stdout);
+  const rows = body.batch.sets[0].rows;
+  assert.deepEqual(rows, [[1, 'seed']]);
+
+  // 写 SQL 无论是否 --allow-write 都在服务端被硬拒绝（cli:readonly 中间件）。
+  for (const writeSql of ['DELETE FROM cli_pg_probe', 'DROP TABLE cli_pg_probe']) {
+    const write = runCli(['query', '--connection', id, '--sql', writeSql, '--allow-write']);
+    assert.equal(write.status, 1, writeSql);
+    assert.match(write.stderr, /READONLY/);
+  }
+
+  // 清理种子表（管理令牌绕过 cli:readonly，直接用网关写接口）。
+  const drop = await fetch(`${BASE}/api/query`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TOKEN },
+    body: JSON.stringify({ connectionId: id, database: 'aidb_tx', sql: 'DROP TABLE IF EXISTS cli_pg_probe' }),
+  });
+  assert.equal(drop.status, 200, await drop.text());
 });

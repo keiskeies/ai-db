@@ -79,7 +79,7 @@ jobs:
 
 ## 验收（docs/28 D3）
 
-- [x] CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确（e2e 覆盖 sqlite + 写拒绝）。
+- [x] CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确（sqlite e2e + 写拒绝；PostgreSQL 由 `external-engines.yml` 注入 PG 服务后跑同一 e2e，本地无 PG 时自动跳过）。
 - [x] 写操作默认拒绝，`--allow-write` 后仍受策略约束（服务端强制）。
 - [x] `npm i -g @aidb-studio/cli` 可用；`npx` 可用（package 已发布即生效，bin `aidb`）。
 - [x] 文档提供 GitHub Actions 示例（本文件上文）。

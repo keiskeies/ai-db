@@ -910,7 +910,7 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 
 **验收标准**
 
-- [ ] 在 CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确。
+- [x] 在 CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确。SQLite 见 `packages/aidb-cli/test/pair-e2e.test.mjs`（e2e 全程断言 `status === 0`）；PostgreSQL 半边由 `external-engines.yml` 注入 PG 服务后跑同一 e2e（fixture `cli-gateway.ts` 按 env 种入 PG 连接，无 PG 时自动跳过）。
 - [ ] 写操作默认拒绝，`--allow-write` 后仍受策略约束。
 - [ ] `npm i -g @aidb-studio/cli` 可用；`npx` 可用。
 - [ ] 文档提供 GitHub Actions 示例。

@@ -115,3 +115,7 @@ jobs:
             apps/gateway/test/redis-stack.test.ts \
             apps/gateway/test/redis-key.test.ts \
             apps/gateway/test/redis-keys-delete.test.ts
+      # D3：CLI 对真实 PostgreSQL 的只读查询退出码（PG 服务由本工作流注入，
+      # cli-gateway fixture 会据 env 种入 PG 连接；无 env 时该用例自动跳过）。
+      - name: CLI e2e against live PostgreSQL
+        run: npm --workspace @aidb-studio/cli run test
