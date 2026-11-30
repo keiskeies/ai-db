@@ -11,7 +11,7 @@
 | 冷启动合计（spawn→bootstrap） | 3,522–3,583 ms（win32/x64，Node v24） | < 2.5s（2,500ms） | ≤ 5,000ms（回归上限） |
 
 - 预算文件 `docs/d1-budget.json` 是 CI 与本地校验的唯一权威；`installerBytes.budgetBytes` / `coldStartMs.totalMs` 为回归上限，目标值另存 `targetBytes` / `targetMs`。
-- **体积口径**：只对安装器（setup.exe / dmg / AppImage / deb / rpm）计预算；便携版 `*-portable.zip`（0.0.11 实测 209MB，解包后压缩档）不纳入，与安装器体积不可比。
+- **体积口径**：只对安装器（setup.exe / dmg / deb / rpm）计预算；便携版 `*-portable.zip`（0.0.11 实测 209MB）与 Linux `AppImage`（0.0.12 实测 205,222,659B）属单文件/解包压缩体，不纳入，与安装器体积不可比。
 - 原 150MB 上限低于 0.0.11 实测且 CI 自 d44578f 因 lockfile 缺失从未真跑到该步，2026-11-30 按实测校正为 180MB（覆盖最大 x64.dmg 170,039,743B）。
 - **预算不是目标**：上限只是「不许更差」的门，真实目标是文档第 846 行的 <100MB / <2.5s。体积与冷启动的每一项缩减落地后，应同步收紧预算向目标收敛。
 

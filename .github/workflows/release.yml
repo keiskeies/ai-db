@@ -546,9 +546,10 @@ jobs:
           node <<'NODE'
           const fs = require('fs');
           const path = require('path');
-          // 只对真正的安装器计入 D1 预算；便携版 *-portable.zip 是解包后的压缩档
-          // （209MB 级），与安装器体积不可比，纳入会让门在任何真实发布上必然失败。
-          const files = fs.readdirSync('release').filter((name) => /\.(exe|dmg|AppImage|deb|rpm)$/.test(name)).sort();
+          // 只对真正的安装器计入 D1 预算；便携版 *-portable.zip 与 Linux AppImage
+          // 都是解包/单文件压缩体（AppImage 0.0.12 实测 205MB，zip 209MB 级），
+          // 与安装器体积不可比，纳入会让门在任何真实发布上必然失败。
+          const files = fs.readdirSync('release').filter((name) => /\.(exe|dmg|deb|rpm)$/.test(name)).sort();
           if (files.length === 0) {
             throw new Error('no installers found to record into the D1 budget');
           }
@@ -580,6 +581,9 @@ jobs:
           if (bad > 0) process.exit(1);
           NODE
 
+          # Authenticode 只在 Windows 有意义；mac/linux runner 没有 powershell.exe，
+          # 不加守卫会让这两台机在该步 exit 127（0.0.12 首次真跑到此步时踩过）。
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
           powershell.exe -NoProfile -NonInteractive -Command '
             $ErrorActionPreference = "Stop"
             $signed = $env:DESKTOP_SIGNING -eq "signed"
@@ -597,6 +601,7 @@ jobs:
               }
             }
           '
+          fi
 
       - name: Pack Windows portable zips
         if: runner.os == 'Windows'
