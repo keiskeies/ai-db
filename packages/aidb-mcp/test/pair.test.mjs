@@ -10,7 +10,8 @@ import { runPair, credentialsFromClaim } from '../bin/pair.mjs';
 const home = mkdtempSync(join(tmpdir(), 'aidb-mcp-pair-'));
 test.after(() => rmSync(home, { recursive: true, force: true }));
 
-function harness(claimBody, claimStatus = 200) {
+/** claim 返回 device。日志/写盘/请求全部抓取。 */
+function harness(claimBody, claimStatus = 200, { allowWrite = false } = {}) {
   const answers = ['123456', 'http://127.0.0.1:8787'];
   const logs = [];
   const writes = [];
@@ -20,23 +21,20 @@ function harness(claimBody, claimStatus = 200) {
     writes,
     requests,
     io: {
+      allowWrite,
       ask: async () => answers.shift() ?? '',
       log: (text) => logs.push(text),
       writeCredentials: (c) => { writes.push(c); return join(home, 'credentials.json'); },
       fetch: async (url, init) => {
         requests.push({ url, init });
-        return {
-          ok: claimStatus >= 200 && claimStatus < 300,
-          status: claimStatus,
-          json: async () => claimBody,
-        };
+        return { ok: claimStatus >= 200 && claimStatus < 300, status: claimStatus, json: async () => claimBody };
       },
     },
   };
 }
 
-test('posts to the isolated MCP claim endpoint without a caller-controlled scope', async () => {
-  const h = harness({ token: 'T', device: { id: 'd1', name: 'Claude Code', scope: 'mcp:readonly' } });
+test('posts to the isolated MCP claim endpoint; claim 后按服务端 scope 落盘', async () => {
+  const h = harness({ token: 'T', device: { id: 'd1', name: 'MCP Client', scope: 'mcp:readonly' } });
   const result = await runPair(h.io);
   assert.equal(result.ok, true);
   assert.equal(h.requests.length, 1);
@@ -44,6 +42,25 @@ test('posts to the isolated MCP claim endpoint without a caller-controlled scope
   const body = JSON.parse(h.requests[0].init.body);
   assert.equal(body.scope, undefined, 'scope 由服务端硬编码，CLI 不应传');
   assert.equal(body.code, '123456');
+  assert.equal(h.writes[0].scope, 'mcp:readonly');
+});
+
+test('--allow-write 提示桌面端勾选；claim 返回 mcp:write 时写入写 scope', async () => {
+  const h = harness({ token: 'T', device: { id: 'd1', name: 'MCP Client', scope: 'mcp:write' } }, 200, { allowWrite: true });
+  const result = await runPair(h.io);
+  assert.equal(result.ok, true);
+  assert.equal(h.requests.length, 1, 'claim 一次，不额外请求 start');
+  assert.match(h.requests[0].url, /\/api\/pair\/mcp\/claim$/);
+  assert.equal(h.writes[0].scope, 'mcp:write');
+  assert.ok(h.logs.some((l) => l.includes('写模式已启用')));
+});
+
+test('--allow-write 但服务端返回只读时，凭据保持只读并给出警告', async () => {
+  const h = harness({ token: 'T', device: { id: 'd1', name: 'MCP Client', scope: 'mcp:readonly' } }, 200, { allowWrite: true });
+  const result = await runPair(h.io);
+  assert.equal(result.ok, true);
+  assert.equal(h.writes[0].scope, 'mcp:readonly', '服务端未授予写时凭据必须保持只读');
+  assert.ok(h.logs.some((l) => l.includes('未开启写权限')));
 });
 
 test('posts a vendor-neutral device identity', async () => {
@@ -55,11 +72,10 @@ test('posts a vendor-neutral device identity', async () => {
   assert.doesNotMatch(JSON.stringify(body), /Claude|claude/);
 });
 
-
 test('stores the URL the user entered, not the public bridge.url', async () => {
   const h = harness({
     token: 'T',
-    device: { id: 'd1', name: 'Claude Code', scope: 'mcp:readonly' },
+    device: { id: 'd1', name: 'MCP Client', scope: 'mcp:readonly' },
     bridge: { url: 'https://db.example.com', host: 'db.example.com', port: 443 },
   });
   const result = await runPair(h.io);
@@ -105,10 +121,11 @@ test('server refuses to fall back to the AIDB_TOKEN master credential when pairi
   assert.doesNotMatch(result.stderr, /master-token-must-not-be-used/);
 });
 
-test('credentialsFromClaim keeps deviceId and token', () => {
-  const c = credentialsFromClaim('http://local:8787', { token: 'TK', device: { id: 'D' }, bridge: { url: 'https://public' } });
+test('credentialsFromClaim keeps deviceId, token and scope', () => {
+  const c = credentialsFromClaim('http://local:8787', { token: 'TK', device: { id: 'D', scope: 'mcp:write' } });
   assert.equal(c.token, 'TK');
   assert.equal(c.deviceId, 'D');
+  assert.equal(c.scope, 'mcp:write');
   assert.equal(c.url, 'http://local:8787');
   assert.ok(c.pairedAt);
 });

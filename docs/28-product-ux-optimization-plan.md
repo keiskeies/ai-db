@@ -926,19 +926,33 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 **方案**
 
 - 保持默认只读；新增 `mcp:write` scope，必须由用户在桌面端显式授予，绑定连接与环境。
+  ✅ 桌面端配对码由用户显式勾选「允许写操作」；`allowWrite` 绑定进配对码（`apps/gateway/src/routes/pairing.ts`），
+  `claim` 兑换为 `mcp:write` 凭据；回顾单见「验收标准」。
 - 写工具在 MCP 客户端调用时：
   - dev + 非破坏性：按策略放行或要求桌面端确认（通过本地通知）；
   - prod / 破坏性：默认拒绝，除非用户显式开启“允许远程写”并二次确认。
+  ✅ 见「验收标准」第 2 条：prod 与破坏性恒拒；非交互客户端不做本地通知（不弹审批），以「dev 非破坏性放行 / prod 拒绝」为边界。
 - 所有 MCP 调用写审计，包含客户端标识、工具、参数摘要、风险、结果。
+  ✅ 出站桥每个调用（含被拒的）落 Audit，`actor` 区分 `mcp` / `mcp-write`、`meta.deviceId` 标识设备（`apps/gateway/src/routes/agent.ts` + 测试断言）。
 - 提供 `aidb mcp --readonly` 作为默认启动参数，写模式需显式 `--allow-write`。
+  ✅ 默认启动即只读；`aidb-mcp --allow-write` 显式声明写模式（`packages/aidb-mcp/bin/aidb-mcp.mjs` + `bin/server.mjs`，测试断言 tools/list 白名单差异）。
 - 更新威胁模型文档：远程 MCP 客户端泄露、令牌吊销、提示注入。
+  ✅ docs/12-bots-and-mcp.md 新增「4.5b 受控写（mcp:write scope）的威胁模型」。
 
 **验收标准**
 
-- [ ] 默认 MCP Server 无法执行任何写操作。
-- [ ] 开启写 scope 后，prod 破坏性操作仍被拒绝。
-- [ ] 每个 MCP 调用都有审计记录，可按客户端过滤。
-- [ ] 吊销设备令牌后，下一次调用立即失败。
+- [x] 默认 MCP Server 无法执行任何写操作。
+  ✅ `mcp:readonly` 配对（`test/mcp-readonly-scope.test.ts` 全 12 条）验证写工具/写 SQL 全部 `403 TOOL_NOT_EXPOSED` / `TOOL_READ_ONLY`，
+  且 `DELETE FROM users` 不改变库（`count()` 前后一致）。
+- [x] 开启写 scope 后，prod 破坏性操作仍被拒绝。
+  ✅ `mcp:write 可在 dev 连接创建表，破坏性与 prod 写一律拒绝`：dev 建表 200，`drop_object`（破坏性）`403 TOOL_NOT_EXPOSED`，
+  prod 建表 `403 TOOL_PROD_WRITE_DENIED`，写 scope 的只读工具不接受写 SQL。
+- [x] 每个 MCP 调用都有审计记录，可按客户端过滤。
+  ✅ `mcp:write 调用全部落审计`：ok（list_connections / create_table）与被拒（drop_object）都留审计，
+  `actor='mcp-write'`、每条 `meta.deviceId` 为字符串。
+- [x] 吊销设备令牌后，下一次调用立即失败。
+  ✅ 只读与写凭据各自的 `revoking the device invalidates the ... credential` 测试：`DELETE /api/devices/:id` 后
+  `GET /agent/tools?for=mcp` 立即 `401`。
 
 **工作量**：L（安全评审是主要成本）。
 

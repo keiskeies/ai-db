@@ -430,7 +430,7 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
     if (!token) return null;
     if (safeEqual(token, config.token)) return { scope: 'admin', connectionIds: [] };
     const device = store.findDeviceByTokenHash(hashToken(token));
-    if (!device || device.scope === 'mcp:readonly' || device.scope === 'cli:readonly') return null;
+    if (!device || device.scope === 'mcp:readonly' || device.scope === 'mcp:write' || device.scope === 'cli:readonly') return null;
     if (device.scope === 'admin') return { scope: 'admin', connectionIds: [] };
     return { scope: 'device', deviceId: device.id, connectionIds: store.listDeviceConnectionPermissions(device.id) };
   };

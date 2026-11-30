@@ -55,7 +55,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(created_at DESC);
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, token_hash TEXT NOT NULL,
   paired_at TEXT NOT NULL, last_seen_at TEXT, revoked INTEGER DEFAULT 0, expires_at TEXT,
-  scope TEXT NOT NULL DEFAULT 'device' CHECK (scope IN ('admin','device','mcp:readonly','cli:readonly'))
+  scope TEXT NOT NULL DEFAULT 'device' CHECK (scope IN ('admin','device','mcp:readonly','mcp:write','cli:readonly'))
 );
 CREATE TABLE IF NOT EXISTS device_connection_permissions (
   device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -447,7 +447,7 @@ export class StoreDb {
     // 宿主管理令牌只存在于 config.token；历史设备凭据不得通过补列/旧 full 值提升为 admin。
     // 缺失、full 或损坏的 scope 一律落到最小权限 device；只有明确保存的 admin 才保留管理能力。
     this.ensureColumn('devices', 'scope', "TEXT NOT NULL DEFAULT 'device'");
-    this.db.exec("UPDATE devices SET scope = 'device' WHERE scope IS NULL OR scope NOT IN ('admin','device','mcp:readonly','cli:readonly')");
+    this.db.exec("UPDATE devices SET scope = 'device' WHERE scope IS NULL OR scope NOT IN ('admin','device','mcp:readonly','mcp:write','cli:readonly')");
     // 设备令牌默认不设 TTL；若持久化 expires_at，则到期/损坏时间一律按失效处理。
     this.ensureColumn('devices', 'expires_at', 'TEXT');
     // 术语同义词要跨重启保留，否则召回与 prompt 的加成会静默消失

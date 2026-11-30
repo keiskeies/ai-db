@@ -12,7 +12,7 @@ import {
 /** 配对码有效期：60 秒，桌面端显示倒计时。移动端与 MCP 共用同一窗口。 */
 const PAIR_CODE_TTL_MS = 60_000;
 const PAIR_CODE_TTL_SECONDS = PAIR_CODE_TTL_MS / 1000;
-type PairEntry = { expiresAt: number; connectionIds?: string[] };
+type PairEntry = { expiresAt: number; connectionIds?: string[]; allowWrite?: boolean };
 
 export function createPairingRouter(deps: ApiDeps): Router {
   const { store, host, config } = deps;
@@ -62,8 +62,11 @@ export function createPairingRouter(deps: ApiDeps): Router {
           }
         }
       }
+      // MCP 写 scope（docs/28 D4）：allowWrite 必须在生成码时由桌面端显式勾选并绑定进配对码，
+      // 客户端兑换时不能自行铸造——scope 由服务端按「码里存了什么」决定。
+      const allowWrite = forMcp && req.body?.allowWrite === true;
       const code = pairingCode();
-      pool.set(code, { expiresAt: Date.now() + PAIR_CODE_TTL_MS, connectionIds });
+      pool.set(code, { expiresAt: Date.now() + PAIR_CODE_TTL_MS, connectionIds, allowWrite });
       for (const [k, v] of pool) if (v.expiresAt < Date.now()) pool.delete(k);
       // 移动端二维码要「客户端实际访问到的地址」；MCP CLI 要网关自身监听地址。
       const origin = forMcp ? mcpBridgeAddress(req, config) : pairingOrigin(req, config);
@@ -78,7 +81,13 @@ export function createPairingRouter(deps: ApiDeps): Router {
     });
   }
 
-  function claimPair(pool: Map<string, PairEntry>, bucket: string, scope: 'device' | 'mcp:readonly' | 'cli:readonly', defaultName: string) {
+  function claimPair(
+    pool: Map<string, PairEntry>,
+    bucket: string,
+    fixedScope: 'device' | 'cli:readonly' | null,
+    resolveMcpScope: (entry: PairEntry) => 'mcp:readonly' | 'mcp:write',
+    defaultName: string,
+  ) {
     return ah(async (req, res) => {
       if (!allowPairHit(bucket, req, 10, 5 * 60_000)) {
         pairRateLimited(res, 300);
@@ -89,6 +98,7 @@ export function createPairingRouter(deps: ApiDeps): Router {
       const entry = pool.get(code);
       if (!entry || entry.expiresAt < Date.now()) throw Object.assign(new Error('配对码无效或已过期'), { code: 'PAIR_INVALID', status: 401 });
       pool.delete(code);
+      const scope = fixedScope ?? resolveMcpScope(entry);
       const token = randomToken(32);
       const device = store.createDevice({
         name: str(body.deviceName) ?? defaultName,
@@ -119,7 +129,7 @@ export function createPairingRouter(deps: ApiDeps): Router {
   };
 
   router.post('/pair/start', startPair(deps.pairCodes, 'start', true));
-  router.post('/pair/claim', claimPair(deps.pairCodes, 'claim', 'device', '移动设备'));
+  router.post('/pair/claim', claimPair(deps.pairCodes, 'claim', 'device', () => 'mcp:readonly', '移动设备'));
 
   router.post('/pair/mcp/start', (req, res, next) => {
     if (!mcpPairingEnabled(res)) return;
@@ -128,7 +138,7 @@ export function createPairingRouter(deps: ApiDeps): Router {
   router.post('/pair/mcp/claim', (req, res, next) => {
     if (!mcpPairingEnabled(res)) return;
     next();
-  }, claimPair(deps.mcpPairCodes, 'mcp-claim', 'mcp:readonly', 'MCP Client'));
+  }, claimPair(deps.mcpPairCodes, 'mcp-claim', null, (entry) => (entry.allowWrite ? 'mcp:write' : 'mcp:readonly'), 'MCP Client'));
 
   // CLI 配对：与移动端/MCP 完全隔离的码池，scope 服务端固定为 cli:readonly（默认只读）。
   // 出站凭据只能走只读数据接口；写操作在 /query 用 splitStatements + readonlyViolation 复查（见 routes.ts）。
@@ -139,7 +149,7 @@ export function createPairingRouter(deps: ApiDeps): Router {
   router.post('/pair/cli/claim', (req, res, next) => {
     if (!cliPairingEnabled(res)) return;
     next();
-  }, claimPair(deps.cliPairCodes, 'cli-claim', 'cli:readonly', 'CLI Client'));
+  }, claimPair(deps.cliPairCodes, 'cli-claim', 'cli:readonly', () => 'mcp:readonly', 'CLI Client'));
 
   const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
     if (res.locals.device && res.locals.device.scope !== 'admin') {

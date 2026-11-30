@@ -71,9 +71,23 @@ assert.equal(device.scope, 'mcp:readonly');
 const credFile = join(home, 'credentials.json');
 writeFileSync(credFile, JSON.stringify({ url: `http://127.0.0.1:${port}`, token, deviceId: 'd1', pairedAt: new Date().toISOString() }));
 
-function spawnServer(script) {
-  const child = spawn(process.execPath, [script], {
-    env: { ...process.env, AIDB_MCP_CREDENTIALS: credFile },
+// 同一网关再换一条 mcp:write 凭据，验证 --allow-write 服务器可见写工具。
+const writeStarted = await fetch(`http://127.0.0.1:${port}/api/pair/mcp/start`, {
+  method: 'POST', headers: h, body: JSON.stringify({ allowWrite: true }),
+});
+const writeStartedBody = await writeStarted.json();
+const writeClaimed = await fetch(`http://127.0.0.1:${port}/api/pair/mcp/claim`, {
+  method: 'POST', headers: h,
+  body: JSON.stringify({ code: writeStartedBody.code, deviceName: 'Write MCP', platform: 'mcp-client' }),
+});
+const writeBody = await writeClaimed.json();
+assert.equal(writeBody.device.scope, 'mcp:write', '桌面端 allowWrite 的配对码 claim 后必须是 mcp:write');
+const writeCredFile = join(home, 'write-credentials.json');
+writeFileSync(writeCredFile, JSON.stringify({ url: `http://127.0.0.1:${port}`, token: writeBody.token, deviceId: writeBody.device.id, pairedAt: new Date().toISOString(), scope: 'mcp:write' }));
+
+function spawnServer(script, { credFile: file = credFile, args = [] } = {}) {
+  const child = spawn(process.execPath, [script, ...args], {
+    env: { ...process.env, AIDB_MCP_CREDENTIALS: file },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -141,4 +155,48 @@ test('server.mjs 忽略非对象/畸形 JSON 行后仍可继续服务', async ()
   } finally {
     child.kill();
   }
+});
+
+test('mcp:write 凭据 + --allow-write 时才在 tools/list 暴露写工具', async () => {
+  // 只读凭据 + --allow-write：网关对只读凭据返回只读白名单，server 本地过滤后无写工具。
+  const ro = await (async () => {
+    const { child, call, stderr } = spawnServer(publishedServer, { args: ['--allow-write'] });
+    try {
+      const listed = await call(1, 'tools/list');
+      const names = listed.result.tools.map((t) => t.name);
+      return { names, child, stderr: stderr() };
+    } catch (err) {
+      child.kill();
+      err.stderr = stderr();
+      throw err;
+    }
+  })();
+  try {
+    assert.ok(!ro.names.includes('create_table'), '只读凭据即使带 --allow-write 也不得列出写工具');
+  } finally {
+    ro.child.kill();
+  }
+
+  // 写凭据 + --allow-write：网关返回含写工具的白名单，server 本地放行。
+  const wo = await (async () => {
+    const { child, call, stderr } = spawnServer(publishedServer, { credFile: writeCredFile, args: ['--allow-write'] });
+    try {
+      const listed = await call(1, 'tools/list');
+      const names = listed.result.tools.map((t) => t.name);
+      return { names, child, stderr: stderr() };
+    } catch (err) {
+      child.kill();
+      err.stderr = stderr();
+      throw err;
+    }
+  })();
+  try {
+    assert.ok(wo.names.includes('create_table'), 'mcp:write 凭据 + --allow-write 应列出受控写工具');
+    assert.ok(!wo.names.includes('drop_object'), '破坏性工具即使写 scope 也不列出');
+    assert.ok(!wo.names.includes('mcp_call'), '本地 MCP 代理工具永不出现在出站目录');
+  } finally {
+    wo.child.kill();
+  }
+  assert.ok(!ro.stderr, `stderr: ${ro.stderr}`);
+  assert.ok(!wo.stderr, `stderr: ${wo.stderr}`);
 });

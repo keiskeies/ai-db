@@ -23,13 +23,21 @@ try {
 
 const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
 let tools;
+const wantWrite = process.argv.includes('--allow-write');
 
 async function loadTools() {
   if (tools) return tools;
   const response = await fetch(`${base}/api/agent/tools?for=mcp`, { headers });
   if (!response.ok) throw new Error(`GET /api/agent/tools failed: ${response.status}`);
   const body = await response.json();
-  tools = (body.tools ?? []).filter((tool) => tool.risk === 'read' || tool.risk === 'dynamic');
+  // 网关按凭据 scope 返回白名单（readonly 只读 / write 含受控写）。这里只做本地
+  // 过滤帮助客户端看到与凭据能力匹配的工具：read/dynamic 永远列出，写工具只在
+  // 显式 --allow-write 时列出（网关仍会在调用时逐条裁决）。
+  tools = (body.tools ?? []).filter((tool) => {
+    const risk = tool.risk ?? 'read';
+    if (risk === 'read' || risk === 'dynamic') return true;
+    return wantWrite;
+  });
   return tools;
 }
 

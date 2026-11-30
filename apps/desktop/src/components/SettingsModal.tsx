@@ -97,6 +97,8 @@ export function SettingsModal() {
   const revokeDevice = useApp((s) => s.revokeDevice);
 
   const [pairingQr, setPairingQr] = useState('');
+  // MCP 写 scope（docs/28 D4）：默认只读；勾选才允许受控写（非破坏性 + 非 prod）。
+  const [mcpAllowWrite, setMcpAllowWrite] = useState(false);
   useEffect(() => {
     let alive = true;
     if (!pairing) {
@@ -1228,10 +1230,14 @@ export function SettingsModal() {
                     <KeyRound size={14} />
                     <strong style={{ fontSize: 12 }}>{t('mcpPairing')}</strong>
                     <div className="spacer" />
-                    <button className="btn small" onClick={() => void startMcpPairing()}>
+                    <button className="btn small" onClick={() => void startMcpPairing(mcpAllowWrite)} data-testid="mcp-pair-start">
                       <RefreshCw size={11} /> {t('startMcpPairing')}
                     </button>
                   </div>
+                  <label className="row" style={{ marginTop: 6, gap: 8, cursor: 'pointer' }} data-testid="mcp-allow-write-toggle">
+                    <input type="checkbox" checked={mcpAllowWrite} onChange={(e) => setMcpAllowWrite(e.target.checked)} />
+                    <span style={{ fontSize: 12 }}>{tr("允许写操作（受控：非破坏性且仅限开发/预发连接）")}</span>
+                  </label>
                   {mcpPairing ? (
                     <div className="pair-panel">
                       <div className="pair-info">

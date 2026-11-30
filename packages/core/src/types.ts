@@ -298,7 +298,7 @@ export interface QueryHistoryItem {
 
 export interface AuditEntry {
   id: string;
-  actor: 'user' | 'agent';
+  actor: 'user' | 'agent' | 'mcp' | 'mcp-write' | string;
   connectionId?: string;
   database?: string;
   tool?: string;
@@ -942,7 +942,7 @@ export interface BackupInfo {
   createdAt: string;
 }
 
-export type DeviceScope = 'admin' | 'device' | 'mcp:readonly' | 'cli:readonly';
+export type DeviceScope = 'admin' | 'device' | 'mcp:readonly' | 'mcp:write' | 'cli:readonly';
 
 export interface DeviceConnectionPermission {
   deviceId: string;

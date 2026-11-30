@@ -211,6 +211,30 @@ Agent 审批闸的 `POST /query`、`/connections`、`/settings`，以及 `GET /c
   `AIDB_URL` 仅用于 `pair` 时填写 Bridge 地址。
 - token 只从凭据文件读取，不写日志、不进 stdout；server 的诊断信息只走 stderr。
 
+### 4.5b 受控写（`mcp:write` scope）的威胁模型
+
+默认保持只读；写权限必须由用户在桌面端**显式授予**（docs/28 D4）。授予与强制模型：
+
+- 桌面端 **设置 → Bridge → MCP 客户端配对** 勾选「允许写操作（受控：非破坏性且仅限开发/预发连接）」后
+  生成的配对码，被 `/pair/mcp/claim` 兑换为 `mcp:write` 设备凭据。`allowWrite` **绑定在配对码里**，
+  客户端无法在 claim 时自行要求——`scope` 由服务端按「码里存了什么」决定，调用方传 `scope` 一律忽略。
+- CLI 侧 `npx -y @aidb-studio/aidb-studio pair --allow-write` 只是「声明意图 + 提示桌面端勾选」；
+  桌面端未勾选时 claim 仍返回 `mcp:readonly`，写调用照旧被拒。server 启动 `--allow-write` 也只在
+  `tools/list` 列出受控写工具，**每次调用仍由网关逐条裁决**，本地参数不能绕过。
+- **威胁：远程 MCP 客户端泄露**。写凭据比只读凭据更难吊销，因此：
+  - 写白名单 = 只读白名单 ∪ `MCP_WRITE_TOOLS`（建表/加列/建索引/导入 CSV/生成数据/记忆写入/文档导入/时序写入）；
+  - **持久副作用类**（`backup_database`、`transfer_data`、`render_chart` / `analyze_chart` / `forecast_chart`、
+    技能落盘、`check_data_quality` / `recon_data`）即使被标 `read` 也不进入任何出站 scope；
+  - 本地 MCP 代理（`mcp_call` / `mcp_list_servers` / `mcp_list_tools`）在任何出站 scope 都不暴露；
+  - **prod 连接**：写工具一律 `TOOL_PROD_WRITE_DENIED`（非交互客户端无法弹审批）；
+  - **破坏性工具**（`drop_object` 等）：任何环境一律 `TOOL_DESTRUCTIVE_DENIED`；
+  - 只读工具的 SQL 仍强制只读——`run_sql` 在写 scope 下也不接受非 SELECT。
+- **威胁：令牌吊销**。`mcp:write` 与只读凭据共用设备表与吊销路径：`DELETE /api/devices/:id` 后下一次
+  调用立即 `401`。审计 `actor` 区分 `mcp` / `mcp-write` 并带 `deviceId`，可按客户端过滤定位泄露面。
+- **威胁：提示注入**。写 scope 让模型更快产生副作用，因此每一条出站调用（含被拒的）都落审计；
+  存储与报告的取值在写 scope 下同样进入只读 SQL 强制，注入 payload 无法借 `run_sql` 写库，
+  只能触发 `TOOL_READ_ONLY` 拒绝并留审计。
+
 ### 4.6 Agent 工具目录（只读）
 
 MCP 工具与第一方 Agent 工具是两套东西：`run_sql`、`inspect_schema` 这类 55 个第一方工具不来自任何 MCP Server，也不受 MCP 开关影响。为了让它们可见，设置 → MCP 与工具 页底部提供**只读**的「Agent 工具目录」：按能力分组列出全部 55 个工具，每行给出工具名、风险徽标、工具说明与「可用条件」（由风险等级 + 功能总开关推导）。

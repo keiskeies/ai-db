@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, renameSy
 import { homedir, platform } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-/** Local credential file for the paired read-only MCP device token. */
+/** Local credential file for the paired MCP device token (readonly by default, mcp:write when paired with allow-write). */
 export function credentialsPath() {
   if (process.env.AIDB_MCP_CREDENTIALS) return resolve(process.env.AIDB_MCP_CREDENTIALS);
   if (platform() === 'win32') {
@@ -29,7 +29,8 @@ export function readCredentials() {
       throw new Error('MCP 配对凭据字段不完整，请重新运行：npx -y @aidb-studio/aidb-studio pair');
     }
   }
-  return { url: data.url, token: data.token, deviceId: data.deviceId, pairedAt: data.pairedAt };
+  // scope 是 claim 响应的 device.scope；旧凭据没有该字段时视为只读（默认安全）。
+  return { url: data.url, token: data.token, deviceId: data.deviceId, pairedAt: data.pairedAt, scope: typeof data.scope === 'string' ? data.scope : 'mcp:readonly' };
 }
 
 const fsIo = { writeFileSync, renameSync, unlinkSync, chmodSync };

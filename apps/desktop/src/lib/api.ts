@@ -1052,7 +1052,7 @@ export const api = {
   restoreBackup: (id: string) => request<{ batch: QueryBatchResult }>(`/backups/${id}/restore`, { method: 'POST' }, BACKUP_REQUEST_TIMEOUT_MS),
 
   pairStart: (connectionIds: string[]) => request<{ code: string; expiresIn: number; qrPayload: string; host: string; port: number; url: string }>('/pair/start', { method: 'POST', body: JSON.stringify({ connectionIds }) }),
-  pairMcpStart: () => request<{ code: string; expiresIn: number; host: string; port: number; url: string }>('/pair/mcp/start', { method: 'POST' }),
+  pairMcpStart: (allowWrite: boolean) => request<{ code: string; expiresIn: number; host: string; port: number; url: string }>('/pair/mcp/start', { method: 'POST', body: JSON.stringify({ allowWrite }) }),
   pairCliStart: () => request<{ code: string; expiresIn: number; host: string; port: number; url: string }>('/pair/cli/start', { method: 'POST' }),
   devices: () => request<{ devices: DeviceInfo[] }>('/devices'),
   revokeDevice: (id: string) => request<void>(`/devices/${id}`, { method: 'DELETE' }),

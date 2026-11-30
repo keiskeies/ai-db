@@ -1113,6 +1113,38 @@ Chart-ready SQL: aggregate to one row per category/bucket before rendering; conv
 
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 
+/** MCP 写 scope 允许的非破坏性写工具（docs/28 D4 受控写）。
+ *  破坏性/落盘类（drop_object、delete_documents、backup_database、transfer_data、skill_write 等）
+ *  一律不进白名单——非交互 MCP 客户端无法弹审批，默认拒绝写就是安全默认。
+ *  静态 risk 字段不可信（memory_write 等被标 read），这里显式列出。 */
+export const MCP_WRITE_TOOLS: ReadonlySet<string> = new Set([
+  'create_table',
+  'alter_table',
+  'manage_index',
+  'import_csv',
+  'generate_data',
+  'memory_write',
+  'update_plan',
+  'upsert_document',
+  'import_documents',
+  'create_collection',
+  'write_line_protocol',
+]);
+
+/** 被标成 read 但实际会写持久状态或落盘的工具：任何 scope 的 MCP 桥都不能放行。 */
+export const MCP_PERSISTENT_SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
+  'backup_database',
+  'transfer_data',
+  'render_chart',
+  'analyze_chart',
+  'forecast_chart',
+  'skill_write',
+  'skill_run',
+  'skill_worker_run',
+  'check_data_quality',
+  'recon_data',
+]);
+
 export function getTool(name: string): ToolDefinition | undefined {
   return TOOLS.find((t) => t.name === name);
 }

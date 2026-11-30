@@ -116,18 +116,21 @@ export function createApiRouter(deps: ApiDeps): Router {
     const device = store.findDeviceByTokenHash(hashToken(token));
     if (device) {
       res.locals.device = device;
-      // 出站 MCP 配对凭据只允许只读工具桥，避免借道 /query 等接口绕过审批。
-      if (device.scope === 'mcp:readonly') {
+      // mcp:readonly / mcp:write 都只允许出站 MCP 桥工具调用：借用 /query 等接口绕过
+      // 工具白名单或审批是设计缺口，一律 403。mcp:write 的写能力限制在
+      // agent.ts 的 MCP_WRITE_TOOLS + 非 prod 环境（非交互客户端无法审批 → 默认拒绝）。
+      const restricted = device.scope === 'mcp:readonly' || device.scope === 'mcp:write';
+      if (restricted) {
         const p = req.path;
-        // 只放行 /agent/tools/<单个工具名>，不用宽前缀，避免未来新增子路由被意外继承权限。
         const allowed =
           (req.method === 'GET' && (p === '/health' || p === '/agent/tools')) ||
           (req.method === 'POST' && /^\/agent\/tools\/[^/]+$/.test(p));
         if (!allowed) {
-          res.status(403).json({ error: { code: 'SCOPE_DENIED', message: '只读 MCP 凭据不能访问该接口' } });
+          res.status(403).json({ error: { code: 'SCOPE_DENIED', message: '出站 MCP 凭据不能访问该接口' } });
           return;
         }
-        res.locals.mcpReadonly = true;
+        res.locals.mcpReadonly = device.scope === 'mcp:readonly';
+        res.locals.mcpWrite = device.scope === 'mcp:write';
         return next();
       }
       // CLI 只读凭据：默认拒绝写。与 mcp:readonly 不同，CLI 面向脚本/CI，需要数据

@@ -424,7 +424,7 @@ interface AppStore {
   setPaletteOpen: (open: boolean) => void;
   saveSettings: (patch: Record<string, unknown>) => Promise<void>;
   startPairing: () => Promise<void>;
-  startMcpPairing: () => Promise<void>;
+  startMcpPairing: (allowWrite: boolean) => Promise<void>;
   startCliPairing: () => Promise<void>;
   loadDevices: () => Promise<void>;
   revokeDevice: (id: string) => Promise<void>;
@@ -2212,9 +2212,9 @@ export const useApp = create<AppStore>((set, get) => ({
     }
   },
 
-  startMcpPairing: async () => {
+  startMcpPairing: async (allowWrite) => {
     try {
-      const mcpPairing = await api.pairMcpStart();
+      const mcpPairing = await api.pairMcpStart(allowWrite);
       set({ mcpPairing: { ...mcpPairing, createdAt: Date.now() } });
       await get().loadDevices();
     } catch (err) {

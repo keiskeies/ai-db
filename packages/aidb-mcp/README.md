@@ -53,8 +53,10 @@ npx -y @aidb-studio/aidb-studio pair
 | 命令 | 作用 |
 | --- | --- |
 | `aidb-mcp pair` | 交互式一次性配对，写入只读凭据文件 |
+| `aidb-mcp pair --allow-write` | 以可写模式配对（桌面端需勾选「允许写操作」，否则仍是只读） |
 | `aidb-mcp`（默认） | 以 stdio 运行 MCP Server，读取上一步写入的凭据 |
 | `aidb-mcp serve` / `server` | 同默认（给习惯显式子命令的客户端用） |
+| `aidb-mcp --allow-write` | 以写模式启动 MCP Server（凭据 scope 必须为 `mcp:write`，prod/破坏性仍被网关拒绝） |
 
 `stdout` 只走 JSON-RPC，所有诊断信息走 `stderr`，所以可以直接被客户端管道拉起。
 
@@ -104,6 +106,28 @@ Server 只读取 `pair` 写入的只读设备凭据；`AIDB_TOKEN` 网关主令�
 - 网关只保存 token 的 SHA-256 hash；桌面端 **设置 → 设备** 可随时吊销，立即生效。
 - Server 拒绝回退到 `AIDB_TOKEN` 网关主令牌；缺少配对凭据时必须先运行 `pair`，
   避免外部 MCP 客户端绕过 `mcp:readonly` 作用域。
+
+## 写模式（受控写，`mcp:write`）
+
+默认严格只读。要让出站 MCP 客户端执行受控写（建表、追加列、导入 CSV、记忆写入等）：
+
+1. 桌面端 **设置 → Bridge → MCP 客户端配对**，勾选「允许写操作（受控：非破坏性且仅限开发/预发连接）」后生成配对码。
+2. 配对与启动都带上写声明：
+
+   ```bash
+   npx -y @aidb-studio/aidb-studio pair --allow-write
+   npx -y @aidb-studio/aidb-studio --allow-write      # 客户端配置里带 args: ["-y", "@aidb-studio/aidb-studio", "--allow-write"]
+   ```
+
+服务端强制边界（客户端无法靠改参数绕过，网关逐条裁决）：
+
+- **prod / 生产连接**：所有写工具一律拒绝（`TOOL_PROD_WRITE_DENIED`）。
+- **破坏性操作**（`drop_object` 等）：任何环境都拒绝（`TOOL_DESTRUCTIVE_DENIED`）。
+- 持久副作用类（`backup_database`、`render_chart`、本地 MCP 代理等）即便在写 scope 也不暴露。
+- 只读工具的 SQL 仍强制只读：`run_sql` 不接受任何非 SELECT。
+- 每个调用都落审计，`actor` 为 `mcp-write` 并带 `deviceId`，可按客户端过滤。
+
+未勾选「允许写」时，即使带 `--allow-write` 配对，凭据仍是 `mcp:readonly`，写调用依旧被网关拒绝。
 
 ## 暴露的工具
 

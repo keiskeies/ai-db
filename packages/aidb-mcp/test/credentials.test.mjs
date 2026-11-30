@@ -14,7 +14,8 @@ test('writeCredentials/readCredentials round-trip and use a private file', () =>
   const input = { url: 'http://127.0.0.1:8787', token: 'test-token', deviceId: 'dev-1', pairedAt: '2026-11-05T00:00:00.000Z' };
   writeCredentials(input);
   assert.equal(credentialsPath(), file);
-  assert.deepEqual(readCredentials(), input);
+  // 旧凭据缺 scope 时视为只读（默认安全）。
+  assert.deepEqual(readCredentials(), { ...input, scope: 'mcp:readonly' });
   if (process.platform !== 'win32') {
     assert.equal(statSync(file).mode & 0o777, 0o600);
   }
@@ -28,7 +29,7 @@ test('writeCredentials overwrites an existing credential file', () => {
   const second = { url: 'http://b', token: 'new', deviceId: 'd2', pairedAt: 'p2' };
   writeCredentials(first);
   writeCredentials(second);
-  assert.deepEqual(readCredentials(), second);
+  assert.deepEqual(readCredentials(), { ...second, scope: 'mcp:readonly' });
   delete process.env.AIDB_MCP_CREDENTIALS;
 });
 

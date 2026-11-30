@@ -6,6 +6,8 @@ import {
   getTool,
   isAgentContextActive,
   listProviderModels,
+  MCP_PERSISTENT_SIDE_EFFECT_TOOLS,
+  MCP_WRITE_TOOLS,
   modelOrigin,
   resolveRisk,
   sseHeaders,
@@ -65,13 +67,19 @@ export function createAgentRouter(deps: ApiDeps): Router {
   // ---------- agent ----------
   router.get('/agent/tools', (req, res) => {
     // 受限凭据永远只看到出站桥的工具目录，不能借省略 for=mcp 枚举全部 52 个工具。
-    const forMcp = str(req.query.for) === 'mcp' || res.locals.mcpReadonly === true;
+    const forMcp = str(req.query.for) === 'mcp' || res.locals.mcpReadonly === true || res.locals.mcpWrite === true;
     if (forMcp && !store.getSettings().features.mcp) {
       res.status(403).json({ error: { code: 'FEATURE_DISABLED', message: 'MCP 已在设置中关闭' } });
       return;
     }
-    const tools = res.locals.mcpReadonly === true
-      ? TOOLS.filter((tool) => MCP_READONLY_TOOLS.has(tool.name) && !MCP_BRIDGE_EXCLUDED.has(tool.name))
+    // 只读凭据：白名单只读工具；写凭据：只读工具 ∪ 受控写工具（均排除持久副作用类）。
+    const allowed = res.locals.mcpReadonly === true
+      ? MCP_READONLY_TOOLS
+      : res.locals.mcpWrite === true
+        ? new Set([...MCP_READONLY_TOOLS, ...MCP_WRITE_TOOLS])
+        : null;
+    const tools = allowed
+      ? TOOLS.filter((tool) => allowed.has(tool.name) && !MCP_BRIDGE_EXCLUDED.has(tool.name) && !MCP_PERSISTENT_SIDE_EFFECT_TOOLS.has(tool.name))
       : forMcp
         ? TOOLS.filter((tool) => !MCP_BRIDGE_EXCLUDED.has(tool.name))
         : TOOLS;
@@ -95,31 +103,95 @@ export function createAgentRouter(deps: ApiDeps): Router {
         res.status(404).json({ error: { code: 'TOOL_NOT_FOUND', message: `工具不存在：${name}` } });
         return;
       }
-      // mcp:readonly 配对凭据走显式白名单：risk 字段不可信（见 MCP_READONLY_TOOLS）。
-      if (res.locals.mcpReadonly && !MCP_READONLY_TOOLS.has(name)) {
-        res.status(403).json({ error: { code: 'TOOL_NOT_EXPOSED', message: `只读 MCP 凭据不允许调用 ${name}` } });
-        return;
+      const actor = res.locals.mcpWrite === true ? 'mcp-write' : 'mcp';
+      const deviceId = res.locals.device?.id ?? '';
+      // 每个出站 MCP 调用都落审计（docs/28 D4 L940），含被拒的——白名单拒绝也要留下记录，
+      // 不然安全事件的第二只鞋永远不见。status: 'denied' 在审计里可过滤。
+      const auditMcp = (status: 'ok' | 'denied' | 'error', risk: import('@aidb/core').Risk | undefined, sql: string | undefined, meta: Record<string, unknown>) => {
+        store.addAudit({
+          actor,
+          tool: name,
+          sql,
+          risk,
+          approval: 'mcp-bridge',
+          status,
+          meta: { ...meta, deviceId },
+        });
+      };
+      // mcp:write 白名单 = 只读工具 ∪ 受控写工具；两者都排除持久副作用类（risk 字段不可信）。
+      const restricted = res.locals.mcpReadonly === true || res.locals.mcpWrite === true;
+      const bridgeAllowed = res.locals.mcpReadonly === true
+        ? MCP_READONLY_TOOLS
+        : res.locals.mcpWrite === true
+          ? new Set([...MCP_READONLY_TOOLS, ...MCP_WRITE_TOOLS])
+          : null;
+      if (restricted) {
+        if (!bridgeAllowed!.has(name) || MCP_PERSISTENT_SIDE_EFFECT_TOOLS.has(name)) {
+          auditMcp('denied', undefined, undefined, { reason: 'tool_not_allowed' });
+          res.status(403).json({ error: { code: 'TOOL_NOT_EXPOSED', message: `出站 MCP 凭据不允许调用 ${name}` } });
+          return;
+        }
       }
       const body = obj(req.body, 'body');
       const args = body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? (body.args as Record<string, unknown>) : {};
       const call = { id: `http-${Date.now()}`, name, args };
       const riskConnId = typeof args.connectionId === 'string' ? args.connectionId
         : typeof body.connectionId === 'string' && body.connectionId ? body.connectionId : undefined;
-      const riskEngine = riskConnId ? store.getConnection(riskConnId)?.engine : undefined;
+      const riskConn = riskConnId ? store.getConnection(riskConnId) : undefined;
+      const riskEngine = riskConn?.engine;
       const risk = resolveRisk(call, tool, riskEngine);
       const sqlClassification = typeof args.sql === 'string' ? classifySql(args.sql, riskEngine) : undefined;
       // explain_sql 等静态 read 工具同样携带调用方 SQL；出站 MCP 桥必须在执行器
       // 之前逐条判定。session 的聚合 risk 也是 read，但不能靠聚合结果混进只读桥。
       const hasNonReadSql = sqlClassification &&
         (!sqlClassification.statements.length || sqlClassification.statements.some((statement) => statement.kind !== 'read'));
+      const isReadOnlyTool = MCP_READONLY_TOOLS.has(name);
+      // 普通凭据的出站桥同样受只读边界约束：session 类（BEGIN/USE 等）不能靠聚合
+      // risk 为 read 混进来（docs/28 测试断言）。写 scope 的只读工具保持同一判定。
       if (risk !== 'read' || hasNonReadSql) {
-        res.status(403).json({ error: { code: 'TOOL_READ_ONLY', message: `MCP 只读桥不允许执行 ${name}（风险 ${risk}或包含非只读 SQL）` } });
-        return;
+        if (!restricted) {
+          auditMcp('denied', risk, typeof args.sql === 'string' ? args.sql : undefined, { reason: 'readonly_violation' });
+          res.status(403).json({ error: { code: 'TOOL_READ_ONLY', message: `出站 MCP 桥不允许执行 ${name}（风险 ${risk}或包含非只读 SQL）` } });
+          return;
+        }
+      }
+      if (res.locals.mcpReadonly === true) {
+        if (risk !== 'read' || hasNonReadSql) {
+          auditMcp('denied', risk, typeof args.sql === 'string' ? args.sql : undefined, { reason: 'readonly_violation' });
+          res.status(403).json({ error: { code: 'TOOL_READ_ONLY', message: `MCP 只读桥不允许执行 ${name}（风险 ${risk}或包含非只读 SQL）` } });
+          return;
+        }
+      } else if (res.locals.mcpWrite === true) {
+        // 写 scope 的受控写：非交互客户端无法弹审批，prod 环境/破坏性调用恒拒（docs/28 D4）。
+        // 只读工具保持与只读桥一致的 SQL 只读校验；写工具按连接环境强制拒绝 prod。
+        if (isReadOnlyTool) {
+          if (risk !== 'read' || hasNonReadSql) {
+            auditMcp('denied', risk, typeof args.sql === 'string' ? args.sql : undefined, { reason: 'readonly_violation' });
+            res.status(403).json({ error: { code: 'TOOL_READ_ONLY', message: `MCP 写桥的只读工具不接受写操作（${name} 风险 ${risk}或包含非只读 SQL）` } });
+            return;
+          }
+        } else {
+          if (risk === 'destructive') {
+            auditMcp('denied', risk, typeof args.sql === 'string' ? args.sql : undefined, { reason: 'destructive_denied' });
+            res.status(403).json({ error: { code: 'TOOL_DESTRUCTIVE_DENIED', message: `MCP 写 scope 不接受破坏性操作：${name}` } });
+            return;
+          }
+          if (riskConn?.environment === 'prod') {
+            auditMcp('denied', risk, typeof args.sql === 'string' ? args.sql : undefined, { reason: 'prod_write_denied' });
+            res.status(403).json({ error: { code: 'TOOL_PROD_WRITE_DENIED', message: `MCP 写 scope 不允许在 prod 连接上执行 ${name}（非交互客户端无法审批）` } });
+            return;
+          }
+        }
       }
       const result = await executor.execute(call, {
         sessionId: typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : 'mcp',
         connectionId: typeof body.connectionId === 'string' ? body.connectionId : undefined,
         database: typeof body.database === 'string' ? body.database : undefined,
+      });
+      auditMcp(result.ok ? 'ok' : 'error', risk, typeof args.sql === 'string' ? args.sql : undefined, {
+        connectionId: riskConnId,
+        error: result.error?.code,
+        summary: result.summary,
       });
       res.status(result.ok ? 200 : 400).json({ result });
     }),

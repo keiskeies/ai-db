@@ -54,6 +54,18 @@ async function claim(scope?: string): Promise<{ token: string; id: string }> {
   return { token: body.token, id: body.device.id };
 }
 
+/** mcp:write：/pair/mcp/start 传 allowWrite 生成「可写」配对码，claim 后拿到的 scope 应为 mcp:write。 */
+async function claimMcpWrite(): Promise<{ token: string; id: string }> {
+  const started = await api('/pair/mcp/start', { method: 'POST', body: JSON.stringify({ allowWrite: true }) });
+  const s = (await started.json()) as { code: string };
+  const body = (await (await api('/pair/mcp/claim', {
+    method: 'POST',
+    body: JSON.stringify({ code: s.code, deviceName: 'test-write', platform: 'test' }),
+  })).json()) as { token: string; device: { scope?: string; id: string } };
+  assert.equal(body.device.scope, 'mcp:write');
+  return { token: body.token, id: body.device.id };
+}
+
 test('mcp:readonly token can only reach the read-only MCP bridge', async () => {
   const mcp = await claim('mcp:readonly');
   const cases: Array<[string, string, RequestInit, number, string?]> = [
@@ -215,4 +227,116 @@ test('a new mobile device is restricted to explicitly authorized connections', a
   assert.deepEqual(body.connections, []);
   const settings = await api('/settings', {}, mobile.token);
   assert.equal(settings.status, 403);
+});
+
+// ---------- D4 受控写：mcp:write scope ----------
+test('mcp:write token 只能访问出站桥与受控写工具，不能借道 /query', async () => {
+  const mcp = await claimMcpWrite();
+  const cases: Array<[string, string, RequestInit, number, string?]> = [
+    ['GET', '/health', {}, 200],
+    ['GET', '/agent/tools?for=mcp', {}, 200],
+    ['POST', '/agent/tools/list_connections', { body: JSON.stringify({ args: {} }) }, 200],
+    // 持久副作用类即使在写 scope 也拒绝：本地 MCP 代理、落盘、图表都不可绕过。
+    ['POST', '/agent/tools/mcp_call', { body: JSON.stringify({ args: {} }) }, 403, 'TOOL_NOT_EXPOSED'],
+    ['POST', '/agent/tools/backup_database', { body: JSON.stringify({ args: {} }) }, 403, 'TOOL_NOT_EXPOSED'],
+    ['POST', '/agent/tools/render_chart', { body: JSON.stringify({ args: {} }) }, 403, 'TOOL_NOT_EXPOSED'],
+    ['POST', '/agent/tools/probe_engine', { body: JSON.stringify({ args: {} }) }, 403, 'TOOL_NOT_EXPOSED'],
+    ['POST', '/agent/tools/create_connection', { body: JSON.stringify({ args: {} }) }, 403, 'TOOL_NOT_EXPOSED'],
+    ['GET', '/connections', {}, 403, 'SCOPE_DENIED'],
+    ['POST', '/query', { body: JSON.stringify({ connectionId: 'demo', sql: 'DELETE FROM users' }) }, 403, 'SCOPE_DENIED'],
+    ['GET', '/mcp/servers', {}, 403, 'SCOPE_DENIED'],
+    ['POST', '/agent/tools/foo/bar', { body: JSON.stringify({ args: {} }) }, 403, 'SCOPE_DENIED'],
+  ];
+  for (const [method, path, init, status, code] of cases) {
+    const res = await api(path, { ...init, method }, mcp.token);
+    assert.equal(res.status, status, `${method} ${path} -> ${res.status}`);
+    if (code) {
+      const body = (await res.json()) as { error?: { code?: string } };
+      assert.equal(body.error?.code, code, `${method} ${path}`);
+    } else {
+      await res.arrayBuffer();
+    }
+  }
+});
+
+test('mcp:write token 的 tools/list 不枚举本地 MCP 与持久副作用工具', async () => {
+  const mcp = await claimMcpWrite();
+  const res = await api('/agent/tools', {}, mcp.token);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { tools: Array<{ name: string }> };
+  assert.ok(body.tools.some((t) => t.name === 'create_table'), '写 scope 应暴露 create_table');
+  assert.ok(body.tools.some((t) => t.name === 'memory_write'), '写 scope 应暴露 memory_write');
+  assert.ok(!body.tools.some((t) => ['mcp_call', 'mcp_list_servers', 'mcp_list_tools', 'backup_database', 'render_chart', 'analyze_chart', 'forecast_chart', 'probe_engine', 'create_connection'].includes(t.name)));
+});
+
+test('mcp:write 可在 dev 连接创建表，破坏性与 prod 写一律拒绝', async () => {
+  const mcp = await claimMcpWrite();
+  const seed = (file: string) => {
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE users (id INTEGER PRIMARY KEY)');
+    db.close();
+  };
+  seed(join(home, 'mcp-write-dev.sqlite'));
+  seed(join(home, 'mcp-write-prod.sqlite'));
+  const sqlite = gateway.store.createConnection({ name: 'MCP write dev', engine: 'sqlite', database: join(home, 'mcp-write-dev.sqlite'), environment: 'dev' });
+  const prod = gateway.store.createConnection({ name: 'MCP write prod', engine: 'sqlite', database: join(home, 'mcp-write-prod.sqlite'), environment: 'prod' });
+
+  // dev 非破坏性写：create_table 放行且实际建表。
+  const create = await api('/agent/tools/create_table', {
+    method: 'POST',
+    body: JSON.stringify({ args: { connectionId: sqlite.id, table: 'd4_tasks', columns: [{ name: 'id', type: 'INTEGER' }, { name: 'title', type: 'TEXT' }] } }),
+  }, mcp.token);
+  assert.equal(create.status, 200, JSON.stringify(await create.json()));
+  const created = await gateway.manager.query(sqlite.id, `SELECT name FROM sqlite_master WHERE type='table' AND name='d4_tasks'`, { actor: 'user' });
+  assert.equal(created.sets[0].rows.length, 1, '写 scope 的 create_table 必须真实生效');
+
+  // drop_object 是破坏性：写 scope 恒拒。
+  const drop = await api('/agent/tools/drop_object', {
+    method: 'POST',
+    body: JSON.stringify({ args: { connectionId: sqlite.id, name: 'd4_tasks' } }),
+  }, mcp.token);
+  assert.equal(drop.status, 403, 'drop_object 应在写 scope 被拒');
+  const dropBody = (await drop.json()) as { error?: { code?: string } };
+  assert.equal(dropBody.error?.code, 'TOOL_NOT_EXPOSED', 'drop_object 不在写白名单');
+
+  // 只有写白名单内、但目标是 prod 连接的调用：prod 写拒绝。
+  const prodCreate = await api('/agent/tools/create_table', {
+    method: 'POST',
+    body: JSON.stringify({ args: { connectionId: prod.id, table: 'secret', columns: [{ name: 'id', type: 'INTEGER' }] } }),
+  }, mcp.token);
+  assert.equal(prodCreate.status, 403, 'prod 连接的写应被拒绝');
+  const prodBody = (await prodCreate.json()) as { error?: { code?: string } };
+  assert.equal(prodBody.error?.code, 'TOOL_PROD_WRITE_DENIED');
+
+  // 只读工具在写 scope 仍不能执行写 SQL。
+  const readSql = (await api('/agent/tools/run_sql', {
+    method: 'POST',
+    body: JSON.stringify({ args: { connectionId: sqlite.id, sql: 'DELETE FROM d4_tasks' } }),
+  }, mcp.token)).status;
+  assert.equal(readSql, 403, '写 scope 的只读工具不接受写 SQL');
+});
+
+test('mcp:write 调用全部落审计，actor 区分 mcp / mcp-write 且带 deviceId', async () => {
+  const mcp = await claimMcpWrite();
+  const sqlite = gateway.store.createConnection({ name: 'MCP write audit', engine: 'sqlite', database: join(home, 'mcp-write-audit.sqlite'), environment: 'dev' });
+  await api('/agent/tools/list_connections', { method: 'POST', body: JSON.stringify({ args: {} }) }, mcp.token);
+  await api('/agent/tools/create_table', {
+    method: 'POST',
+    body: JSON.stringify({ args: { connectionId: sqlite.id, table: 'audited', columns: [{ name: 'id', type: 'INTEGER' }] } }),
+  }, mcp.token);
+  // 被拒的调用也要留审计（denied）。
+  await api('/agent/tools/drop_object', { method: 'POST', body: JSON.stringify({ args: {} }) }, mcp.token);
+  const entries = gateway.store.listAudit({ actor: 'mcp-write', limit: 20 });
+  assert.ok(entries.some((e) => e.tool === 'list_connections' && e.status === 'ok'), 'ok 调用要有审计（list_connections）');
+  assert.ok(entries.some((e) => e.tool === 'create_table' && e.status === 'ok' && e.risk === 'ddl'), 'ok 调用要有审计（create_table）');
+  assert.ok(entries.some((e) => e.tool === 'drop_object' && e.status === 'denied'), '被拒的调用也要留在审计里');
+  assert.ok(entries.every((e) => typeof e.meta?.deviceId === 'string'), 'audit meta 要带 deviceId 便于按客户端过滤');
+});
+
+test('revoking the device invalidates the mcp:write credential', async () => {
+  const mcp = await claimMcpWrite();
+  const revoked = await api(`/devices/${mcp.id}`, { method: 'DELETE' });
+  assert.equal(revoked.status, 204);
+  const res = await api('/agent/tools?for=mcp', {}, mcp.token);
+  assert.equal(res.status, 401);
 });

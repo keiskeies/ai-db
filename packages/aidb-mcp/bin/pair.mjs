@@ -17,6 +17,7 @@ export function credentialsFromClaim(url, body) {
     token: body.token,
     deviceId: body.device?.id ?? '',
     pairedAt: new Date().toISOString(),
+    scope: body.device?.scope ?? 'mcp:readonly',
   };
 }
 
@@ -25,8 +26,12 @@ export async function runPair(io = {}) {
   const log = io.log ?? ((text) => output.write(text + '\n'));
   const write = io.writeCredentials ?? writeCredentials;
   const fetchImpl = io.fetch ?? fetch;
+  const allowWrite = io.allowWrite === true;
 
-  const code = (await ask('输入 AiDB 桌面端 设置 → Bridge → MCP 客户端配对 显示的 6 位配对码: ')).trim();
+  const pairingHint = allowWrite
+    ? '输入 AiDB 桌面端 设置 → Bridge → MCP 客户端配对 显示的 6 位配对码（请先在桌面端勾选「允许写操作」）: '
+    : '输入 AiDB 桌面端 设置 → Bridge → MCP 客户端配对 显示的 6 位配对码: ';
+  const code = (await ask(pairingHint)).trim();
   if (!/^\d{6}$/.test(code)) {
     log('配对码必须是 6 位数字');
     return { ok: false };
@@ -36,7 +41,8 @@ export async function runPair(io = {}) {
 
   let response;
   try {
-    // 专用端点：与移动端配对隔离，scope 由服务端硬编码为 mcp:readonly。
+    // 专用端点：与移动端配对隔离，scope 由服务端按「配对码里是否已由桌面端勾选 allowWrite」决定。
+    // CLI 无法自行铸造写权限：桌面端未勾选时 claim 只会得到 mcp:readonly。
     response = await fetchImpl(`${url}/api/pair/mcp/claim`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -58,11 +64,17 @@ export async function runPair(io = {}) {
     log(err.message);
     return { ok: false };
   }
+  if (allowWrite && credentials.scope !== 'mcp:write') {
+    log('警告：该配对码未开启写权限（桌面端需勾选「允许写操作」后重新生成配对码）。本次写入只读凭据。');
+  }
   const file = write(credentials);
-  log(`配对成功，设备 ${body.device?.name ?? 'MCP Client'}（${body.device?.id ?? ''}）`);
-  log(`凭据已写入 ${file}`);
-  log('现在可在任意 MCP 客户端（Claude Code / Cursor / Cline / Windsurf / Zed 等）中使用：npx -y @aidb-studio/aidb-studio');
+  log(`配对成功，设备 MCP Client（${credentials.deviceId}）`);
+  if (credentials.scope === 'mcp:write') {
+    log('写模式已启用：可通过 aidb-mcp --allow-write 启动 server 使用写工具（prod/破坏性仍被网关拒绝）。');
+  } else {
+    log('当前为只读模式；如需写权限，请在桌面端勾选「允许写操作」后重新生成配对码并执行 pair --allow-write。');
+  }
   log('如需撤销：AiDB 桌面端 设置 → 设备 → 吊销');
+  log(`凭据已写入 ${file}`);
   return { ok: true, file, credentials };
 }
-
