@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -208,6 +209,48 @@ test('wrong-key reads throw without overwriting existing ciphertext', () => {
     assert.equal(ciphertext.value, before.value);
   } finally {
     store.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Windows 存量本地主密钥文件带继承 ACL 时，本地模式自动收敛并放行，挂载文件保持拒绝', { skip: process.platform !== 'win32' }, async () => {
+  const home = tempHome();
+  try {
+    await withEnv({ NODE_ENV: 'development', AIDB_ALLOW_LOCAL_KEY: undefined, AIDB_SECRET: undefined, AIDB_SECRET_FILE: undefined, AIDB_SECRET_CANARY: undefined }, () => {
+      loadConfig({ home });
+    });
+    const keyFile = join(home, 'secret');
+    const original = readFileSync(keyFile, 'utf8');
+    // 复刻旧版本创建的文件：带一条继承的 Everyone/Users 规则，模拟升级前未加固的 AC。
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', [
+      '$a = Get-Acl -LiteralPath $env:AIDB_ACL_PATH',
+      '$a.SetAccessRuleProtection($false, $true)',
+      '$rule = New-Object System.Security.AccessControl.FileSystemAccessRule -ArgumentList \'Everyone\', \'Read\', \'ContainerInherit, ObjectInherit\', \'None\', \'Allow\'',
+      '$a.AddAccessRule($rule)',
+      'Set-Acl -LiteralPath $env:AIDB_ACL_PATH -AclObject $a',
+    ].join('; ')], { env: { ...process.env, AIDB_ACL_PATH: keyFile }, stdio: 'pipe', windowsHide: true });
+
+    // 挂载文件形态（不带 allowLocalKey）：仍 fail-closed，且不自动改动文件。
+    await withEnv({ NODE_ENV: 'production', AIDB_ALLOW_LOCAL_KEY: undefined, AIDB_SECRET: undefined, AIDB_SECRET_FILE: keyFile, AIDB_SECRET_CANARY: undefined }, () => {
+      assert.throws(() => loadConfig({ home }), (error: any) => error.code === 'AIDB_MASTER_KEY_INVALID');
+    });
+    assert.equal(readFileSync(keyFile, 'utf8'), original);
+
+    // 本地密钥模式（桌面实况）：自动收敛继承 ACL 后放行，主密钥与 canary 不变。
+    await withEnv({ NODE_ENV: 'production', AIDB_ALLOW_LOCAL_KEY: '1', AIDB_SECRET: undefined, AIDB_SECRET_FILE: undefined, AIDB_SECRET_CANARY: undefined }, () => {
+      const config = loadConfig({ home });
+      const saved = JSON.parse(readFileSync(keyFile, 'utf8'));
+      assert.equal(saved.secret, config.secret);
+      assert.equal(new SecretBox(config.secret).verifyCanary(saved.canary), true);
+    });
+    const hardened = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', [
+      '$a = Get-Acl -LiteralPath $env:AIDB_ACL_PATH',
+      "@($a.Access | ForEach-Object { \$_.AccessControlType.ToString() + '|' + \$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value + '|' + \$_.FileSystemRights.ToString() + '|' + \$_.IsInherited }) -join [Environment]::NewLine",
+    ].join('; ')], { env: { ...process.env, AIDB_ACL_PATH: keyFile }, encoding: 'utf8', windowsHide: true }).trim().split(/\r?\n/);
+    assert.equal(hardened.length, 1);
+    assert.equal(hardened[0].startsWith('Allow|S-1-5-'), true);
+    assert.match(hardened[0], /\|FullControl\|False$/);
+  } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });

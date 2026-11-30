@@ -135,7 +135,7 @@ function assertWindowsAcl(file: string): void {
   }
 }
 
-function assertSecureFile(file: string): void {
+function assertSecureFile(file: string, opts: { allowLocalKey?: boolean } = {}): void {
   let info;
   try {
     info = lstatSync(file);
@@ -145,7 +145,21 @@ function assertSecureFile(file: string): void {
   if (!info.isFile() || info.isSymbolicLink()) throw configError('主密钥文件必须是普通文件，不能是符号链接');
   if (info.size > MAX_SECRET_FILE_BYTES) throw configError('主密钥文件过大');
   if (process.platform === 'win32') {
-    assertWindowsAcl(file);
+    try {
+      assertWindowsAcl(file);
+    } catch (err) {
+      // 存量文件升级路径：旧版本创建的本地主密钥文件带着继承 ACL（SYSTEM/Administrators
+      // 等规则），0.0.11 的严格校验会把老用户挡在门外。本地密钥模式信任并拥有该文件，
+      // 读取时按与新建时完全相同的规则收敛一次 ACL；收敛失败或外部挂载文件（不传此标记）
+      // 仍保持 fail-closed，绝不自动改动非本地管辖区内的密钥文件。
+      if (!opts.allowLocalKey) throw err;
+      try {
+        hardenWindowsAcl(file, windowsIdentity().sid);
+      } catch {
+        throw err;
+      }
+      assertWindowsAcl(file);
+    }
   } else {
     if ((info.mode & 0o077) !== 0) throw configError('主密钥文件权限不能允许组/其他用户访问（应为 0600）');
     if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
@@ -154,8 +168,8 @@ function assertSecureFile(file: string): void {
   }
 }
 
-function readSecureFile(file: string): string {
-  assertSecureFile(file);
+function readSecureFile(file: string, opts: { allowLocalKey?: boolean } = {}): string {
+  assertSecureFile(file, opts);
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
   const fd = openSync(file, flags);
   try {
@@ -242,7 +256,7 @@ function loadSecret(home: string, production: boolean, allowLocalKey: boolean): 
 
   const file = join(home, 'secret');
   if (existsSync(file)) {
-    const parsed = parseKeyFile(readSecureFile(file), file);
+    const parsed = parseKeyFile(readSecureFile(file, { allowLocalKey }), file);
     if (parsed.legacy && production) {
       if (!allowLocalKey) throw configError('生产模式拒绝没有 canary 的旧版主密钥文件；请通过 AIDB_SECRET + AIDB_SECRET_CANARY 注入并验证主密钥');
       createKeyFile(file, parsed.secret, true);
