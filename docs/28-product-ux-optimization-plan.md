@@ -642,10 +642,10 @@ interface ApprovalPayload {
 
 **验收标准**
 
-- [ ] 含歧义的测试问题会先出现澄清卡，而不是直接执行 SQL。
-- [ ] 选择口径后，SQL 使用所选字段，并在回答中注明“口径：支付金额”。
-- [ ] 澄清卡不打断已有工具执行；可取消并回到自由输入。
-- [ ] 澄清选择可被记忆，新会话能召回并说明来源。
+- [x] 含歧义的测试问题会先出现澄清卡，而不是直接执行 SQL。`runtime.ts:1037` 在工具执行前发 `clarification_required`；`runtime.test.ts:900-933` 断言猜的 SQL 从未执行。
+- [x] 选择口径后，SQL 使用所选字段，并在回答中注明“口径：支付金额”。`clarify.ts:418` 口径写入 SQL 与回答；`text.ts:81` 回答注明 `口径：`；UI `AgentPanel.tsx:1797-1798`。
+- [x] 澄清卡不打断已有工具执行；可取消并回到自由输入。卡内联不弹遮罩（`AgentPanel.tsx:1696-1700`），取消走 `runtime.ts:1050-1053` 按模型原意执行。
+- [x] 澄清选择可被记忆，新会话能召回并说明来源。`agentHost.ts:1053-1063` 写术语词典；`clarify.ts:447-457` 来源 `memory`；UI 显示“来自术语词典”。
 
 **工作量**：L（prompt + runtime 事件 + UI + 记忆写入）。
 
@@ -721,10 +721,10 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 用户可在 5 分钟内为自己的库建 10 道题并跑出通过率。
-- [ ] 失败用例可一键打开 SQL 与结果，便于修正。
-- [ ] schema 变更后，失效题目被标出。
-- [ ] 评测运行不产生写操作，不触发审批。
+- [x] 用户可在 5 分钟内为自己的库建 10 道题并跑出通过率。`bench.ts` 路由 + `AccuracyBenchPanel.tsx` 导入/编辑/加题/运行，出通过率徽标；第 2 个“5 分钟”是产品流能力，非可测恒量（审计注）。
+- [x] 失败用例可一键打开 SQL 与结果，便于修正。`AccuracyBenchPanel.tsx:713-716` `bench-open-*` 打开 SQL；失败行展开看原因。
+- [x] schema 变更后，失效题目被标出。`bench.ts:243-279` `findStaleBenchQuestions`；UI 红色 chip“schema 漂移”。
+- [x] 评测运行不产生写操作，不触发审批。`accuracyBench.ts:23-27` 只读底线 + `permissionMode:'readonly'`；`bench-store.test.ts:208-256` 写语句判失败。
 
 **指标**：评测集创建率、通过率变化、失败用例修复率。
 
@@ -767,9 +767,9 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 工具失败后可原地重跑，不必重新描述任务。
-- [ ] 检查点续跑不重复执行已成功的写操作。
-- [ ] 中止原因在结束标记中如实显示。
+- [x] 工具失败后可原地重跑，不必重新描述任务。`AgentPanel.tsx:960-988` `tool-retry`/`tool-edit-rerun`/`tool-skip`；`tool-failure-guidance.test.ts`。
+- [x] 检查点续跑不重复执行已成功的写操作。`agentHost.ts:330-402` `buildResumeCheckpoint` 带 `executedWrites`，续跑禁止重放；`agent-stall.test.ts:326-345`。
+- [x] 中止原因在结束标记中如实显示。`runtime.ts:648-661` 区分 stalled/deadline/user；`AgentPanel.tsx:2576-2593` 各自文案。
 
 **工作量**：M。
 
@@ -788,9 +788,9 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 预算超限时回合暂停，用户可选择继续或停止。
-- [ ] 成本显示可关闭；未知单价不显示假数字。
-- [ ] 不采集用户 token 内容，只统计数量。
+- [x] 预算超限时回合暂停，用户可选择继续或停止。`runtime.ts:1006-1012` `askBudget` → 停止即 `aborted('user')`；UI 走审批通道给“停止/继续”`AgentPanel.tsx:3216-3225`。
+- [x] 成本显示可关闭；未知单价不显示假数字。`SettingsModal.tsx:1005-1009` 开关；`AgentPanel.tsx:568-570,621-623` 无单价不显示。
+- [x] 不采集用户 token 内容，只统计数量。`telemetry.ts:79-95` 白名单只含数量/时长等，`redactEvent` 剥离其余；`telemetry.test.ts`。
 
 **工作量**：M。
 
@@ -809,7 +809,7 @@ interface QueryEvidence {
 
 - [ ] 推送点击可直达审批卡，不需要重新找会话。
 - [ ] 通知权限被拒绝时，应用内仍有未处理审批的醒目入口。
-- [ ] 超时拒绝有明确文案与重试入口。
+- [x] 超时拒绝有明确文案与重试入口。`apps/desktop/src/store.ts:1723-1726`：审批超时 toast“审批已超时自动拒绝 / 5 分钟未确认…可重试”，带「重试」把最近一次提问重发。
 
 **工作量**：M。
 
@@ -826,9 +826,9 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 反馈在 2 次点击内完成。
-- [ ] 默认不附带任何数据；勾选后明确显示将发送什么。
-- [ ] 反馈可转为评测题，且保留来源会话链接。
+- [x] 反馈在 2 次点击内完成。`ReportIssuePopover.tsx:50-54` 点分类即提交；`answer-feedback-ui.test.ts:38`。
+- [x] 默认不附带任何数据；勾选后明确显示将发送什么。`ReportIssuePopover.tsx:25,46-47` 默认不带 attachment，勾选后列出将发送内容（`describeFeedbackAttachment`）。
+- [x] 反馈可转为评测题，且保留来源会话链接。`routes/feedback.ts:114-119` 写入来源 sessionId；UI 提供“转为评测题”与打开来源会话。
 
 **工作量**：M。
 
@@ -911,9 +911,9 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 **验收标准**
 
 - [x] 在 CI 中对 SQLite/PostgreSQL 跑只读查询，退出码正确。SQLite 见 `packages/aidb-cli/test/pair-e2e.test.mjs`（e2e 全程断言 `status === 0`）；PostgreSQL 半边由 `external-engines.yml` 注入 PG 服务后跑同一 e2e（fixture `cli-gateway.ts` 按 env 种入 PG 连接，无 PG 时自动跳过）。
-- [ ] 写操作默认拒绝，`--allow-write` 后仍受策略约束。
-- [ ] `npm i -g @aidb-studio/cli` 可用；`npx` 可用。
-- [ ] 文档提供 GitHub Actions 示例。
+- [x] 写操作默认拒绝，`--allow-write` 后仍受策略约束。`routes.ts:133-164` `cli:readonly` 中间件写 SQL 一律 403，无论是否 `--allow-write`；`pair-e2e.test.mjs`。
+- [x] `npm i -g @aidb-studio/cli` 可用；`npx` 可用。package 名 `@aidb-studio/cli`、bin `aidb`；发布流水线 `publish-cli.yml`；文档 `docs/31-aidb-cli.md:15-17`。
+- [x] 文档提供 GitHub Actions 示例。`docs/31-aidb-cli.md:53-78` 含 checkout/npm i -g/只读查询/jq 断言。
 
 **工作量**：L。
 
@@ -983,9 +983,9 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 
 **验收标准**
 
-- [ ] README、文档、应用内“关于”版本一致。
-- [ ] Release Notes 有“用户能感知的变化”小节。
-- [ ] 下载页有签名状态（当前明确写“未签名”）、校验和验证命令与首次启动步骤。
+- [x] README、文档、应用内“关于”版本一致。root/desktop/gateway/core `package.json` 均 `0.0.11`；关于用 `__APP_VERSION__`；README badge 与文档头一致。
+- [x] Release Notes 有“用户能感知的变化”小节。`docs/CHANGELOG.md` 按“用户能感知的变化”组织。
+- [x] 下载页有签名状态（当前明确写“未签名”）、校验和验证命令与首次启动步骤。README 下载节含未签名状态、`SHA256SUMS-*`/`gh attestation verify` 与 macOS/Windows 首启步骤。
 
 **工作量**：S。
 
