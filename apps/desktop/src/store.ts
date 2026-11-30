@@ -8,6 +8,7 @@ import type {
   AgentStopReason,
   AppSettings,
   ApprovalImpact,
+  ApprovalPayload,
   CaliberNote,
   Clarification,
   ClarificationAnswer,
@@ -128,6 +129,10 @@ export interface ApprovalState {
   impact?: ApprovalImpact;
   /** 为什么要问这一次（如注入可疑时 runtime 会写明强制审批的原因）。 */
   reason?: string;
+  /** 计划级审批：本回合已 ≥3 写时附带计划摘要（docs/28 C1 第 4 项）。 */
+  plan?: ApprovalPayload['plan'];
+  /** 审批疲劳：本回合已确认 ≥5 次（docs/28 C1 第 6 项）。 */
+  fatigued?: boolean;
 }
 
 export interface Toast {
@@ -397,7 +402,7 @@ interface AppStore {
   sendAgent: (text: string, mode?: PermissionMode, images?: string[], onAccepted?: () => void, signal?: AbortSignal) => Promise<boolean>;
   /** true 表示已确认服务端结束；false 表示创建中或停止结果仍不确定。 */
   abortAgent: () => Promise<boolean>;
-  resolveApproval: (decision: 'allow' | 'deny', scope: 'once' | 'session' | 'always') => Promise<void>;
+  resolveApproval: (decision: 'allow' | 'deny', scope: 'once' | 'session' | 'always', planId?: string) => Promise<void>;
   /**
    * 回答口径澄清（docs/28 C2）。answer.kind='cancel' 表示用户不选：
    * 不改任何口径、按模型原意继续，不是失败，所以不给错误提示。
@@ -1701,6 +1706,8 @@ export const useApp = create<AppStore>((set, get) => ({
               sql: event.call.sql,
               impact: event.call.impact,
               reason: event.call.reason,
+              ...(event.plan ? { plan: event.plan } : {}),
+              ...(event.fatigued ? { fatigued: event.fatigued } : {}),
             }),
           };
         case 'approval_resolved': {
@@ -2043,14 +2050,14 @@ export const useApp = create<AppStore>((set, get) => ({
     return confirmed;
   },
 
-  resolveApproval: async (decision, scope) => {
+  resolveApproval: async (decision, scope, planId?: string) => {
     const approval = get().approval;
     if (!approval) return;
     const approvalId = approval.approvalId;
     const generation = get().live?.generation;
     const sessionId = get().agentSessionId;
     try {
-      await api.approve(approvalId, decision, scope);
+      await api.approve(approvalId, decision, scope, planId);
     } catch (err) {
       // 404 = Bridge 那边已经没有这个 pending 了（超时自动拒绝 / 用户中止 / 回合收尾）。
       // 弹窗继续挂着只会让人多点一次没反应的按钮，按已结算处理并放下一个进来。

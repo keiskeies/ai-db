@@ -55,6 +55,7 @@ import {
   type ToolCall,
   type ToolResult,
   type AgentPlanItem,
+  DEFAULT_ENVIRONMENT_POLICY,
 } from '@aidb/core';
 import type { GatewayConfig } from './config';
 import { DbError } from './drivers';
@@ -900,6 +901,7 @@ export class AgentHost {
     id: string,
     decision: ApprovalDecision['decision'],
     scope: ApprovalDecision['scope'],
+    planId?: string,
     access?: AgentAccessContext,
   ): boolean {
     const pending = this.approvals.get(id);
@@ -950,9 +952,12 @@ export class AgentHost {
       scope,
       decisionMs: pending.startedAt ? Date.now() - pending.startedAt : undefined,
     });
+    // 审批结果进指标看板（docs/28 C1 验收 6）：驳回率 = rejected / (approved + rejected)。
+    this.opts.metrics?.inc('aidb_agent_approvals_total', { decision: decision === 'allow' ? 'approved' : 'rejected', scope });
+    this.opts.metrics?.inc('aidb_agent_approval_decisions_total');
     clearTimeout(pending.timer);
     pending.onAbort?.();
-    pending.resolve({ decision, scope });
+    pending.resolve({ decision, scope, ...(planId ? { planId } : {}) });
     return true;
   }
 
@@ -1637,6 +1642,9 @@ export class AgentHost {
         connection: conn,
         environment: conn?.environment ?? 'dev',
         connectionReadonly: conn?.readonly ?? false,
+        // 按环境策略（docs/28 C1 第 5 项）：设置 → Agent → 权限策略。
+        // 只做收窄，绝不放宽只读连接（evaluatePermission 先 deny readonly）。
+        environmentPolicy: settings.agent.environmentPolicy ?? DEFAULT_ENVIRONMENT_POLICY,
         history: compacted,
         context: { connection: conn, databases: schemas, memories, agentContext: businessContext, glossary: recall.glossary, sqlExamples: recall.sqlExamples, attachmentTables, caliberNotes: turnCalibers, locale: /^zh/i.test(this.opts.store.getSettings().locale) ? 'zh' : 'en' },
         sessionAllowed,

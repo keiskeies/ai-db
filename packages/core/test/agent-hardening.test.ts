@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { evaluatePermission, resolveRisk, toolSignature } from '../src/agent/policy';
 import { getTool } from '../src/agent/tools';
 import { rescueXmlToolCalls } from '../src/agent/xmlTools';
+import { DEFAULT_ENVIRONMENT_POLICY } from '../src/agent/types';
 import { applyLimit, maskLiterals } from '../src/sql/classify';
 import { AgentRuntime } from '../src/agent/runtime';
 import type { LlmProvider, ProviderEvent, ProviderMessage, ProviderRequest, ToolCall } from '../src/agent/types';
@@ -176,6 +177,29 @@ test('readonly 模式只允许明确 read，session 与 EXPLAIN ANALYZE 均拒�
   assert.equal(evaluatePermission(resolveRisk(read, getTool('run_sql')!, base.engine), base, read), 'allow');
   assert.equal(evaluatePermission(resolveRisk(session, getTool('run_sql')!, base.engine), base, session), 'deny');
   assert.equal(evaluatePermission(resolveRisk(analyzed, getTool('run_sql')!, base.engine), base, analyzed), 'deny');
+});
+
+test('环境策略只收窄：prod 写/破坏性在 auto/full 下也强制 ask，只读连接不可被放宽', () => {
+  const policy = DEFAULT_ENVIRONMENT_POLICY;
+  const inst = runSql('INSERT INTO t VALUES (1)');
+  const drop = runSql('DROP TABLE t');
+  const ddlShift = runSql('ALTER TABLE t ADD COLUMN c INT');
+  const del = runSql('DELETE FROM t WHERE id = 1');
+  // prod：write 一律 ask（即使 auto 本来放行写）、destructive 恒 ask（full 也不放行）。
+  assert.equal(evaluatePermission('write', { mode: 'auto', connectionReadonly: false, environment: 'prod', policy }, inst), 'ask');
+  assert.equal(evaluatePermission('destructive', { mode: 'full', connectionReadonly: false, environment: 'prod', policy }, drop), 'ask');
+  // 只读连接先 deny，策略不可能把它改成 ask/allow。
+  assert.equal(evaluatePermission('ddl', { mode: 'full', connectionReadonly: true, environment: 'prod', policy }, ddlShift), 'deny');
+  assert.equal(evaluatePermission('write', { mode: 'auto', connectionReadonly: true, environment: 'prod', policy }, inst), 'deny');
+  // dev：ddl 按 autoApproveDdl（默认 true 自动放行）→ auto 下 ddl 放行；
+  // DELETE/TRUNCATE 按 askForDelete → auto 下默认 dev 默认不宽限 DELETE（askForDelete=true）。
+  assert.equal(evaluatePermission('ddl', { mode: 'auto', connectionReadonly: false, environment: 'dev', policy, engine: 'postgresql' }, ddlShift), 'allow');
+  assert.equal(evaluatePermission('write', { mode: 'auto', connectionReadonly: false, environment: 'dev', policy, engine: 'postgresql' }, del), 'ask');
+  // 策略关闭时（policy undefined）行为与改造前一致。
+  assert.equal(evaluatePermission('write', { mode: 'auto', connectionReadonly: false, environment: 'prod' }, inst), 'allow');
+  // staging：写必问、破坏性必问。
+  assert.equal(evaluatePermission('write', { mode: 'auto', connectionReadonly: false, environment: 'staging', policy }, inst), 'ask');
+  assert.equal(evaluatePermission('destructive', { mode: 'auto', connectionReadonly: false, environment: 'staging', policy }, drop), 'ask');
 });
 
 test('explain_sql 动态风险取原始 SQL，严格输入在审批前拒绝', () => {

@@ -3,7 +3,7 @@ import { classifySql, countStatements } from '../sql/classify';
 import { validateExplainSql } from '../sql/ddl';
 import { classifyAql, classifyCql, classifyCypher, classifyMql, classifyRedis, aqlQueryFromArgs, cqlQueryFromArgs, cypherQueryFromArgs, formatStructuredQuery, mqlQueryFromArgs, redisQueryFromArgs } from '../query';
 import { builtinMcpToolRisk, builtinMcpToolRiskByName } from './builtinMcp';
-import type { ToolCall, ToolDefinition } from './types';
+import type { EnvironmentPolicy, ToolCall, ToolDefinition } from './types';
 
 export type PermissionVerdict = 'allow' | 'ask' | 'deny';
 
@@ -17,6 +17,11 @@ export interface PermissionContext {
   database?: string;
   sessionAllowed?: Set<string>;
   alwaysAllowed?: Set<string>;
+  /**
+   * 按环境策略（docs/28 C1 第 5 项）。只收窄，永不放宽只读连接：
+   * `connectionReadonly` 的 deny 在本函数入口先于一切，策略不可能超越它。
+   */
+  policy?: EnvironmentPolicy;
 }
 
 export interface ToolSignatureScope {
@@ -310,6 +315,55 @@ export function describeCall(call: ToolCall): { summary: string; sql?: string } 
   }
 }
 
+/**
+ * dev 策略需要分辨「DELETE/TRUNCATE」这类数据破坏性写：它们在 risk 上是 write/destructive，
+ * 但 dev 档的「CREATE/ALTER/INDEX 自动放行，DELETE/TRUNCATE 询问」要按动词识别。
+ */
+function isDeletingVerb(call: ToolCall, engine?: Engine): boolean {
+  if (call.name !== 'run_sql' && call.name !== 'explain_sql') return false;
+  const sql = typeof call.args.sql === 'string' ? call.args.sql : '';
+  if (!sql.trim()) return false;
+  const classification = classifySql(sql, engine);
+  return classification.statements.some((stmt) => /^(DELETE|TRUNCATE)\b/.test(stmt.verb));
+}
+
+/**
+ * 策略收窄（docs/28 C1 第 5 项）：在「会话姿态 + 白名单」之前应用，
+ * 只会把原本 allow 的改成 ask，绝不把 ask/deny 放宽。
+ *
+ * 返回该步是否被策略强制要求人工确认；`policyReason` 记下来源（prod 策略 / dev 策略 /
+ * staging 策略），供审批载荷与审计展示。
+ */
+export function applyEnvironmentPolicy(
+  risk: Risk,
+  ctx: PermissionContext,
+  call: ToolCall | undefined,
+): { narrowed: boolean; policyReason?: string } {
+  if (!ctx.policy) return { narrowed: false };
+  const policy = ctx.policy;
+  switch (ctx.environment) {
+    case 'dev': {
+      // dev：CREATE/ALTER/INDEX（ddl）按 autoApproveDdl 决定；DELETE/TRUNCATE 按 askForDelete 询问。
+      if (risk === 'ddl' && !policy.dev.autoApproveDdl) return { narrowed: true, policyReason: 'dev 策略要求确认' };
+      if (risk === 'write' && policy.dev.askForDelete && call && isDeletingVerb(call, ctx.engine)) {
+        return { narrowed: true, policyReason: 'dev 策略：DELETE/TRUNCATE 需要确认' };
+      }
+      return { narrowed: false };
+    }
+    case 'staging':
+      if (risk === 'destructive' && policy.staging.destructiveRequiresConfirm) return { narrowed: true, policyReason: 'staging 策略要求确认' };
+      if (risk === 'write' && policy.staging.askAllWrites) return { narrowed: true, policyReason: 'staging 策略：写操作需要确认' };
+      return { narrowed: false };
+    case 'prod':
+      // prod 只要 policy 存在就强制要求确认：destructive 恒真，写操作按 askAllWrites。
+      if (risk === 'destructive') return { narrowed: true, policyReason: 'prod 策略：破坏性操作强制确认' };
+      if (risk === 'write' && policy.prod.askAllWrites) return { narrowed: true, policyReason: 'prod 策略：写操作需要确认' };
+      return { narrowed: false };
+    default:
+      return { narrowed: false };
+  }
+}
+
 export function evaluatePermission(
   risk: Risk,
   ctx: PermissionContext,
@@ -348,6 +402,11 @@ export function evaluatePermission(
   // deny 已在上面短路返回 —— 可疑的数据库内容绝不放宽权限，只会收紧。
   if (opts?.injectionSuspect) return 'ask';
 
+  // 按环境策略收窄（docs/28 C1 第 5 项）：策略高于会话姿态与白名单，
+  // 只把 allow 改成 ask，绝不放宽。prod 破坏性在 full 下也强制确认。
+  const narrowed = applyEnvironmentPolicy(risk, ctx, call);
+  if (narrowed.narrowed) return 'ask';
+
   const sig = call ? toolSignature(call, ctx) : '';
   const preApproved = risk !== 'destructive' && sig.length > 0 && (ctx.sessionAllowed?.has(sig) || ctx.alwaysAllowed?.has(sig));
 
@@ -355,6 +414,7 @@ export function evaluatePermission(
   // 再弹一次确认等于推翻用户刚做的决定。DROP TABLE 在 prod + full 下同样直接执行。
   // 兜底不在弹窗上：executor 的 drop 前自动备份、只读连接（上面的 deny）、完整审计日志。
   // 要保护生产又想要自动，用 auto：破坏性操作照常审批。
+  // 注：配置了 environmentPolicy 时，prod 破坏性已被上面的收窄强制 ask（full 也不例外）。
   if (risk === 'destructive' && ctx.environment === 'prod' && ctx.mode !== 'full') return 'ask';
 
   if (preApproved) return 'allow';

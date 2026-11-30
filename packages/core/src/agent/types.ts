@@ -176,6 +176,12 @@ export interface LlmProvider {
 export interface ApprovalDecision {
   decision: 'allow' | 'deny';
   scope: 'once' | 'session' | 'always';
+  /**
+   * 计划级审批（docs/28 C1 第 4 项）：UI「批准本计划中的非破坏性步骤」时携带，
+   * 指向审批载荷里的 `plan.planId`。runtime 只为该 planId 临时放权非破坏性步骤，
+   * 破坏性步骤仍需逐条确认；planId 不进入 session/always 白名单。
+   */
+  planId?: string;
 }
 
 /**
@@ -208,7 +214,50 @@ export interface ApprovalPayload {
   /** 为什么要问这一次（如注入可疑时的强制审批说明）；界面如实展示。 */
   reason?: string;
   expiresAt: number;
+  /**
+   * 计划级审批（docs/28 C1 第 4 项）：
+   * 同一回合已出现 ≥3 个写/破坏性调用时，本步审批附带整个计划的摘要。
+   * 只用于展示与「批准本计划中的非破坏性步骤」的临时放权，不外泄到 always 白名单。
+   */
+  plan?: {
+    /** 本次计划（回合级）的稳定 id；「批准非破坏性」只对该 id 临时生效。 */
+    planId: string;
+    /** 本写操作在计划里的位置（1 起）。 */
+    index: number;
+    total: number;
+    steps: Array<{
+      tool: string;
+      risk: Risk;
+      summary: string;
+      destructive: boolean;
+    }>;
+  };
+  /**
+   * 审批疲劳提示（docs/28 C1 第 6 项）：
+   * 本回合已确认 ≥ 5 次时置 true，界面给出非阻塞提示并可跳转策略设置。
+   */
+  fatigued?: boolean;
 }
+
+/**
+ * 按环境（连接分组）的写操作放权档（docs/28 C1 第 5 项）。
+ *
+ * 只做收窄：策略永远不会把只读连接、或已经把模式定为 ask 的决策放宽成自动。
+ * `evaluatePermission` 在 `risk!=='read' && connectionReadonly` 处先 deny，
+ * 策略只在其后生效，天然不可能放宽只读连接。
+ */
+export interface EnvironmentPolicy {
+  dev: { autoApproveDdl: boolean; askForDelete: boolean };
+  staging: { askAllWrites: boolean; destructiveRequiresConfirm: boolean };
+  prod: { askAllWrites: boolean; destructiveRequiresConfirm: boolean };
+}
+
+/** 未配置策略时使用的保守默认：dev 自动放行 DDL + 询问 DELETE/TRUNCATE；staging/prod 全问。 */
+export const DEFAULT_ENVIRONMENT_POLICY: EnvironmentPolicy = {
+  dev: { autoApproveDdl: true, askForDelete: true },
+  staging: { askAllWrites: true, destructiveRequiresConfirm: true },
+  prod: { askAllWrites: true, destructiveRequiresConfirm: true },
+};
 
 /**
  * 一个回合为什么被中止。
@@ -306,8 +355,8 @@ export type AgentEvent =
   | { type: 'step_thinking'; text: string; step: number }
   | { type: 'tool_call'; callId: string; tool: string; args: unknown; risk: Risk; summary: string }
   | { type: 'tool_result'; callId: string; tool: string; result: ToolResult }
-  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; reason?: string }; expiresIn: number }
-  | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always' }
+  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; reason?: string }; expiresIn: number; plan?: ApprovalPayload['plan']; fatigued?: boolean }
+  | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always'; planId?: string }
   /**
    * 口径不清，先问人再写 SQL。
    *
@@ -376,6 +425,11 @@ export interface AgentRunInput {
   context: AgentContextData;
   sessionAllowed?: Set<string>;
   alwaysAllowed?: Set<string>;
+  /**
+   * 按环境策略（docs/28 C1 第 5 项）。未填时 `evaluatePermission` 不应用策略收窄，
+   * 行为与改造前一致；填入后只在「原判定为 allow」时可能升级为 ask，绝不放宽。
+   */
+  environmentPolicy?: EnvironmentPolicy;
   signal?: AbortSignal;
 }
 

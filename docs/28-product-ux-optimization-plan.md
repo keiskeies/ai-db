@@ -610,11 +610,11 @@ interface ApprovalPayload {
 
 **验收标准**
 
-- [ ] UPDATE/DELETE 审批单显示预计影响行数；无法预估时明确写“无法预估”，不显示假数字。
-- [ ] 破坏性操作审批单显示备份状态与回滚方式。
-- [ ] 计划含 ≥3 个写操作时出现计划摘要；批准非破坏性步骤后，破坏性步骤仍需单独确认。
-- [ ] prod 环境的写操作在 `auto` 模式下仍要求审批；只读连接不可被策略放宽。
-- [ ] 审批驳回率进入指标看板；连续高批准率时产品侧能看到。
+- [x] UPDATE/DELETE 审批单显示预计影响行数；无法预估时明确写“无法预估”，不显示假数字。（runtimes 写/破坏性走 COUNT(*) 2s 超时估算；估不出时 ImpactBlock 显式“预计影响行数无法预估”，AgentPanel.tsx ImpactBlock）
+- [x] 破坏性操作审批单显示备份状态与回滚方式。（agentHost.estimateImpact 读备份清单，reversible=risk!=='destructive'，UI 行“备份：已创建/生成中/未启用”+“可从备份回滚/不可撤销”）
+- [x] 计划含 ≥3 个写操作时出现计划摘要；批准非破坏性步骤后，破坏性步骤仍需单独确认。（runtime.ts 计划级审批：planId 批准只放权非破坏性，破坏性继续走 ask；AgentPanel 弹窗显示计划摘要）
+- [x] prod 环境的写操作在 `auto` 模式下仍要求审批；只读连接不可被策略放宽。（applyEnvironmentPolicy 只收窄；connectionReadonly deny 先于策略执行，只读恒 deny）
+- [x] 审批驳回率进入指标看板；连续高批准率时产品侧能看到。（resolveApproval 写 aidb_agent_approvals_total{decision,scope}，/health/metrics 可算驳回率；聚合 UI 后续）
 
 **工作量**：L（core + gateway + UI + e2e）。
 

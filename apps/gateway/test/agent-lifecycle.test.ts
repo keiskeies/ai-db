@@ -148,7 +148,7 @@ test('AgentHost 重新加载设备状态与 ACL，撤销、到期或降级后拒
         expiresAt: Date.now() + 60_000,
       };
       const decision = (host as any).waitApproval(payload, session.id, turn) as Promise<any>;
-      assert.equal(host.resolveApproval(payload.id, 'allow', 'once', access), false, state);
+      assert.equal(host.resolveApproval(payload.id, 'allow', 'once', undefined, access), false, state);
       assert.equal((host as any).approvals.has(payload.id), true, state);
       turn.controller.abort();
       assert.deepEqual(await decision, { decision: 'deny', scope: 'once' });
@@ -178,10 +178,32 @@ test('device approval rechecks the persisted ACL of the tool target, not only it
       expiresAt: Date.now() + 60_000,
     };
     const decision = (host as any).waitApproval(payload, session.id, turn) as Promise<any>;
-    assert.equal(host.resolveApproval(payload.id, 'allow', 'once', access), false);
+    assert.equal(host.resolveApproval(payload.id, 'allow', 'once', undefined, access), false);
     assert.equal((host as any).approvals.has(payload.id), true);
     turn.controller.abort();
     assert.deepEqual(await decision, { decision: 'deny', scope: 'once' });
+  } finally {
+    turn.finish();
+  }
+});
+
+test('resolveApproval 透传 planId，运行时按计划结算', async () => {
+  const host = makeHost();
+  const session = gateway.store.createSession({ title: 'plan 透传', connectionId: undefined, permissionMode: 'ask' });
+  const turn = (host as any).beginTurn(session.id) as { id: string; controller: AbortController; finish: () => void };
+  try {
+    const payload = {
+      id: 'approval-plan',
+      call: { id: 'call-plan', name: 'run_sql', args: { sql: 'CREATE TABLE t (id INT)', connectionId: undefined } },
+      risk: 'ddl' as const,
+      summary: '建表',
+      sql: 'CREATE TABLE t (id INT)',
+      expiresAt: Date.now() + 60_000,
+    };
+    const decision = (host as any).waitApproval(payload, session.id, turn) as Promise<{ decision: string; scope: string; planId?: string }>;
+    assert.equal(host.resolveApproval(payload.id, 'allow', 'once', 'plan:xyz'), true);
+    const resolved = await decision;
+    assert.deepEqual(resolved, { decision: 'allow', scope: 'once', planId: 'plan:xyz' });
   } finally {
     turn.finish();
   }

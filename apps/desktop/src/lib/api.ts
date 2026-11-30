@@ -919,8 +919,8 @@ export const api = {
   updateSession: (id: string, body: Record<string, unknown>) => request<{ session: AgentSessionMeta }>(`/agent/sessions/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteSession: (id: string) => request<void>(`/agent/sessions/${id}`, { method: 'DELETE' }),
   abort: (id: string) => request<{ ok: boolean }>(`/agent/sessions/${id}/abort`, { method: 'POST' }),
-  approve: (approvalId: string, decision: 'allow' | 'deny', scope: 'once' | 'session' | 'always') =>
-    request<{ ok: boolean }>(`/agent/approvals/${approvalId}`, { method: 'POST', body: JSON.stringify({ decision, scope }) }),
+  approve: (approvalId: string, decision: 'allow' | 'deny', scope: 'once' | 'session' | 'always', planId?: string) =>
+    request<{ ok: boolean }>(`/agent/approvals/${approvalId}`, { method: 'POST', body: JSON.stringify({ decision, scope, ...(planId ? { planId } : {}) }) }),
   /** 口径澄清答复（docs/28 C2）：optionId / text 都不给时服务端按取消处理。 */
   resolveClarification: (clarificationId: string, body: { optionId?: string; text?: string; remember?: boolean }) =>
     request<{ ok: boolean }>(`/agent/clarifications/${encodeURIComponent(clarificationId)}`, { method: 'POST', body: JSON.stringify(body) }),

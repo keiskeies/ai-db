@@ -382,7 +382,9 @@ export function createAgentRouter(deps: ApiDeps): Router {
     const body = obj(req.body, 'body');
     const decision = body.decision === 'allow' ? 'allow' : 'deny';
     const scope = ['once', 'session', 'always'].includes(String(body.scope)) ? (String(body.scope) as 'once' | 'session' | 'always') : 'once';
-    const ok = host.resolveApproval(req.params.id, decision, scope);
+    // 计划级审批（docs/28 C1 第 4 项）：UI「批准本计划中的非破坏性步骤」时携带。
+    const planId = typeof body.planId === 'string' && body.planId ? String(body.planId) : undefined;
+    const ok = host.resolveApproval(req.params.id, decision, scope, planId);
     res.status(ok ? 200 : 404).json({ ok });
   });
 

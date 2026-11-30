@@ -205,6 +205,27 @@ function localizeSummary(text?: string): string | undefined {
   return tr(text);
 }
 
+// 审批事由（approval.reason）由 runtime 拼成中文（「本次由 dev 策略要求确认」）。
+// 界面按同一模板翻回当前语言；没匹配上就原样显示，不猜。
+const REASON_TEMPLATES: Array<[RegExp, string]> = [
+  [/^本次由(dev 策略要求确认)$/, '本次由{0}'], // i18n-ignore
+  [/^本次由(dev 策略：DELETE\/TRUNCATE 需要确认)$/, '本次由{0}'], // i18n-ignore
+  [/^本次由(staging 策略要求确认)$/, '本次由{0}'], // i18n-ignore
+  [/^本次由(staging 策略：写操作需要确认)$/, '本次由{0}'], // i18n-ignore
+  [/^本次由(prod 策略：破坏性操作强制确认)$/, '本次由{0}'], // i18n-ignore
+  [/^本次由(prod 策略：写操作需要确认)$/, '本次由{0}'], // i18n-ignore
+];
+
+function localizeReason(text?: string): string | undefined {
+  if (!text) return text;
+  if (!/[\u4e00-\u9fff]/.test(text)) return text;
+  for (const [pattern, key] of REASON_TEMPLATES) {
+    const match = pattern.exec(text);
+    if (match) return tr(key, match.slice(1));
+  }
+  return tr(text);
+}
+
 /** 从 SQL 里粗略取表名，仅用于状态文案，不参与任何执行逻辑。 */
 function sqlTable(sql: string): string | undefined {
   const match = /\b(?:from|join|into|update|table)\s+[`"[\]]?([\w.$-]+)/i.exec(sql);
@@ -1627,7 +1648,7 @@ function liveToBlocks(tools: LiveTool[]): AgentMessageBlock[] {
 }
 
 /** C1 审批影响面：影响行数 / 涉及对象 / 备份状态 / 可否回滚。无数据不渲染。 */
-function ImpactBlock({ impact }: { impact?: ApprovalImpact }) {
+function ImpactBlock({ impact, risk }: { impact?: ApprovalImpact; risk?: Risk }) {
   if (!impact) return null;
   const hasRows = impact.estimatedRows !== undefined;
   const objects = impact.objects?.length ? impact.objects.join(', ') : undefined;
@@ -1640,13 +1661,17 @@ function ImpactBlock({ impact }: { impact?: ApprovalImpact }) {
     : undefined;
   if (!hasRows && !objects && !backupLabel && impact.reversible === undefined) return null;
   const reversible = impact.reversible;
+  // 写/破坏性操作若没估出行数，明确写「无法预估」——不显示假数字，也不算有对象/备份就当没这回事。
+  const showUnestimable = !hasRows && (risk === 'write' || risk === 'destructive');
   return (
     <div className="approval-impact" data-testid="approval-impact">
-      {hasRows ? (
+      {showUnestimable ? (
+        <div className="impact-line" data-testid="approval-impact-unestimable">{tr("预计影响行数无法预估")}</div>
+      ) : hasRows ? (
         <div className="impact-line">
           {tr("预计影响 ")}<strong>{impact.estimatedRows!.toLocaleString()}</strong>{tr(" 行")}
         </div>
-      ) : objects || backupLabel ? null : tr(" 无法预估")}
+      ) : null}
       {objects ? (
         <div className="impact-line" data-testid="approval-impact-objects">{tr("涉及对象：")}{objects}</div>
       ) : null}
@@ -3119,13 +3144,33 @@ export function AgentPanel() {
         )}
         <div className="approval-summary">{localizeSummary(approval.summary)}</div>
         {approval.reason ? (
-          <div className="risk-banner" style={{ marginBottom: 10 }} data-testid="approval-reason">{approval.reason}</div>
+          <div className="risk-banner" style={{ marginBottom: 10 }} data-testid="approval-reason">{localizeReason(approval.reason)}</div>
+        ) : null}
+        {approval.fatigued ? (
+          <div className="risk-banner" style={{ marginBottom: 10, background: 'var(--warning-bg, rgba(255, 200, 60, 0.12))' }} data-testid="approval-fatigue">
+            {tr("本轮已确认多次。可考虑在 设置 → 模型 里切换为自动模式，或按环境调整审批策略。")}
+            <button className="linklike" style={{ marginLeft: 8 }} onClick={() => setSettingsOpen(true, 'agent')}>{tr("去调整策略")}</button>
+          </div>
+        ) : null}
+        {approval.plan ? (
+          <div className="approval-plan" style={{ marginBottom: 10 }} data-testid="approval-plan">
+            <div className="approval-plan-head">{tr("本回合还有 {0} 处写操作", [approval.plan.total - approval.plan.index + 1])}</div>
+            <ul style={{ margin: '4px 0 0', paddingLeft: 16, listStyle: 'disc' }}>
+              {approval.plan.steps.map((step, i) => (
+                <li key={i} style={{ fontSize: 10.5 }}>
+                  <span className="mono">{step.tool}</span>
+                  {step.summary ? ` · ${localizeSummary(step.summary)}` : ''}
+                  {step.destructive ? <span className="badge warn" style={{ marginLeft: 6 }}>{t('destructive')}</span> : null}
+                </li>
+              ))}
+            </ul>
+          </div>
         ) : null}
         {isBudgetApproval ? (
           <BudgetBlock args={(approval.args ?? {}) as Record<string, unknown>} />
         ) : (
           <>
-            <ImpactBlock impact={approval.impact} />
+            <ImpactBlock impact={approval.impact} risk={approval.risk} />
             {approval.sql ? (
               <div className="sql-block approval-sql">
                 {approval.sql}
@@ -3164,6 +3209,11 @@ export function AgentPanel() {
           {isBudgetApproval ? tr("停止本回合") : t('deny')}
         </button>
         <div className="spacer" />
+        {approval.plan && !isBudgetApproval ? (
+          <button className="btn" onClick={() => void resolveApproval('allow', 'once', approval.plan!.planId)} data-testid="approval-plan-allow">
+            {tr("批准本计划中的非破坏性步骤")}
+          </button>
+        ) : null}
         <button className="btn" onClick={() => void resolveApproval('allow', 'once')} data-testid="approval-allow-once">
           {isBudgetApproval ? tr("继续本回合") : t('allowOnce')}
         </button>

@@ -1,4 +1,5 @@
 import type { CaliberNote, Clarification, ClarificationAnswer } from './agent/clarify';
+import type { EnvironmentPolicy } from './agent/types';
 
 export type Engine =
   | 'sqlite'
@@ -616,6 +617,8 @@ export interface AgentSettings {
   showCost?: boolean;
   /** 按模型名保存的能力档案。 */
   modelProfiles?: Record<string, ModelProfile>;
+  /** 按环境（连接分组）的写操作策略（docs/28 C1 第 5 项）。缺省时用 DEFAULT_ENVIRONMENT_POLICY。 */
+  environmentPolicy?: EnvironmentPolicy;
   /** 当前模型选用的推理档位（对应 modelProfiles[model].reasoningTiers 的 level）。 */
   reasoningTier?: string;
   hasApiKey?: boolean;

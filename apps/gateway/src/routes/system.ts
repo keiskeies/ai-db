@@ -222,6 +222,22 @@ export function createSystemRouter(deps: ApiDeps): Router {
         search: { ...current.search, ...searchBody },
       };
       store.saveSettings(merged);
+      // 环境策略变更写审计（docs/28 C1 第 5 项）：「本次由 prod 策略要求确认」必须可回溯到
+      // 何时把 prod 档改成了什么。只有策略实际变化才落一条，其它设置保存不扰动审计日志。
+      const before = JSON.stringify(current.agent.environmentPolicy ?? null);
+      const after = JSON.stringify(merged.agent.environmentPolicy ?? null);
+      if (before !== after) {
+        store.addAudit({
+          actor: 'user',
+          connectionId: undefined,
+          tool: 'settings.agent.environmentPolicy',
+          sql: undefined,
+          risk: undefined,
+          approval: undefined,
+          status: 'ok',
+          meta: { before: current.agent.environmentPolicy ?? null, after: merged.agent.environmentPolicy ?? null },
+        });
+      }
       res.json({ settings: store.publicSettings() });
     }),
   );

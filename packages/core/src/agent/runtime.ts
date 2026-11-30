@@ -2,7 +2,7 @@ import type { AgentPlanItem, Risk } from '../types';
 import { BUDGET_STOP_SUFFIX, budgetExceeded, budgetMessage } from './cost';
 import { caliberFromAnswer, caliberInstruction } from './clarify';
 import type { CaliberNote, Clarification, ClarificationAnswer } from './clarify';
-import { describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
+import { applyEnvironmentPolicy, describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
 import { scanToolResultForInjection, toolTrust } from './injection';
 import { estimateMessageTokens } from './prompt';
 import { getTool, providerTools } from './tools';
@@ -528,6 +528,19 @@ export class AgentRuntime {
      * 键带冒号，而工具签名恒为 `name:conn:db:digest`，不会互相冒充。
      */
     const budgetCleared = new Set<string>();
+
+    /**
+     * 计划级审批与审批疲劳（docs/28 C1 第 4、6 项）。
+     *
+     * writtenThisTurn 记录本回合出现过的非读调用（工具 + 风险 + 摘要），当累计 ≥ 3 时，
+     * 下一次审批会附带整个计划的摘要（plan），并允许 UI「批准本计划中的非破坏性步骤」。
+     * planApprovedOnce 记录已获「批准非破坏性」的 planId：该放权只对本回合、只对非破坏性
+     * 步骤生效，破坏性步骤仍逐条 ask，且不进入 session/always 白名单。
+     * approvalsThisTurn 只在本回合累计；达到 5 时后续审批标记 fatigued，UI 据此给疲劳提示。
+     */
+    const planApprovedOnce = new Set<string>();
+    let approvalsThisTurn = 0;
+    const writtenThisTurn: Array<{ tool: string; risk: Risk; summary: string }> = [];
 
     /**
      * 口径澄清的回合内状态（docs/28 C2）。
@@ -1121,10 +1134,16 @@ export class AgentRuntime {
             ...signatureScope,
             sessionAllowed: input.sessionAllowed,
             alwaysAllowed: input.alwaysAllowed,
+            policy: input.environmentPolicy,
           },
           call,
           injectionSuspect ? { injectionSuspect: true } : undefined,
         );
+        // 按环境策略收窄的动因（docs/28 C1 第 5 项）：exposed so the dialog can show
+        // 「本次由 prod 策略要求确认」. 同步调用 applyEnvironmentPolicy 无需重复判断风险。
+        const policyNarrowed = verdict === 'ask' && !injectionSuspect
+          ? applyEnvironmentPolicy(risk, { mode: input.mode, connectionReadonly: input.connectionReadonly, environment: input.environment, engine, ...signatureScope, policy: input.environmentPolicy }, call)
+          : { narrowed: false };
 
         if (verdict === 'deny') {
           const res = permissionDenied(input.mode, input.connectionReadonly);
@@ -1142,40 +1161,77 @@ export class AgentRuntime {
             : undefined;
           const approvalReason = injectionSuspect
             ? '本回合读取到的内容疑似包含提示注入指令，写操作已取消免审并改为逐次确认。'
+            : policyNarrowed.policyReason
+              ? `本次由${policyNarrowed.policyReason}`
+              : undefined;
+
+          // 计划级审批（docs/28 C1 第 4 项）：本回合写/破坏性调用累计 ≥ 3 时，
+          // 从这一步开始附带计划摘要。只影响展示与「批准非破坏性」的临时放权。
+          if (risk !== 'read') {
+            const known = writtenThisTurn.some((w) => w.tool === call.name && w.summary === summary && w.risk === risk);
+            if (!known) writtenThisTurn.push({ tool: call.name, risk, summary });
+          }
+          const plan = writtenThisTurn.length >= 3
+            ? {
+                planId: `plan:${turnId}`,
+                index: writtenThisTurn.length,
+                total: writtenThisTurn.length,
+                steps: writtenThisTurn.map((w) => ({ tool: w.tool, risk: w.risk, destructive: w.risk === 'destructive', summary: w.summary })),
+              }
             : undefined;
-          deps.emit({
-            type: 'approval_required',
-            approvalId,
-            call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}), ...(approvalReason ? { reason: approvalReason } : {}) },
-            expiresIn: 5 * 60 * 1000,
-          });
-          let decision: ApprovalDecision;
-          try {
-            decision = await deps.requestApproval({
-              id: approvalId,
-              call: { ...call, args: redactToolSecrets(call.args) as Record<string, unknown> },
-              risk,
-              summary: described.summary,
-              sql: described.sql,
-              ...(impact ? { impact } : {}),
-              ...(approvalReason ? { reason: approvalReason } : {}),
-              expiresAt: now() + 5 * 60 * 1000,
+
+          // 审批疲劳（docs/28 C1 第 6 项）：本回合已确认 ≥5 次后，后续审批带疲劳标记，
+          // UI 给出非阻塞提示并可跳转策略设置；只提示，不强制。
+          const fatigued = approvalsThisTurn >= 5;
+
+          const planNonDestructiveApproved = plan && planApprovedOnce.has(plan.planId) && risk !== 'destructive';
+          if (planNonDestructiveApproved) {
+            // 计划级「批准非破坏性」已放权：本步非破坏性直接执行，不弹窗。
+            // 与 session/always 免审同级，但只对本回合、只对非破坏性生效；
+            // 不推 approval_required 就不会闪「等待授权」状态。破坏性步骤继续走 else 的 ask。
+            // 用户只确认过计划一次，本步不再占用疲劳计数。
+          } else {
+            deps.emit({
+              type: 'approval_required',
+              approvalId,
+              call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}), ...(approvalReason ? { reason: approvalReason } : {}) },
+              expiresIn: 5 * 60 * 1000,
+              ...(plan ? { plan } : {}),
+              ...(fatigued ? { fatigued } : {}),
             });
-          } catch {
+            let decision: ApprovalDecision;
+            try {
+              decision = await deps.requestApproval({
+                id: approvalId,
+                call: { ...call, args: redactToolSecrets(call.args) as Record<string, unknown> },
+                risk,
+                summary: described.summary,
+                sql: described.sql,
+                ...(impact ? { impact } : {}),
+                ...(approvalReason ? { reason: approvalReason } : {}),
+                ...(plan ? { plan } : {}),
+                ...(fatigued ? { fatigued } : {}),
+                expiresAt: now() + 5 * 60 * 1000,
+              });
+            } catch {
+              if (input.signal?.aborted) return aborted();
+              decision = { decision: 'deny', scope: 'once' };
+            }
             if (input.signal?.aborted) return aborted();
-            decision = { decision: 'deny', scope: 'once' };
+            deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope, ...(decision.planId ? { planId: decision.planId } : {}) });
+            approvalsThisTurn += 1;
+            if (decision.decision === 'deny') {
+              const res = approvalDenied();
+              deps.emit({ type: 'tool_result', callId: call.id, tool: call.name, result: res });
+              messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: serializeForModel(res, undefined, resultBudget()) });
+              continue;
+            }
+            // 「批准本计划中的非破坏性步骤」：只对本回合、只对非破坏性生效。
+            if (decision.planId && plan && decision.planId === plan.planId) planApprovedOnce.add(plan.planId);
+            const sig = toolSignature(call, signatureScope);
+            if (decision.scope === 'session') input.sessionAllowed?.add(sig);
+            if (decision.scope === 'always') input.alwaysAllowed?.add(sig);
           }
-          if (input.signal?.aborted) return aborted();
-          deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope });
-          if (decision.decision === 'deny') {
-            const res = approvalDenied();
-            deps.emit({ type: 'tool_result', callId: call.id, tool: call.name, result: res });
-            messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: serializeForModel(res, undefined, resultBudget()) });
-            continue;
-          }
-          const sig = toolSignature(call, signatureScope);
-          if (decision.scope === 'session') input.sessionAllowed?.add(sig);
-          if (decision.scope === 'always') input.alwaysAllowed?.add(sig);
         }
 
         let res: ToolResult;

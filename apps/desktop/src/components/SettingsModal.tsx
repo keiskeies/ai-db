@@ -41,6 +41,7 @@ import {
   profileFromModelInfo,
   withModelProfile,
   withoutModelProfile,
+  DEFAULT_ENVIRONMENT_POLICY,
 } from '@aidb/core';
 import { api, TOKEN } from '../lib/api';import { formatBytes, formatRelative } from '../lib/format';
 import { desktopBridge, type BridgeBindMode, type BridgeLanInfo } from '../lib/desktop';
@@ -81,6 +82,9 @@ export function SettingsModal() {
   const mcpPairing = useApp((s) => s.mcpPairing);
   const cliPairing = useApp((s) => s.cliPairing);
   const devices = useApp((s) => s.devices);
+  // 审批弹窗开着时从疲劳提示跳转进来：设置要盖过审批（z70），用户调完策略回到
+  // 还没结算的审批继续决定。普通路径没有 pending 审批，不明所以地抬高层级会盖掉别的浮层。
+  const approvalPending = useApp((s) => Boolean(s.approval));
   const startPairing = useApp((s) => s.startPairing);
   const startMcpPairing = useApp((s) => s.startMcpPairing);
   const startCliPairing = useApp((s) => s.startCliPairing);
@@ -713,7 +717,7 @@ export function SettingsModal() {
   ) : null;
 
   return (
-    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
+    <div className="overlay" style={approvalPending ? { zIndex: 80 } : undefined} onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
       <div className="modal wide settings-modal" role="dialog" aria-modal="true" style={{ height: 'min(740px, 90vh)' }}>
         <div className="modal-head">
           <h2>
@@ -1004,6 +1008,81 @@ export function SettingsModal() {
                   />
                   {tr("显示成本估算（按模型档案里的单价，仅当填了单价才显示；不上传任何内容，只统计 token 数量） ")}</label>
                 <p className="desc">{tr("权限策略：只读 → 拒绝写；询问 → 写/DDL 需确认；自动 → 仅破坏性需确认；全自动 → 全部放行（生产环境破坏性操作仍需确认）。所有调用写入审计。")}</p>
+                <div className="settings-section" style={{ marginTop: 12 }}>
+                  <h4>{tr("按环境审批策略")}</h4>
+                  <p className="desc">{tr("策略只做收窄：只读连接与「拒绝」结局不会被放宽。企业管理连接时可在连接里标记环境（开发 / 预发 / 生产）。")}</p>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>{tr("开发（dev）")}</label>
+                      <div className="check-stack">
+                        <label className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={form.agent.environmentPolicy?.dev.autoApproveDdl ?? true}
+                            onChange={(e) => setAgent({ environmentPolicy: { ...DEFAULT_ENVIRONMENT_POLICY, ...form.agent.environmentPolicy, dev: { ...(form.agent.environmentPolicy?.dev ?? DEFAULT_ENVIRONMENT_POLICY.dev), autoApproveDdl: e.target.checked } } })}
+                            data-testid="settings-policy-dev-ddl"
+                          />
+                          {tr("CREATE/ALTER/INDEX 自动放行")}
+                        </label>
+                        <label className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={form.agent.environmentPolicy?.dev.askForDelete ?? true}
+                            onChange={(e) => setAgent({ environmentPolicy: { ...DEFAULT_ENVIRONMENT_POLICY, ...form.agent.environmentPolicy, dev: { ...(form.agent.environmentPolicy?.dev ?? DEFAULT_ENVIRONMENT_POLICY.dev), askForDelete: e.target.checked } } })}
+                            data-testid="settings-policy-dev-delete"
+                          />
+                          {tr("DELETE/TRUNCATE 询问")}
+                        </label>
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label>{tr("预发（staging）")}</label>
+                      <div className="check-stack">
+                        <label className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={form.agent.environmentPolicy?.staging.askAllWrites ?? true}
+                            onChange={(e) => setAgent({ environmentPolicy: { ...DEFAULT_ENVIRONMENT_POLICY, ...form.agent.environmentPolicy, staging: { ...(form.agent.environmentPolicy?.staging ?? DEFAULT_ENVIRONMENT_POLICY.staging), askAllWrites: e.target.checked } } })}
+                            data-testid="settings-policy-staging-ask"
+                          />
+                          {tr("写操作询问")}
+                        </label>
+                        <label className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={form.agent.environmentPolicy?.staging.destructiveRequiresConfirm ?? true}
+                            onChange={(e) => setAgent({ environmentPolicy: { ...DEFAULT_ENVIRONMENT_POLICY, ...form.agent.environmentPolicy, staging: { ...(form.agent.environmentPolicy?.staging ?? DEFAULT_ENVIRONMENT_POLICY.staging), destructiveRequiresConfirm: e.target.checked } } })}
+                            data-testid="settings-policy-staging-destructive"
+                          />
+                          {tr("破坏性操作必须确认")}
+                        </label>
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label>{tr("生产（prod）")}</label>
+                      <div className="check-stack">
+                        <label className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={form.agent.environmentPolicy?.prod.askAllWrites ?? true}
+                            onChange={(e) => setAgent({ environmentPolicy: { ...DEFAULT_ENVIRONMENT_POLICY, ...form.agent.environmentPolicy, prod: { ...(form.agent.environmentPolicy?.prod ?? DEFAULT_ENVIRONMENT_POLICY.prod), askAllWrites: e.target.checked } } })}
+                            data-testid="settings-policy-prod-ask"
+                          />
+                          {tr("所有写操作询问")}
+                        </label>
+                        <label className="checkbox">
+                          <input
+                            type="checkbox"
+                            checked={form.agent.environmentPolicy?.prod.destructiveRequiresConfirm ?? true}
+                            onChange={(e) => setAgent({ environmentPolicy: { ...DEFAULT_ENVIRONMENT_POLICY, ...form.agent.environmentPolicy, prod: { ...(form.agent.environmentPolicy?.prod ?? DEFAULT_ENVIRONMENT_POLICY.prod), destructiveRequiresConfirm: e.target.checked } } })}
+                            data-testid="settings-policy-prod-destructive"
+                          />
+                          {tr("破坏性操作必须确认（先备份）")}
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
                 <div className="settings-section settings-section-wide">
                   <h3>{tr("向量检索（Embedding）")}</h3>

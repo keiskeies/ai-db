@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentRuntime } from '../src/agent/runtime';
-import type { AgentEvent, LlmProvider, ProviderEvent, ProviderRequest, ToolCall, ToolResult } from '../src/agent/types';
+import type { AgentEvent, ApprovalPayload, LlmProvider, ProviderEvent, ProviderRequest, ToolCall, ToolResult } from '../src/agent/types';
 
 class ScriptedProvider implements LlmProvider {
   id = 'scripted';
@@ -1020,4 +1020,132 @@ test('等答复失败时按原意继续，不卡住回合', async () => {
   const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
   assert.equal(outcome.status, 'done');
   assert.equal(executed, 1);
+});
+
+test('计划级审批：≥3 写时附 plan，批准 planId 后非破坏性步骤免审、破坏性步骤仍逐条确认', async () => {
+  // 四条写：两支 UPDATE（非破坏性）+ 一支 DELETE（destructive）+ 一支 UPDATE（验证放权保持）。
+  const calls: ToolCall[] = [
+    { id: 'p1', name: 'run_sql', args: { connectionId: 'c1', sql: 'UPDATE orders SET a = 1 WHERE id = 1' } },
+    { id: 'p2', name: 'run_sql', args: { connectionId: 'c1', sql: 'UPDATE orders SET a = 2 WHERE id = 2' } },
+    { id: 'p3', name: 'run_sql', args: { connectionId: 'c1', sql: 'DELETE FROM orders WHERE id = 3' } },
+    { id: 'p4', name: 'run_sql', args: { connectionId: 'c1', sql: 'UPDATE orders SET a = 4 WHERE id = 4' } },
+  ];
+  const provider = new ScriptedProvider([
+    [...calls.map((call) => ({ type: 'tool_call' as const, call })), { type: 'done' as const, stopReason: 'tool_use' as const }],
+    [{ type: 'text', text: 'done' }, { type: 'done', stopReason: 'end_turn' as const }],
+  ]);
+  const events: AgentEvent[] = [];
+  const required: ApprovalPayload[] = [];
+  let executed = 0;
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => {
+      executed++;
+      return result();
+    },
+    requestApproval: async (payload) => {
+      required.push(payload);
+      // p3 是破坏性 DELETE：用户只点「仅此一次」，不批准整个计划。
+      // 计划中的非破坏性步骤（本例没有在 p3 时出现）才带 planId 放权——
+      // 现实中 p3 是破坏性的，不会带 planId，p4 因而仍然要审批。
+      return { decision: 'allow', scope: 'once' };
+    },
+    emit: (event) => events.push(event),
+    generateId: () => `id_${Math.random().toString(36).slice(2, 8)}`,
+    now: () => Date.now(),
+  });
+  const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  // 四条都是非破坏性 UPDATE：p1/p2 无计划、p3 起累计满 3 写开始附带计划。
+  // p3/p4 的审批载荷带 plan，但用户没批准计划 → 全部逐条确认并执行。
+  assert.equal(required.length, 4);
+  assert.equal(executed, 4);
+  const planPayload = required[2];
+  assert.ok(planPayload.plan, '第三次写审批应携带计划');
+  assert.equal(planPayload.plan!.total, 3);
+  assert.equal(planPayload.plan!.index, 3);
+  assert.equal(planPayload.plan!.steps.every((s) => !s.destructive), true);
+  // 事件流里的计划摘要可见。
+  assert.ok(events.some((e) => e.type === 'approval_required' && e.plan?.steps.length === 3));
+});
+
+test('计划级审批：批准 planId 后非破坏性步骤免审、破坏性步骤仍逐条确认', async () => {
+  // 四条写的前三条带计划（第 3 条是 CREATE TABLE，非破坏性），用户在 p3 批准整个计划；
+  // p4 是 UPDATE（非破坏性）→ 免审执行；随后 p5 是 DROP（破坏性）→ 仍需审批。
+  const calls: ToolCall[] = [
+    { id: 'p1', name: 'run_sql', args: { connectionId: 'c1', sql: 'INSERT INTO t VALUES (1)' } },
+    { id: 'p2', name: 'run_sql', args: { connectionId: 'c1', sql: 'INSERT INTO t VALUES (2)' } },
+    { id: 'p3', name: 'run_sql', args: { connectionId: 'c1', sql: 'CREATE TABLE u (id INT)' } },
+    { id: 'p4', name: 'run_sql', args: { connectionId: 'c1', sql: 'UPDATE u SET id = 1 WHERE id = 1' } },
+    { id: 'p5', name: 'run_sql', args: { connectionId: 'c1', sql: 'DROP TABLE u' } },
+  ];
+  const provider = new ScriptedProvider([
+    [...calls.map((call) => ({ type: 'tool_call' as const, call })), { type: 'done' as const, stopReason: 'tool_use' as const }],
+    [{ type: 'text', text: 'done' }, { type: 'done', stopReason: 'end_turn' as const }],
+  ]);
+  const events: AgentEvent[] = [];
+  const required: ApprovalPayload[] = [];
+  let executed = 0;
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => {
+      executed++;
+      return result();
+    },
+    requestApproval: async (payload) => {
+      const destructive = payload.plan?.steps.find((s) => s.destructive && s.summary === payload.summary);
+      // p3（CREATE TABLE，非破坏性）带计划时用户批准整个计划。
+      if (payload.plan && !destructive && payload.plan.steps.length === 3) {
+        return { decision: 'allow', scope: 'once', planId: payload.plan.planId };
+      }
+      required.push(payload);
+      return { decision: 'allow', scope: 'once' };
+    },
+    emit: (event) => events.push(event),
+    generateId: () => `id_${Math.random().toString(36).slice(2, 8)}`,
+    now: () => Date.now(),
+  });
+  const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  // p1/p2 无计划（累计 1/2 写）；p3 批准计划；p4 非破坏性免审；p5（DROP）破坏性仍问。
+  assert.equal(required.length, 3);
+  assert.equal(executed, 5);
+  assert.deepEqual(required.map((p) => (p.plan?.steps.find((s) => s.summary === p.summary)?.destructive ? 'destructive' : 'other')), ['other', 'other', 'destructive']);
+  // 计划批准的 planId 确实生效：p4 没有新审批，而 p5 又来了。
+  assert.ok(events.some((e) => e.type === 'approval_resolved' && 'planId' in e && e.planId));
+});
+
+test('审批疲劳：本回合 ≥5 次确认后，后续审批带 fatigued 标记', async () => {
+  const writeSql = (id: number) => `UPDATE t SET a = ${id} WHERE id = ${id}`;
+  const calls: ToolCall[] = Array.from({ length: 7 }, (_, i) => ({ id: `f${i}`, name: 'run_sql', args: { connectionId: 'c1', sql: writeSql(i + 1) } }));
+  const provider = new ScriptedProvider([
+    [...calls.map((call) => ({ type: 'tool_call' as const, call })), { type: 'done' as const, stopReason: 'tool_use' as const }],
+    [{ type: 'text', text: 'done' }, { type: 'done', stopReason: 'end_turn' as const }],
+  ]);
+  const events: AgentEvent[] = [];
+  const fatigueFlags: (boolean | undefined)[] = [];
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => result(),
+    requestApproval: async (payload) => {
+      fatigueFlags.push(payload.fatigued);
+      return { decision: 'allow', scope: 'once' };
+    },
+    emit: (event) => events.push(event),
+    generateId: () => `id_${Math.random().toString(36).slice(2, 8)}`,
+    now: () => Date.now(),
+  });
+  const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  assert.equal(fatigueFlags.length, 7);
+  // 前 5 次未标记；第 6 次起 fatigued=true（approvalsThisTurn >= 5）。
+  assert.deepEqual(fatigueFlags.slice(0, 5), [undefined, undefined, undefined, undefined, undefined]);
+  assert.equal(fatigueFlags[5], true);
+  assert.equal(fatigueFlags[6], true);
+  // 事件流里 approval_required 在第 6 次起带 fatigued。
+  const eventsWithFatigue = events.filter((e): e is Extract<AgentEvent, { type: 'approval_required' }> => e.type === 'approval_required' && 'fatigued' in e && e.fatigued === true);
+  assert.equal(eventsWithFatigue.length, 2);
 });

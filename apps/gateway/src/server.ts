@@ -604,6 +604,7 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
               approvalId,
               msg.decision === 'allow' ? 'allow' : 'deny',
               ['once', 'session', 'always'].includes(msg.scope) ? msg.scope : 'once',
+              undefined,
               currentAccess,
             ),
           );
