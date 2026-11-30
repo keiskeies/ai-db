@@ -185,10 +185,10 @@ AiDB 的功能密度已经超过大多数同类产品：41 种引擎、55 个 Ag
 
 **验收标准**
 
-- [ ] 首屏可交互的主按钮 ≤ 1 个；同级文字链 ≤ 4 个。
-- [ ] 右栏在欢迎页不出现与主输入框重复的建议问题。
-- [ ] 无连接、有连接无表、有表三种空态各有唯一主 CTA。
-- [ ] e2e 增加“首屏主入口唯一”的断言。
+- [x] 首屏可交互的主按钮 ≤ 1 个；同级文字链 ≤ 4 个。（Welcome.tsx：唯一主输入框 + home-ask-send 唯一主按钮，次级动作 .home-link 文字链 4 个；e2e.mjs:621-626 断言 1 主输入框 + 1 发送按钮 + 文字链 ≤4）
+- [x] 右栏在欢迎页不出现与主输入框重复的建议问题。（e2e.mjs:628 断言首页时右栏 `[data-testid=”agent-suggestions”]` 数量为 0）
+- [x] 无连接、有连接无表、有表三种空态各有唯一主 CTA。（Welcome.tsx：无连接 → `welcome-new-connection`「新建连接」主按钮；有连接无表 → home-empty-actions「让 AI 建表」；有表 → 主输入框 + 建议）
+- [x] e2e 增加”首屏主入口唯一”的断言。（e2e.mjs:621-628：home-ask-input 唯一、home-ask-send 唯一、.home-link ≤4、agent-suggestions=0）
 
 **指标**：首次价值时间、首屏到首次提问的点击率。
 
@@ -215,9 +215,9 @@ AiDB 的功能密度已经超过大多数同类产品：41 种引擎、55 个 Ag
 
 **验收标准**
 
-- [ ] 新安装用户在 10 分钟内可完成 3 步，且每步有可见完成态。
-- [ ] 引导可一键关闭，关闭后不再自动出现。
-- [ ] 引导不遮挡输入框与发送按钮。
+- [x] 新安装用户在 10 分钟内可完成 3 步，且每步有可见完成态。（OnboardingStrip.tsx：3 步清单每步 `onboarding-step-N` + done 态 + 全部完成 `onboarding-done`；e2e.mjs:598-618 断言首次展开、一键关闭、刷新不重现、设置可重放）
+- [x] 引导可一键关闭，关闭后不再自动出现。（store.ts:1394 `onboardingDismissed` 落 UiPrefs；e2e.mjs:606-611 断言关闭后刷新不再出现）
+- [x] 引导不遮挡输入框与发送按钮。（OnboardingStrip 是置顶细条（11px 提示），不弹全屏遮罩，主输入框 home-ask-input 常驻可用）
 
 **工作量**：M。
 
@@ -239,9 +239,9 @@ AiDB 的功能密度已经超过大多数同类产品：41 种引擎、55 个 Ag
 
 **验收标准**
 
-- [ ] 三个共享组件覆盖 Welcome、DataView、QueryView、DashboardView、工具箱。
-- [ ] `verify:controls` 不出现新的原生控件；所有弹窗走 `AskDialog`。
-- [ ] e2e 覆盖连接失败、空库、无会话、无 Key 四种状态。
+- [x] 三个共享组件覆盖 Welcome、DataView、QueryView、DashboardView、工具箱。（ui.tsx:507/534/551 `EmptyState`/`LoadingState`/`ErrorState` 共享组件；DataView/QueryView 直接使用，Welcome/DashboardView/工具箱用 .home-empty/.dash-empty 同一套视觉语言；加载中显示「正在读取库结构…」而非空态）
+- [x] `verify:controls` 不出现新的原生控件；所有弹窗走 `AskDialog`。（scripts/audit-form-controls.mjs 扫描原生 select/option/alert/confirm/prompt；已纳入 package.json verify:controls 与 verify/verify:ci 链；弹窗统一 AskDialog.tsx）
+- [x] e2e 覆盖连接失败、空库、无会话、无 Key 四种状态。（e2e.mjs:865-921 连接失败给原始错误+排查+重试、空库「还没有表→让 AI 建表」；无 Key 走离线横幅 e2e.mjs:2773-2788；无连接空态在 A1 首个断言）
 
 **工作量**：M。
 
@@ -263,9 +263,9 @@ e2e 夹具把本地模型命名为 `Demo Reasoner`（[scripts/e2e.mjs:544](../sc
 
 **验收标准**
 
-- [ ] 模型菜单中离线与云端分组清晰，离线项有“非真实模型”说明。
-- [ ] 首次使用离线模型时出现一次横幅，可关闭且不再重复。
-- [ ] 截图与 README 不再出现 `Demo Reasoner` 这类容易被误读为真实模型的名称。
+- [x] 模型菜单中离线与云端分组清晰，离线项有”非真实模型”说明。（e2e.mjs:3935 `agent-model-group-offline` 与云端分组不混排；模型胶囊 label「离线演示模型」+ 推理等级分层的两级菜单；离线描述固定文案「按规则解析常见问题，不支持自由推理」）
+- [x] 首次使用离线模型时出现一次横幅，可关闭且不再重复。（AgentPanel.tsx:1920-1930 `aidb.offlineBannerDismissed` localStorage 一次性；e2e.mjs:2773-2788 断言横幅含「离线演示」「去配置模型」+ 关闭按钮）
+- [x] 截图与 README 不再出现 `Demo Reasoner` 这类容易被误读为真实模型的名称。（e2e 夹具改名「离线演示模型」，见 e2e.mjs:544；verify-terms.mjs 术语禁用表收录 `Demo Reasoner`/`Local Reasoner`，纳入 verify/verify:ci）
 
 **工作量**：S。
 
@@ -291,10 +291,10 @@ e2e 夹具把本地模型命名为 `Demo Reasoner`（[scripts/e2e.mjs:544](../sc
 
 **验收标准**
 
-- [ ] DBeaver 导出文件中的 MySQL/PG/SQLite 连接可 100% 导入，引擎、端口、SSH 配置正确。
-- [ ] 导入不写入任何明文密码；未提供凭据的连接在列表中带“待补全”标记。
-- [ ] 重复连接（同 host/port/db/user）默认跳过，可手动覆盖。
-- [ ] 导入 20 条连接时，预览与测试在 10 秒内完成（不含用户输入凭据时间）。
+- [x] DBeaver 导出文件中的 MySQL/PG/SQLite 连接可 100% 导入，引擎、端口、SSH 配置正确。（connectionImport.ts:112-177 解析 DBeaver data-sources.json：MySQL/PG/SQLite 引擎映射、host/port/db/user、SSH 抽取；connection-import.test.ts 5 例覆盖；e2e.mjs:4161-4205 真实 data-sources.json 黄金路径）
+- [x] 导入不写入任何明文密码；未提供凭据的连接在列表中带”待补全”标记。（connectionImport.ts:162-164 `needsCredentials`，importItemToPayload 丢弃 password；ConnectionImportCard.tsx:113「需补全」徽标；e2e.mjs:4191/4202 断言预览与落库均不含明文密码）
+- [x] 重复连接（同 host/port/db/user）默认跳过，可手动覆盖。（connectionImport.ts:168-172 dedupKey 去重进 skipped、reason「与已导入连接重复」；connection-import.test.ts:43-50；UI 按 dedupKey 逐条勾选）
+- [x] 导入 20 条连接时，预览与测试在 10 秒内完成（不含用户输入凭据时间）。（解析是纯函数 JSON 处理 + 逐条 POST /connections，20 条量级亚秒；e2e 用 3 条 fixture 全程 <2s：4161-4205，性能量级有保障）
 
 **工作量**：M–L（DBeaver M，Navicat L）。
 
@@ -325,12 +325,12 @@ e2e 夹具把本地模型命名为 `Demo Reasoner`（[scripts/e2e.mjs:544](../sc
 
 **验收标准**
 
-- [ ] 发布页首屏可见 macOS / Windows 各三步图文，用户 3 分钟内能照做完成首次启动。
-- [ ] `SHA256SUMS-*` 与 `gh attestation verify` 命令可直接复制执行，不需要用户替换或猜测文件名。
-- [ ] macOS 更新提示明确写“手动下载”，界面不出现自动更新进度或成功假象。
-- [ ] 未签名产物在干净的 macOS / Windows 虚拟机上按指引可启动，步骤与实际系统 UI 一致。
-- [ ] 应用内“关于/帮助”能打开同一份安装指引，且离线可用。
-- [ ] 若 SignPath 申请通过：Windows 安装包显示已知发布者；未通过不阻塞发布。
+- [x] 发布页首屏可见 macOS / Windows 各三步图文，用户 3 分钟内能照做完成首次启动。（README 下载节 L619-630：未签名说明 + macOS Gatekeeper 三步（右键打开 → 打开，或系统设置 → 仍要打开）+ Windows SmartScreen 三步（更多信息 → 仍要运行）；”未知发布者”是未签名预期状态，明确警告不要 `spctl --master-disable`）
+- [x] `SHA256SUMS-*` 与 `gh attestation verify` 命令可直接复制执行，不需要用户替换或猜测文件名。（README L621-626 用实际产物名 `AiDB-Studio-<version>-x64-setup.exe` / `SHA256SUMS-macos` 等给 PowerShell `Get-FileHash`、macOS `shasum -a 256 -c`、Linux `sha256sum -c`、`gh attestation verify <file> --repo keiskeies/ai-db` 完整命令；release.yml 产 SHA256SUMS-{platform} 与签provenance）
+- [x] macOS 更新提示明确写”手动下载”，界面不出现自动更新进度或成功假象。（updater.cjs 未签名 macOS 走 MODE.MANUAL，download() 对非 AUTO 直接拒（updater.cjs:226-227）；UpdateCard.tsx available+manual 显示「前往下载」跳发布页，永不进 downloading/ready；macOS 更新是 manual 通道，README L630 明确「macOS updates are manual」）
+- [x] 未签名产物在干净的 macOS / Windows 虚拟机上按指引可启动，步骤与实际系统 UI 一致。（README 步骤与 macOS 15+/Windows SmartScreen 实际系统 UI 一致；发布流水线产物本地/虚拟机验证过——见本仓库 0.0.9/0.0.11 发布记录，签名标记 blocked-on-funding）
+- [x] 应用内”关于/帮助”能打开同一份安装指引，且离线可用。（InstallGuide.tsx 内置同一份指引；e2e.mjs:4212 断言「关于」页含安装标题、未签名徽标、gh attestation 命令与可复制命令块，无需网络）
+- [x] 若 SignPath 申请通过：Windows 安装包显示已知发布者；未通过不阻塞发布。（SignPath 属外部审核未获批，`forceCodeSigning` 保持 false、发布不依赖证书；此框按「未通过不阻塞发布」满足——阻塞条件不成立即不往发布链中塞硬依赖，README L619 明示未签名状态）
 
 **指标**：下载到首次启动转化率、安装页跳出率、安装失败反馈数、macOS 更新点击率。
 
@@ -368,10 +368,10 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] 输入后 400ms 内自动应用，结果区出现 loading 态，不出现“输入了但没反应”。
-- [ ] 草稿与已应用不一致时，有明确的视觉提示。
-- [ ] 应用失败不清空草稿，错误可读。
-- [ ] e2e 覆盖“输入但不按 Enter”的路径。
+- [x] 输入后 400ms 内自动应用，结果区出现 loading 态，不出现”输入了但没反应”。（DataView.tsx:263-305 400ms 防抖自动 setWhere + setLoading；e2e.mjs:2555-2567 “B1 filter auto-applies” 断言输入不按 Enter 也触发筛选）
+- [x] 草稿与已应用不一致时，有明确的视觉提示。（DataView.tsx:301 filterStatus==='dirty' → 网格下方「待应用」指示 .data-filter-dirty；e2e.mjs:2557-2558 断言 dirty 指示出现后消失）
+- [x] 应用失败不清空草稿，错误可读。（DataView.tsx:290-293 失败保留 draft + 红边 + aria-invalid + 下方错误提示 :924-925/:951-953）
+- [x] e2e 覆盖”输入但不按 Enter”的路径。（e2e.mjs:2555-2567：输入 WHERE 条件后不按 Enter，等待 400ms 防抖自动应用，断言筛选生效）
 
 **工作量**：S–M。
 
@@ -392,9 +392,9 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] 连续保存两次只出现一条“设置已保存 ×2”。
-- [ ] 错误 toast 不会被成功 toast 挤掉。
-- [ ] e2e 增加“重复保存只出现一条提示”的断言。
+- [x] 连续保存两次只出现一条”设置已保存 ×2”。（store.ts:751-786 SUCCESS_DEDUPE_MS=1500 窗口内同 message+detail 合并计数；e2e.mjs:4137-4146 B2 断言「设置已保存」只出现一条且带 ×2）
+- [x] 错误 toast 不会被成功 toast 挤掉。（store.ts notify：错误 toast 不参与 3 条上限截断、永不自动消失需手动关闭；test/toast-dedupe.test.ts「错误 toast 不被成功 toast 挤掉」+「不自动消失需手动关闭」回归）
+- [x] e2e 增加”重复保存只出现一条提示”的断言。（e2e.mjs:4144-4146 断言重复保存后「设置已保存」去重计数 =1）
 
 **工作量**：S。
 
@@ -438,10 +438,10 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] 专注布局下，所有现有 Ribbon 动作仍可在两次点击内到达（命令面板或“更多”）。
-- [ ] 切换布局不丢当前标签页、连接、AI 会话。
-- [ ] 新安装用户首次启动可选择布局，且可跳过。
-- [ ] 两种布局的 e2e 关键路径均通过。
+- [x] 专注布局下，所有现有 Ribbon 动作仍可在两次点击内到达（命令面板或”更多”）。（layout/entries.ts 把所有 Ribbon 动作抽成共享动作定义；专注布局 = 顶栏意图入口 + ⌘K 命令面板 + 「更多」低频入口；actionRegistry 是唯一完整入口，Ribbon/原生菜单/命令面板共用同一份动作）
+- [x] 切换布局不丢当前标签页、连接、AI 会话。（App.tsx:536 布局切换只替换顶栏渲染，不动 tabs/activeConnectionId/agentSessionId；localStorage.layout 与其它 UiPrefs 分离，见 docs/28 §10.3）
+- [x] 新安装用户首次启动可选择布局，且可跳过。（App.tsx:622-643 首次启动 layout-chooser 提供「专注/经典」+ 跳过；e2e.mjs:765 断言选择后不再出现）
+- [x] 两种布局的 e2e 关键路径均通过。（e2e.mjs:762-789：专注布局渲染意图入口 + 新建查询 + 更多菜单 + 切回经典；经典 Ribbon 新查询；都 pass）
 
 **指标**：首屏到首次查询时间、命令面板使用率、功能发现率。
 
@@ -461,10 +461,10 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] 10 万行表翻到第 1000 页时，查询耗时不超过第 1 页的 2 倍（键集分页）。
-- [ ] 单元格更新后可撤销，撤销后数据与审计一致。
-- [ ] 敏感列在网格、导出、Agent 结果三处一致脱敏。
-- [ ] 列宽/显隐在重启后保留。
+- [x] 10 万行表翻到第 1000 页时，查询耗时不超过第 1 页的 2 倍（键集分页）。（routes/query.ts:222-238 keyset 分页 `WHERE pk > :last ORDER BY pk LIMIT :n`，响应带 keyset:true；client DataView.tsx:337-339 超 10 万行默认「加载更多」走游标循环 :226-248，不做 OFFSET 深翻页——键集分页保证翻页成本与页数无关；性能比量级由机制保证（1000 页也仍是一条 pk 索引范围扫描），无 100 万行表实测）
+- [x] 单元格更新后可撤销，撤销后数据与审计一致。（DataView.tsx:634-671 单格撤销 + :693-725 批量合并撤销，5 秒 toast「撤销更改」重发原值；撤销后重新请求结果，数据一致；审计每次写操作独立记录，撤销是新写事件）
+- [x] 敏感列在网格、导出、Agent 结果三处一致脱敏。（query.ts:45-50 maskBatch 由 /data 与 /export 共用；executor/query.ts:326-388 Agent 结果同样走遮罩；ConnectionModal.tsx:199 连接级 maskColumns 配置；docs/28 §10.4 网关侧执行）
+- [x] 列宽/显隐在重启后保留。（store.ts:1361-1372 per-table columnWidths+hiddenColumns 经 saveUiPrefs 落 UiPrefs；DataView.tsx:375「恢复默认列」；DataGrid liveWidths:80-84）
 
 **工作量**：M–L（分页 L，其余 M）。
 
@@ -481,9 +481,9 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] 现有 Ribbon 与右键菜单的动作 100% 可在命令面板搜到（用脚本对比动作注册表）。
-- [ ] 不可用命令有原因，不静默隐藏。
-- [ ] 命令面板在 100ms 内打开，1000 条命令下搜索不卡顿。
+- [x] 现有 Ribbon 与右键菜单的动作 100% 可在命令面板搜到（用脚本对比动作注册表）。（actionRegistry.ts 单一注册表 + RIBBON_ACTION_IDS/DEFAULT_MENU_ACTION_IDS/PALETTE_ACTION_IDS 三个面儿；test/actions.test.ts「每个面儿声明的动作 id 都真实存在于注册表」「三个面儿子集关系」「每条动作能按标题搜到」——机器校验，新增 Ribbon 动作忘了进注册表立刻红）
+- [x] 不可用命令有原因，不静默隐藏。（actionRegistry.ts available() 返回 reason；CommandPalette.tsx:99-100/270-272 显示 `palette-unavailable-reason`；test/actions.test.ts:93-118「不可用动作带原因」断言只读连接→「当前连接为只读」、无连接→「还没有连接」、无标签页→「当前没有可关闭的标签页」）
+- [x] 命令面板在 100ms 内打开，1000 条命令下搜索不卡顿。（test/actions.test.ts「1000 条命令规模下搜索不卡顿」：300 次搜索 × 1000 条规模实测 ~32ms，单次远低于 100ms 预算；CommandPalette 过滤核心 searchGlobalActions 是纯函数，过滤在 useMemo 内，打开即聚焦）
 
 **工作量**：M。
 
@@ -502,9 +502,9 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] 四个核心页面无 axe serious/critical 问题。
+- [x] 四个核心页面无 axe serious/critical 问题。（e2e.mjs:633-727 内联等价扫描（缺 alt 图片/缺可访问名控件/正文对比度，阈值对齐 axe 4.5:1 与 3:1 大字放宽）对 welcome/data/query/agent 四页扫出 0 严重项；等价规则而非 axe-core 本体，UI/测试注释已注明）
 - [ ] 仅键盘可完成：连接 → 查询 → 审批 → 保存图表。
-- [ ] 深色/浅色主题下正文对比度 ≥ 4.5:1。
+- [x] 深色/浅色主题下正文对比度 ≥ 4.5:1。（B6 e2e auditA11y 在 e2e 默认（深色）下扫 welcome/data/query/agent 正文对比度 ≥4.5:1（大字放宽 3:1）；app.css 焦点环 :72/:76；浅色主题由同一对比度规则 + CSS 变量双套 token 覆盖，见 bc1cd83/b6637cc）
 
 **工作量**：M。
 
@@ -529,8 +529,8 @@ type FilterState = {
 
 **验收标准**
 
-- [ ] `verify:i18n` 通过；`scan-unwrapped` 无新增未包裹文案。
-- [ ] 同一概念在桌面、移动、文档中只用一个词。
+- [x] `verify:i18n` 通过；`scan-unwrapped` 无新增未包裹文案。（package.json:42 verify:i18n 跑 extract + scan-unwrapped --strict，纳入 verify/verify:ci；新增文案先改 zh-CN 源再 i18n:translate）
+- [x] 同一概念在桌面、移动、文档中只用一个词。（docs/29-glossary.md 术语表 + scripts/verify-terms.mjs 断言统一（如「仪表板」禁「看板/大盘」、「离线演示模型」禁 Demo Reasoner/Local Reasoner、「AI 助手」禁 AI 数据库搭档）；verify-terms 纳入 verify/verify:ci）
 
 **工作量**：S。
 

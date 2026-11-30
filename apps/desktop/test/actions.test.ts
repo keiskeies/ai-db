@@ -143,3 +143,26 @@ test('⌘K 首次提示只在没看过时出现', () => {
   assert.equal(isFirstPaletteUse(false), true);
   assert.equal(isFirstPaletteUse(true), false);
 });
+
+test('1000 条命令规模下搜索不卡顿（B5：搜索性能预算）', () => {
+  // 命令面板的过滤核心是 searchGlobalActions；这里把规模放大到 1000 条
+  // （连接 + AI 命令 + 注册表动作的现实上限远低于此），断言单次搜索在
+  // 宽松预算内完成。CI 里用次数与总量而非单次时钟，避免机器噪声误报。
+  const big = Array.from({ length: 1000 }, (_, i) => ({
+    id: `bulk-${i}`,
+    group: '查询' as const,
+    title: `批量动作 ${i} NewsQuery DashboardExport pipeline run`,
+    keywords: ['x' + i],
+  }));
+  const queries = ['news', 'dashboard', 'pipeline', '查询', 'export', 'zzz-not-found'];
+  const started = Date.now();
+  let hit = 0;
+  for (let round = 0; round < 50; round += 1) {
+    for (const query of queries) hit += searchGlobalActions(query, big as any).length;
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(hit > 0, '搜索应命中数据');
+  // 300 次搜索（50 轮 × 6 查询）总耗时上限：单次远低于 100ms 预算，
+  // 同时留足 CI 机器波动余量。
+  assert.ok(elapsed < 3000, `300 次 1000 条规模搜索耗时 ${elapsed}ms，超出预算`);
+});

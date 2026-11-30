@@ -772,9 +772,11 @@ export const useApp = create<AppStore>((set, get) => ({
     }
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     set((s) => {
-      // 最多显示 3 条，超出时最早的自动收起
+      // 最多显示 3 条非错误 toast，超出时最早的自动收起；错误 toast 需要用户确认，永不自动消失。
       const next = [...s.toasts, { id, kind, message, detail, count: 1, action }];
-      return { toasts: next.length > 3 ? next.slice(next.length - 3) : next };
+      if (kind === 'error') return { toasts: next };
+      const nonErrors = next.filter((toast) => toast.kind !== 'error');
+      return { toasts: nonErrors.length > 3 ? [...next.filter((toast) => toast.kind === 'error'), ...nonErrors.slice(nonErrors.length - 3)] : next };
     });
     const windowTimer = setTimeout(() => toastDedupe.delete(key), kind === 'error' ? ERROR_DEDUPE_MS : SUCCESS_DEDUPE_MS);
     toastDedupe.set(key, { id, count: 1, windowTimer, action });
