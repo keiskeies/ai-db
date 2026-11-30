@@ -875,7 +875,7 @@ interface QueryEvidence {
 **验收标准**
 
 - [x] 三条主渠道可安装、可升级、可卸载。macOS 兜底走 Homebrew Cask、Windows 走 winget/Scoop、Linux 走 deb/rpm；安装/升级/卸载命令与各渠道语义在 README「Package managers」给出（brew/winget/scoop/dpkg/rpm 各自的 install/upgrade/uninstall）。本机可验证部分：NSIS 安装器（`/S`、可换安装目录、`deleteAppDataOnUninstall:false` 保留数据）、AppImage 免安装、deb/rpm 包管理器语义；三渠道真实安装/升级/卸载需真实 OS + 接受清单的包管理器账号，属 CI/人工发布验收（审计注）。
-- [x] 包管理器版本与 GitHub Release 同步（CI 自动更新 manifest）。`scripts/sync-package-managers.mjs` 从 release 的 `SHA256SUMS-windows`/`SHA256SUMS-macos` 生成 Homebrew Cask / winget / Scoop 清单，只写「真实发布的资产」（对应资产缺失该渠道自动跳过，绝不产出 404 清单）；`package-managers.yml` 在 v* tag 触发，下载桌面产物 → 校验 checksum → 重新生成 → 有变更时推到 `packaging/` 分支并开 PR。生成器单测 `scripts/sync-package-managers.test.mjs`（5 例）纳入 `npm test`；`npm run sync:package-managers` 可手动重跑。
+- [x] 包管理器版本与 GitHub Release 同步（CI 自动更新 manifest）。`scripts/sync-package-managers.mjs` 从 release 的 `SHA256SUMS-windows`/`SHA256SUMS-macos` 生成 Homebrew Cask / winget / Scoop 清单，只写「真实发布的资产」（对应资产缺失该渠道自动跳过，绝不产出 404 清单）；`package-managers.yml` 在 Release workflow 成功完成后触发（`workflow_run: completed`，避免 tag 并行时产物未就绪），下载桌面产物 → 校验 checksum → 重新生成 → 有变更时推到 `packaging/` 分支并开 PR。生成器单测 `scripts/sync-package-managers.test.mjs`（5 例）纳入 `npm test`；`npm run sync:package-managers` 可手动重跑。
 - [x] 安装文档覆盖常见错误。README「Common install errors」表格覆盖 macOS Gatekeeper「已损坏」弹窗 / Windows SmartScreen / AppImage 缺 libfuse2 / deb 依赖 / rpm 错误架构 / 渠道版本滞后；「Portable builds」说明便携 zip 免安装、数据留在用户目录、删除即卸载；每个渠道的更新策略与 SHA256 校验说明见 README Installers 节。
 
 **工作量**：M。

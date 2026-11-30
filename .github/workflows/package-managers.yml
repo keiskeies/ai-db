@@ -1,29 +1,39 @@
 name: Sync package manager manifests
 
-# D2 包管理器与便携版：v* tag 发布后，把 Homebrew Cask / winget / Scoop 清单
+# D2 包管理器与便携版：Release 完成后，把 Homebrew Cask / winget / Scoop 清单
 # 与本次 release 的资产（URL + SHA256）同步到 packaging/ 分支并开 PR。
 # 清单由 scripts/sync-package-managers.mjs 从 GitHub Release 的 SHA256SUMS-* 生成，
 # 只写「真实发布的资产」，绝不产出下载 404 的清单。
+#
+# 触发：必须等 Release workflow 成功完成后再跑——本 workflow 要下载 Release job
+# 上传的 aidb-windows / aidb-macos 产物，tag push 时并行触发会在产物就绪前失败。
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       tag:
         description: Existing v* tag whose assets should sync manifests.
         required: true
         type: string
+      release_run_id:
+        description: Successful Release workflow run id that produced the assets.
+        required: true
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   sync:
     name: Sync package manager manifests
     runs-on: ubuntu-24.04
+    # workflow_run 只在 Release 成功时同步；手动 dispatch 由操作者决定。
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
       actions: read
     steps:
@@ -39,7 +49,8 @@ jobs:
         id: source
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id || github.event.workflow_run.id }}
         run: |
           set -euo pipefail
           case "$RELEASE_TAG" in
@@ -47,6 +58,7 @@ jobs:
             *) echo "::error::release tag must start with v"; exit 1 ;;
           esac
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "run_id=$RELEASE_RUN_ID" >> "$GITHUB_OUTPUT"
 
       - name: Download desktop installers and checksums
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -54,12 +66,16 @@ jobs:
           pattern: aidb-windows
           path: dist-pm-windows
           merge-multiple: true
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: aidb-macos
           path: dist-pm-macos
           merge-multiple: true
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate package manager manifests
         shell: bash
@@ -89,7 +105,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git fetch origin packaging:packaging 2>/dev/null || git checkout -b packaging
+          git fetch origin packaging:packaging 2>/dev/null || true
           git checkout packaging 2>/dev/null || git checkout -b packaging
 
       - name: Re-download checksums on packaging branch
@@ -98,11 +114,15 @@ jobs:
           pattern: aidb-windows
           path: dist-pm-windows
           merge-multiple: true
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: aidb-macos
           path: dist-pm-macos
           merge-multiple: true
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Regenerate manifests on packaging branch
         shell: bash
