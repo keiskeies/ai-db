@@ -177,6 +177,11 @@ export interface ApprovalDecision {
   decision: 'allow' | 'deny';
   scope: 'once' | 'session' | 'always';
   /**
+   * 审批等待超时（5 分钟无人确认）被自动拒绝：区别于用户主动 deny，
+   * UI 可据此显示「已自动拒绝」并提供重试入口。
+   */
+  timedOut?: boolean;
+  /**
    * 计划级审批（docs/28 C1 第 4 项）：UI「批准本计划中的非破坏性步骤」时携带，
    * 指向审批载荷里的 `plan.planId`。runtime 只为该 planId 临时放权非破坏性步骤，
    * 破坏性步骤仍需逐条确认；planId 不进入 session/always 白名单。
@@ -356,7 +361,7 @@ export type AgentEvent =
   | { type: 'tool_call'; callId: string; tool: string; args: unknown; risk: Risk; summary: string }
   | { type: 'tool_result'; callId: string; tool: string; result: ToolResult }
   | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; reason?: string }; expiresIn: number; plan?: ApprovalPayload['plan']; fatigued?: boolean }
-  | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always'; planId?: string }
+  | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always'; planId?: string; timedOut?: boolean }
   /**
    * 口径不清，先问人再写 SQL。
    *

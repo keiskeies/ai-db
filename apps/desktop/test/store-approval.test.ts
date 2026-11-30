@@ -170,3 +170,40 @@ test('单条审批（最常见）：结算后弹窗收摊、状态回到运行�
   assert.deepEqual(queueIds(), []);
   assert.equal(state().live?.status, 'streaming', '队列空了必须回到 streaming，不能卡在 awaiting');
 });
+
+test('审批 5 分钟超时被自动拒绝（timedOut）：明确文案 + 可一键重试（C8 验 3）', async () => {
+  // 超时路径：用户没点任何按钮，服务端 waitApproval 5 分钟到期发 timedOut 结算。
+  // 桌面必须在结算的同时弹一条 error toast：文案说明「已自动拒绝」，并提供重试按钮。
+  state().handleAgentEvent(approvalEvent('A', 'e2e_a'));
+  assert.equal(state().approval?.approvalId, 'A');
+  // 模拟用户提过问：超时重试需要「最近一条用户提问」来重发
+  state().agentMessages = [{ role: 'user', content: '建两张表', id: 'u1', createdAt: Date.now() }];
+  state().live = { ...state().live!, userText: '建两张表' };
+
+  state().handleAgentEvent({ type: 'approval_resolved', approvalId: 'A', decision: 'deny', scope: 'once', timedOut: true });
+  assert.equal(state().approval, undefined, '超时结算要收掉弹窗');
+  assert.equal(state().live?.status, 'streaming', '没有其它待批，状态回到运行中');
+  assert.equal(state().toasts.length, 1, '必须弹一条超时提示');
+  assert.equal(state().toasts[0].kind, 'error');
+  // 文案包含「已自动拒绝」；重试点击会原样重发最近一条用户提问
+  const toast = state().toasts[0];
+  assert.ok(toast.message.length > 0, '提示要有文案');
+  assert.ok(toast.detail && (toast.detail.includes('5 分钟') || toast.detail.includes('5 minutes')), `提示要说明 5 分钟超时，实际: ${toast.detail}`);
+  assert.ok(toast.action, '提示要带重试入口');
+  routes.set('/api/agent/start', { status: 200, body: { ok: true, sessionId: 's-new', turnId: 't-new' } });
+  const before = state().agentMessages.map((m) => m.content);
+  toast.action!.onClick();
+  await new Promise((r) => setTimeout(r, 0));
+  // 重试 = 重发「建两张表」
+  assert.ok(
+    [...state().agentMessages.map((m) => m.content), ...before].includes('建两张表'),
+    '重试应把同一句提问放回消息流',
+  );
+});
+
+test('显式拒绝（非超时）不弹「已自动拒绝」提示', async () => {
+  state().handleAgentEvent(approvalEvent('B', 'e2e_b'));
+  state().handleAgentEvent({ type: 'approval_resolved', approvalId: 'B', decision: 'deny', scope: 'once' });
+  assert.equal(state().approval, undefined);
+  assert.equal(state().toasts.length, 0, '用户主动拒绝是正常操作，不该弹超时文案');
+});

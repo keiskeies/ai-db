@@ -709,7 +709,7 @@ export class AgentRuntime {
       } catch {
         decision = { decision: 'deny', scope: 'once' };
       }
-      deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope });
+      deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope, ...(decision.timedOut ? { timedOut: true } : {}) });
       if (decision.decision === 'deny') return 'stop';
       budgetCleared.add(over.key);
       if (decision.scope === 'session') input.sessionAllowed?.add(over.key);
@@ -1218,7 +1218,7 @@ export class AgentRuntime {
               decision = { decision: 'deny', scope: 'once' };
             }
             if (input.signal?.aborted) return aborted();
-            deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope, ...(decision.planId ? { planId: decision.planId } : {}) });
+            deps.emit({ type: 'approval_resolved', approvalId, decision: decision.decision, scope: decision.scope, ...(decision.planId ? { planId: decision.planId } : {}), ...(decision.timedOut ? { timedOut: true } : {}) });
             approvalsThisTurn += 1;
             if (decision.decision === 'deny') {
               const res = approvalDenied();

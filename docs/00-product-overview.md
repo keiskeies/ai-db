@@ -1,6 +1,6 @@
 # AiDB Studio — 产品设计总览
 
-> 版本：v0.4-dev（对应应用 0.0.11 与 [发布记录](./CHANGELOG.md)） · 日期：2026-10-28 · 状态：多引擎扩展进行中（41 种引擎：11 种关系型，含达梦 DM8/DuckDB/TimescaleDB；时序 TDengine/InfluxDB；MongoDB/Redis；Cassandra/ScyllaDB；图 Neo4j/Memgraph/FalkorDB/ArangoDB；Qdrant/Milvus/Weaviate；Elasticsearch/OpenSearch；15 种国产协议别名）
+> 版本：v0.0.11（应用版本，统一版本策略见 [发布记录](./CHANGELOG.md)） · 日期：2026-10-28 · 状态：多引擎扩展进行中（41 种引擎：11 种关系型，含达梦 DM8/DuckDB/TimescaleDB；时序 TDengine/InfluxDB；MongoDB/Redis；Cassandra/ScyllaDB；图 Neo4j/Memgraph/FalkorDB/ArangoDB；Qdrant/Milvus/Weaviate；Elasticsearch/OpenSearch；15 种国产协议别名）
 
 ## 1. 产品定位
 
@@ -45,7 +45,7 @@ AiDB Studio 是一款 **AI 原生、全平台** 的数据库连接与管理工�
 
 ## 5. 范围
 
-### 5.1 当前交付（v0.4-dev）
+### 5.1 当前交付
 - 主界面：Navicat 式顶部 12 模块功能区、连接 / 对象树（表 / 视图 / 函数 / 查询 / 备份分组）、工作区 Tabs、AI 面板。
 - 连接管理：关系型 SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / SQL Server / Oracle / ClickHouse / 达梦 DM8 / DuckDB；时序 TDengine；文档型 MongoDB；键值型 Redis；宽列 Cassandra / ScyllaDB；图数据库 Neo4j / Memgraph；向量数据库 Qdrant / Milvus / Weaviate；搜索 Elasticsearch / OpenSearch；国产协议别名 金仓 / openGauss / GaussDB / OceanBase / TiDB / PolarDB / TDSQL / GBase 8a / Doris / StarRocks / 瀚高 / Vastbase / IvorySQL / GreatSQL / GoldenDB。支持 SSH 隧道、测试连接、颜色标签、只读开关。
 - 非关系型与向量基础能力：MongoDB 集合浏览与 JSON MQL；Redis DB 索引、SCAN 与命令控制台；Cassandra/ScyllaDB keyspace/table 浏览与 CQL；Neo4j / Memgraph / FalkorDB / ArangoDB 标签/集合浏览、Cypher/AQL 与交互式图视图；Qdrant / Milvus / Weaviate 集合浏览与向量检索；Elasticsearch / OpenSearch 索引/mapping 与 `_search` DSL；TDengine 超级表/子表浏览与 SQL 控制台；pgvector 关系表向量检索与 Embedding。SQL 专属功能在非 SQL 连接上明确禁用。详见 [多引擎架构](./09-multi-engine.md)。
@@ -62,7 +62,7 @@ AiDB Studio 是一款 **AI 原生、全平台** 的数据库连接与管理工�
 - 移动端：连接列表、Agent 对话、会话同步、记忆查看、只读查询、设置。
 - 主题：深色/浅色；中/英 i18n（中文默认）。
 
-### 5.2 明确不做（v0.4-dev）
+### 5.2 明确不做
 - 报表设计器、可视化 ER 建模/反向工程编辑器、云协作/团队空间、HTTP Tunnel/SOCKS 代理、Excel 导入导出、行级数据 merge 同步（当前为行数/主键指纹 + 替换同步）、数据库监控历史采样、可视化编辑触发器/存储过程。
 - Navicat 式跨请求事务（开始事务 / 提交 / 回滚）；当前数据编辑即时提交。
 - 协同编辑、云端账号体系。

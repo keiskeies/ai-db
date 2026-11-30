@@ -1719,6 +1719,12 @@ export const useApp = create<AppStore>((set, get) => ({
           // 连续审批之间会一路乱跳。settleApproval 只有动过槽位才带 approval 键。
           const stillPending = 'approval' in settled ? settled.approval : prev.approval;
           live.status = stillPending ? 'awaiting' : 'streaming';
+          if (event.timedOut && !stillPending) {
+            // 文档 C8 验 3：超时被自动拒绝要有明确文案与重试入口。找最近一条用户提问重发。
+            const lastUser = [...prev.agentMessages].reverse().find((m) => m.role === 'user');
+            const retryText = lastUser && typeof lastUser.content === 'string' ? lastUser.content : '';
+            get().notify('error', tr("审批已超时自动拒绝"), tr("5 分钟未确认，本回合已停止；可重试同一条提问。"), retryText ? { label: tr("重试"), onClick: () => void get().sendAgent(retryText) } : undefined);
+          }
           return { live, ...settled };
         }
         case 'clarification_required': {

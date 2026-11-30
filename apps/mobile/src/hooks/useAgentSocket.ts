@@ -189,7 +189,15 @@ export function useAgentSocket(client: BridgeClient, options: AgentSocketOptions
             sql: event.call.sql,
           }]);
     } else if (event.type === 'approval_resolved') {
-      setApprovalQueue((queue) => queue.filter((item) => item.approvalId !== event.approvalId));
+      let wasQueued = false;
+      setApprovalQueue((queue) => {
+        wasQueued = queue.some((item) => item.approvalId === event.approvalId);
+        return queue.filter((item) => item.approvalId !== event.approvalId);
+      });
+      // 文档 C8 验 3：审批 5 分钟无人确认被自动拒绝。用户没有点过任何按钮，
+      // 服务端发来的 timedOut=true（区别于此前的明确 deny），移动端要给出与桌面
+      // 一致的口径：已自动拒绝 + 重试同一条提问。
+      if (event.timedOut && wasQueued) notify('审批已超时自动拒绝', '5 分钟未确认，本回合已停止；可重试同一条提问。');
     } else if (['done', 'aborted', 'error'].includes(event.type)) {
       clearTurnApprovals(turn);
     }

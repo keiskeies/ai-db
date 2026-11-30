@@ -209,6 +209,38 @@ test('resolveApproval 透传 planId，运行时按计划结算', async () => {
   }
 });
 
+test('waitApproval 到期无人确认：自动拒绝并带 timedOut=true（C8 验 3）', async () => {
+  const host = makeHost();
+  const session = gateway.store.createSession({ title: '超时审批', connectionId: undefined, permissionMode: 'ask' });
+  // beginTurn 的 deadline 定时器只在 claim.status === 'running' 时真正 abort；
+  // 这里用 status='done' 让 deadlineTimer 提前返回（不 abort turn.signal），
+  // 而 waitApproval 的 remaining=max(0, 已过去的 deadline - now)=0 → 下一轮宏任务触发
+  // settle(true)，无人确认即自动拒绝并标记 timedOut —— 与用户在 5 分钟内没点按钮等价。
+  const claim = {
+    id: 'claim-timeout', ownerId: 'owner-test', status: 'done' as const,
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+    deadlineAt: new Date(Date.now() - 1).toISOString(),
+  };
+  const turn = (host as any).beginTurn(session.id, claim) as { id: string; controller: AbortController; finish: () => void };
+  try {
+    const payload = {
+      id: 'approval-timeout',
+      call: { id: 'call-timeout', name: 'run_sql', args: { sql: 'SELECT 1', connectionId: undefined } },
+      risk: 'read' as const,
+      summary: '超时审批',
+      sql: 'SELECT 1',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const decision = (host as any).waitApproval(payload, session.id, turn) as Promise<any>;
+    // 什么都不点，等 0ms 定时器触发
+    const resolved = await decision;
+    assert.deepEqual(resolved, { decision: 'deny', scope: 'once', timedOut: true }, '到期必须自动拒绝且标记 timedOut');
+    assert.equal((host as any).approvals.has(payload.id), false, '结算后槽位要清掉');
+  } finally {
+    turn.finish();
+  }
+});
+
 test('SSE 迟到 close 只取消本请求捕获的代次，不中止同会话替代回合', async (t) => {
   const host = gateway.host;
   const session = gateway.store.createSession({ title: 'SSE 迟到关闭' });

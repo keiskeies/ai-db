@@ -963,17 +963,18 @@ export class AgentHost {
 
   private waitApproval(payload: ApprovalPayload, sessionId: string, turn: ActiveTurn): Promise<ApprovalDecision> {
     return new Promise((resolve) => {
+      const settle = (timedOut: boolean) => {
+        cleanup();
+        resolve({ decision: 'deny', scope: 'once', ...(timedOut ? { timedOut: true } : {}) });
+      };
       const cleanup = () => {
         clearTimeout(timer);
         turn.signal.removeEventListener('abort', onAbort);
         this.approvals.delete(payload.id);
       };
-      const onAbort = () => {
-        cleanup();
-        resolve({ decision: 'deny', scope: 'once' });
-      };
+      const onAbort = () => settle(false);
       const remaining = turn.claim?.deadlineAt ? Math.max(0, new Date(turn.claim.deadlineAt).getTime() - Date.now()) : 5 * 60 * 1000;
-      const timer = setTimeout(onAbort, Math.min(5 * 60 * 1000, remaining));
+      const timer = setTimeout(() => settle(true), Math.min(5 * 60 * 1000, remaining));
       turn.signal.addEventListener('abort', onAbort, { once: true });
       this.approvals.set(payload.id, { resolve, timer, sessionId, turnId: turn.id, payload, startedAt: Date.now(), onAbort: cleanup });
       if (turn.signal.aborted) onAbort();

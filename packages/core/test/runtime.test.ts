@@ -97,6 +97,30 @@ test('runtime honors approval denial without executing', async () => {
   assert.ok(events.some((e) => e.type === 'tool_result' && e.result.error?.code === 'APPROVAL_DENIED'));
 });
 
+test('runtime propagates timedOut on approval_resolved (C8 验 3)', async () => {
+  // 审批等待超时（5 分钟无人确认）由 gateway waitApproval 自动拒绝，decision 带 timedOut=true；
+  // runtime 必须在 approval_resolved 事件里原样透传，桌面/移动端才能显示「已自动拒绝」。
+  const provider = new ScriptedProvider([
+    [{ type: 'tool_call', call: writeCall() }, { type: 'done', stopReason: 'tool_use' }],
+    [{ type: 'text', text: 'skipped by timeout' }, { type: 'done', stopReason: 'end_turn' }],
+  ]);
+  const events: AgentEvent[] = [];
+  const runtime = new AgentRuntime({
+    provider,
+    buildSystem: () => 'system',
+    executeTool: async () => { throw new Error('should not execute'); },
+    requestApproval: async () => ({ decision: 'deny', scope: 'once', timedOut: true }),
+    emit: (event) => events.push(event),
+    generateId: () => `id_${Math.random().toString(36).slice(2, 8)}`,
+  });
+  const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  assert.equal(outcome.status, 'done');
+  const resolved = events.find((e) => e.type === 'approval_resolved') as { decision: string; timedOut?: boolean } | undefined;
+  assert.ok(resolved, '必须发出 approval_resolved');
+  assert.equal(resolved.decision, 'deny');
+  assert.equal(resolved.timedOut, true, '超时拒绝必须带 timedOut=true');
+});
+
 test('readonly connections deny writes and never ask for approval', async () => {
   const provider = new ScriptedProvider([
     [{ type: 'tool_call', call: writeCall() }, { type: 'done', stopReason: 'tool_use' }],
