@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import * as Linking from 'expo-linking';
 import { ActivityIndicator, KeyboardAvoidingView, Platform, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
@@ -40,6 +41,7 @@ import { ConnectionsSheet } from './src/components/sheets/ConnectionsSheet';
 import { TablesSheet } from './src/components/sheets/TablesSheet';
 import { ApprovalSheet } from './src/components/sheets/ApprovalSheet';
 import { ClarificationSheet } from './src/components/sheets/ClarificationSheet';
+import { deepLinkTarget } from './src/deeplink';
 
 import { useThemeLocale } from './src/hooks/useThemeLocale';
 import { useBridgeConfig } from './src/hooks/useBridgeConfig';
@@ -117,6 +119,32 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
   const [toolSql, setToolSql] = useState<string | undefined>(undefined);
 
   const busy = live?.status === 'streaming' || live?.status === 'awaiting';
+
+  // C8 L810：aidb://approval 深链——通知点击直达审批上下文，不需要重新找会话。
+  // 审批卡是全局弹层（approval 非空即弹出），因此深链接收后只需回到聊天 tab 并收起子页。
+  useEffect(() => {
+    const apply = (raw: string | null) => {
+      if (!raw) return;
+      let hostname: string | null | undefined;
+      let path: string | null | undefined;
+      try {
+        const parsed = Linking.parse(raw);
+        hostname = parsed.hostname;
+        path = parsed.path;
+      } catch {
+        return;
+      }
+      const target = deepLinkTarget(hostname, path);
+      if (target === 'pair') return; // PairScreen 自带配对深链处理
+      if (target !== 'approval') return;
+      setTab('chat');
+      setChatPage(null);
+    };
+    void Linking.getInitialURL().then(apply);
+    const subscription = Linking.addEventListener('url', (event) => apply(event.url));
+    return () => subscription.remove();
+  }, []);
+
 
   // 口径澄清（docs/28 C2）：待答的那张卡由底部弹层提出来问。审批优先——审批拦的是「要不要执行」，
   // 两层弹层叠在一起会分不清先答哪个。「收起」只针对这一张卡，卡还留在对话流里能重新叫起。
@@ -401,6 +429,7 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
           setTab(next);
         }}
         busy={busy}
+        pendingApprovals={approvalQueue.length}
         bottom={insets.bottom}
       />
 

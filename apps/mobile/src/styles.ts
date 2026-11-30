@@ -299,6 +299,13 @@ const makeStyles = () => StyleSheet.create({
   bottomTab: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2, paddingBottom: 2 },
   bottomLabel: { color: colors.muted, fontSize: 9 },
   busyDot: { position: 'absolute', right: -3, top: -1, width: 5, height: 5, borderRadius: 3, backgroundColor: colors.agent },
+  // C8 待审批徽标：任何 tab 下都看得见——推送被拒绝时应用内仍有清晰入口
+  pendingBadge: {
+    position: 'absolute', right: -7, top: -5, minWidth: 14, height: 14, borderRadius: 7,
+    backgroundColor: colors.danger, justifyContent: 'center', alignItems: 'center',
+    paddingHorizontal: 3, borderWidth: 1, borderColor: colors.panel,
+  },
+  pendingBadgeText: { color: '#fff', fontSize: 8, fontWeight: '700', lineHeight: 10 },
 
   modalBackdrop: { flex: 1, backgroundColor: colors.overlay, justifyContent: 'flex-end' },
   sheet: { backgroundColor: colors.panel, borderTopLeftRadius: 16, borderTopRightRadius: 16, borderWidth: 1, borderColor: colors.borderStrong, padding: 14 },

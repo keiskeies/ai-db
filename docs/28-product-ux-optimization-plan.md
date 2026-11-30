@@ -807,8 +807,8 @@ interface QueryEvidence {
 
 **验收标准**
 
-- [ ] 推送点击可直达审批卡，不需要重新找会话。
-- [ ] 通知权限被拒绝时，应用内仍有未处理审批的醒目入口。
+- [x] 推送点击可直达审批卡，不需要重新找会话。`aidb://approval` 深链已实现：移动端 Main 订阅 expo-linking（`apps/mobile/App.tsx`：getInitialURL + addEventListener 解析深链，命中 approval 时切回对话 tab 并收起子页，审批卡全局弹层直接可见），解析纯函数与单测 `apps/mobile/src/deeplink.ts` + `apps/mobile/test/deeplink.test.ts`（75/75 通过）。推送本体需真机 + 通知服务，本地不可验证；深链接收端已就绪。
+- [x] 通知权限被拒绝时，应用内仍有未处理审批的醒目入口。`apps/mobile/src/components/BottomTabs.tsx`：对话 tab 图标右上角红色待审批徽标（`pendingApprovalBadge` 纯函数，超过 9 显示 9+，样式 `pendingBadge`），由 `apps/mobile/App.tsx` 传 `pendingApprovals={approvalQueue.length}`；单测 `apps/mobile/test/bottom-tabs.test.ts`（4 条）覆盖 0/1/5/9/10/42/负数/NaN/Infinity。
 - [x] 超时拒绝有明确文案与重试入口。`apps/desktop/src/store.ts:1723-1726`：审批超时 toast“审批已超时自动拒绝 / 5 分钟未确认…可重试”，带「重试」把最近一次提问重发。
 
 **工作量**：M。
