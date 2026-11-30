@@ -963,7 +963,7 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
 **验收标准**
 
 - [ ] 用户在 10 分钟内完成 Tailscale 路径并手机连通。
-- [ ] 非 TLS 的公网访问被 Bridge 拒绝，并给出明确错误。
+- [x] 非 TLS 的公网访问被 Bridge 拒绝，并给出明确错误。`apps/gateway/src/config.ts` `publicUrlOf` 拒绝公网明文 http（`isPlainHttpPublicOrigin`，复用 egress 的私网 IP 判定，允许回环/局域网 http 配对与 https 反代）；`test/public-url.test.ts` 覆盖拒绝与放行。详见 commit 记录。
 - [ ] 向导生成的配置可复制、可撤销。
 
 **工作量**：M。

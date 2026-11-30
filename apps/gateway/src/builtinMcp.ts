@@ -12,7 +12,8 @@ import {
   type ToolResult,
 } from '@aidb/core';
 import type { McpTool } from './mcp';
-import { EgressError, isBlockedIp, resolveOutboundUrl, safeFetch } from './egress';
+import { EgressError, resolveOutboundUrl, safeFetch } from './egress';
+import { isBlockedIp } from './netip';
 import { killTree } from './processTree';
 import type { Store } from './store';
 import { runSearch } from './search';

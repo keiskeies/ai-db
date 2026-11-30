@@ -16,6 +16,8 @@ import {
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { isIP } from 'node:net';
+import { isBlockedIp } from './netip';
 import { homedir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -268,6 +270,29 @@ function loadSecret(home: string, production: boolean, allowLocalKey: boolean): 
   return secret;
 }
 
+/**
+ * 判断一个 http origin 是否落在公网地址（D5 L966）：回环 / 局域网 / 链路本地等
+ * 私网地址允许 http 配对，公网地址明文 http 被拒绝。调用方已先做 URL 合法性校验。
+ */
+export function isPlainHttpPublicOrigin(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (isIP(host)) return isBlockedIp(host) === false;
+  // 本地 / 内网常见后缀不算公网；其余按公网域名处理（配置阶段不做 DNS）。
+  return !(
+    host === 'localhost'
+    || host.endsWith('.localhost') || host.endsWith('.local')
+    || host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.home')
+  );
+}
+
 function publicUrlOf(value?: string): string | undefined {
   const raw = value?.trim();
   if (!raw) return undefined;
@@ -281,6 +306,11 @@ function publicUrlOf(value?: string): string | undefined {
     throw new Error(`AIDB_PUBLIC_URL 只支持 http/https：${raw}`);
   }
   if (url.username || url.password || url.search || url.hash) throw new Error('AIDB_PUBLIC_URL 不能携带凭据、查询或片段');
+  if (isPlainHttpPublicOrigin(raw)) {
+    throw new Error(
+      `AIDB_PUBLIC_URL 使用 http 直连公网主机不安全：请配置 HTTPS 反代（Tailscale / Cloudflare Tunnel / nginx）或使用局域网地址（${raw}）`,
+    );
+  }
   return url.origin;
 }
 

@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { isAlwaysBlockedIp, isBlockedIp } from '../src/netip';
 import {
-  isAlwaysBlockedIp,
-  isBlockedIp,
   resolveOutboundUrl,
   safeFetch,
   type DnsLookup,
