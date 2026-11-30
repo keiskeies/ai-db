@@ -1,0 +1,151 @@
+name: Sync package manager manifests
+
+# D2 包管理器与便携版：v* tag 发布后，把 Homebrew Cask / winget / Scoop 清单
+# 与本次 release 的资产（URL + SHA256）同步到 packaging/ 分支并开 PR。
+# 清单由 scripts/sync-package-managers.mjs 从 GitHub Release 的 SHA256SUMS-* 生成，
+# 只写「真实发布的资产」，绝不产出下载 404 的清单。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag whose assets should sync manifests.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync package manager manifests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Resolve release tag
+        id: source
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            v*) ;;
+            *) echo "::error::release tag must start with v"; exit 1 ;;
+          esac
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download desktop installers and checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: aidb-windows
+          path: dist-pm-windows
+          merge-multiple: true
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: aidb-macos
+          path: dist-pm-macos
+          merge-multiple: true
+
+      - name: Generate package manager manifests
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          windows_sums=(dist-pm-windows/SHA256SUMS-windows)
+          macos_sums=(dist-pm-macos/SHA256SUMS-macos)
+          if [ ${#windows_sums[@]} -ne 1 ] || [ ${#macos_sums[@]} -ne 1 ]; then
+            echo "::error::expected SHA256SUMS-windows and SHA256SUMS-macos artifacts"
+            exit 1
+          fi
+          # 校验下载到的资产哈希与 checksum 一致再写清单。
+          (cd dist-pm-windows && sha256sum --strict -c SHA256SUMS-windows)
+          (cd dist-pm-macos && sha256sum --strict -c SHA256SUMS-macos)
+          mkdir -p dist-pm
+          cp dist-pm-windows/* dist-pm/
+          cp dist-pm-macos/* dist-pm/
+          # 先在当前 main 工作树生成，验证清单与生成器本身都可用。
+          node scripts/sync-package-managers.mjs \
+            --tag "$RELEASE_TAG" --dist dist-pm \
+            --owner keiskeies --repo ai-db --out .pm-check --check
+
+      - name: Fetch and reset packaging branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin packaging:packaging 2>/dev/null || git checkout -b packaging
+          git checkout packaging 2>/dev/null || git checkout -b packaging
+
+      - name: Re-download checksums on packaging branch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: aidb-windows
+          path: dist-pm-windows
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: aidb-macos
+          path: dist-pm-macos
+          merge-multiple: true
+
+      - name: Regenerate manifests on packaging branch
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-pm
+          cp dist-pm-windows/* dist-pm/
+          cp dist-pm-macos/* dist-pm/
+          # packaging 分支只维护 packaging/ 目录与生成器；脚本不存在时先把
+          # 生成器与单测带过去，保证该分支自洽、可重放。
+          if [ ! -f scripts/sync-package-managers.mjs ]; then
+            mkdir -p scripts
+            git show main:scripts/sync-package-managers.mjs > scripts/sync-package-managers.mjs
+            git show main:scripts/sync-package-managers.test.mjs > scripts/sync-package-managers.test.mjs
+          fi
+          node scripts/sync-package-managers.mjs \
+            --tag "$RELEASE_TAG" --dist dist-pm \
+            --owner keiskeies --repo ai-db --out packaging --check
+          git add packaging scripts/sync-package-managers.mjs scripts/sync-package-managers.test.mjs
+          if git diff --cached --quiet; then
+            echo "MANIFESTS_CHANGED=false" >> "$GITHUB_ENV"
+            echo "No package-manager manifest change for $RELEASE_TAG"
+          else
+            echo "MANIFESTS_CHANGED=true" >> "$GITHUB_ENV"
+            git -c user.name="AiDB Release Bot" -c user.email="release@aidb.top" \
+              commit -m "chore(manifests): sync package manager manifests for ${RELEASE_TAG}"
+          fi
+
+      - name: Push and open pull request
+        if: env.MANIFESTS_CHANGED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git push origin packaging:packaging
+          # 已存在的同步 PR 直接复用，不重复开。
+          if gh pr list --repo keiskeies/ai-db --head packaging --state open --json number --jq '. | length' | grep -q '^0$' 2>/dev/null; then
+            gh pr create --repo keiskeies/ai-db \
+              --base main --head packaging \
+              --title "chore(manifests): sync package manager manifests for $RELEASE_TAG" \
+              --body "Automated by the package-managers workflow: refresh Homebrew Cask / winget / Scoop manifests to match the $RELEASE_TAG release assets and SHA-256 checksums."
+          fi
+          echo "Manifest sync PR opened for $RELEASE_TAG"

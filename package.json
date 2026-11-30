@@ -20,7 +20,7 @@
     "seed": "node --import tsx scripts/seed-demo.ts",
     "seed:business": "node --import tsx scripts/seed-business.ts",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "test": "npm --workspace @aidb-studio/cli run test && npm --workspace @aidb/core run test && npm --workspace @aidb/client run test && npm --workspace @aidb/gateway run test && npm --workspace @aidb/desktop run test && npm --workspace @aidb/mobile run test && npm --workspace @aidb-studio/aidb-studio run test && node --test \"apps/desktop/electron/*.test.cjs\"",
+    "test": "npm --workspace @aidb-studio/cli run test && npm --workspace @aidb/core run test && npm --workspace @aidb/client run test && npm --workspace @aidb/gateway run test && npm --workspace @aidb/desktop run test && npm --workspace @aidb/mobile run test && npm --workspace @aidb-studio/aidb-studio run test && node --test \"apps/desktop/electron/*.test.cjs\" && npm run test:package-managers",
     "test:workflows": "node --test scripts/workflows.test.mjs",
     "build:core": "npm --workspace @aidb/core run build",
     "build": "npm run build:core && npm --workspace apps/gateway run build && npm --workspace apps/desktop run build && npm run build:mobile",
@@ -39,7 +39,9 @@
     "sbom": "node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && cyclonedx-npm --package-lock-only --output-reproducible --spec-version 1.6 --output-file dist/sbom.cdx.json --validate",
     "i18n:extract": "node scripts/i18n/extract.mjs",
     "i18n:translate": "node scripts/i18n/translate.mjs --all",
-    "verify:i18n": "node scripts/i18n/extract.mjs && node scripts/i18n/scan-unwrapped.mjs --strict"
+    "verify:i18n": "node scripts/i18n/extract.mjs && node scripts/i18n/scan-unwrapped.mjs --strict",
+    "sync:package-managers": "node scripts/sync-package-managers.mjs",
+    "test:package-managers": "node --test scripts/sync-package-managers.test.mjs"
   },
   "devDependencies": {
     "@cyclonedx/cyclonedx-npm": "7.0.1",

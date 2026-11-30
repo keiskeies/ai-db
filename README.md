@@ -629,6 +629,37 @@ Releases are published per operating system and architecture — six desktop com
 
 **macOS updates are manual** for unsigned builds: Settings → About → 版本更新, then download the new `.dmg` and re-open it; there is no in-place auto-update.
 
+### Portable builds
+
+Windows ships a **portable zip** (`AiDB-Studio-<version>-x64-portable.zip`) with the same NSIS installer content. Unzip to any folder and run `AiDB Studio.exe` — no administrator rights, no registry entries, and it never touches the Program Files install. User data still lives in `%APPDATA%\AiDB Studio`, so the uninstallable folder can be deleted freely without losing connections. For a fully self-contained run on a locked-down machine, extract it to a writable path and keep the whole folder together; there is no separate `data` directory inside because desktop apps keep their home in the user profile, unlike the CLI portable already described elsewhere. The Linux AppImage is similarly portable (needs FUSE 2, else run with `--appimage-extract-and-run`), and deb/rpm install through the distro's package manager.
+
+### Package managers
+
+Package-manager manifests are regenerated automatically on every release by the `package-managers` CI workflow from the published checksums, so the version and SHA-256 always match the latest GitHub Release. The manifests live in the `packaging/` branch and feed the official channels; until the corresponding PR is accepted upstream, use them directly:
+
+| Channel | Install | Upgrade | Uninstall | Notes |
+|---|---|---|---|---|
+| macOS | `brew install --cask aidb-studio` | `brew upgrade --cask aidb-studio` | `brew uninstall --cask aidb-studio` | Cask always fetches the latest release; no in-app auto-update on macOS (unsigned builds are manual, see above) |
+| Windows | `winget install keiskeies.AiDBStudio` | `winget upgrade keiskeies.AiDBStudio` | `winget uninstall keiskeies.AiDBStudio` | winget manifests are community-submitted; the CI bot updates `packaging/winget/` but publishing to the winget-pkgs profile is a separate manual step |
+| Windows | `scoop install aidb-studio` | `scoop update aidb-studio` | `scoop uninstall aidb-studio` | Scoop is per-user; data persists in its own app data folder |
+| Linux | `sudo apt install ./AiDB-Studio-<version>-amd64.deb` or `sudo dnf install ./AiDB-Studio-<version>-x86_64.rpm` | reinstall the newer package (dpkg/rpm handle it) | `sudo apt remove aidb-studio` / `sudo dnf remove aidb-studio` | deb/rpm are built in CI; AppImage needs no install |
+
+Each channel's upgrade policy is the install form's default, not AiDB's own updater: NSIS and AppImage use electron-updater, package-manager installs follow the manager, and macOS is manual. The release workflow writes `SHA256SUMS-<platform>` next to every installer; verify before install with the `Get-FileHash` / `shasum -a 256 -c` / `sha256sum -c` commands above.
+
+### Common install errors
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| macOS "…is damaged and can't be opened" | Gatekeeper quarantine on an unsigned build | right-click → Open → Open, or System Settings → Privacy & Security → Open Anyway; do **not** run `spctl --master-disable` |
+| macOS "The application cannot be opened" on first run | same quarantine, older macOS wording | open from System Settings → Privacy & Security, then "Open Anyway" |
+| Windows SmartScreen "Windows protected your PC" | unsigned installer | More info → Run anyway |
+| Windows install "A file is missing" / 0x8007xxxx | download interrupted | re-download and `Get-FileHash` the file against `SHA256SUMS-windows`; check the exact file name |
+| AppImage "cannot find 'libfuse.so.2'" | FUSE 2 missing | `sudo apt install libfuse2` (Debian/Ubuntu) or run `--appimage-extract-and-run` |
+| deb install "dependency is not satisfiable: libgtk-3-0" | minimal container missing GUI deps | install the distro's GNOME/GTK3 runtime; a graphical session and WSLg for WSL2 are required |
+| rpm install "wrong architecture" | downloaded the ARM64 `.rpm` on x86_64 | download the `x86_64` (note: x64 shows as `amd64`/`x86_64`), arm64 as `aarch64` |
+| `winget`/`scoop`/`brew` report an old version | the channel manifest not yet updated for the newest release | re-run the sync workflow on the release tag, or install the direct installer and verify its checksum |
+| macOS reports a newer version already installed after `brew upgrade` | Homebrew cask compares the bundled version | brew updates the cask to the latest release manifest; if it still lags, open Settings → About → 版本更新 |
+
 ## Release notes
 
 每个版本的用户可见变化按「用户能感知的变化」组织在 [docs/CHANGELOG.md](./docs/CHANGELOG.md)，不是 commit 罗列：例如「现在 Agent 能帮你新建连接并探测引擎」「单手即可核对安装包校验和」。发布流水线会把对应版本的小节自动注入 GitHub Release Notes，缺该小节时发版直接失败。
