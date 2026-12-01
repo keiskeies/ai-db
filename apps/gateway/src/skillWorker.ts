@@ -9,10 +9,13 @@ import {
   getModelProfile,
   getTool,
   maxOutputTokensOf,
-  midContextTokenBudget,
+  contextLinesOf,
+  formatPlanForPrompt,
+  promptTokensOf,
   modelResultCharBudget,
   providerTools,
   type AgentEvent,
+  type AgentPlanItem,
   type AgentRunInput,
   type ProviderTool,
   type SkillRunFile,
@@ -356,22 +359,39 @@ Rules:
 ${manifest.guide ? `\n## AiDB adapter guide (takes precedence for tool sequencing)\n${manifest.guide}\n` : ''}
 ## SKILL.md
 ${(skill.body ?? '').slice(0, 20000)}`;
+    const workerToolList = workerTools(mcpServers.length > 0);
+    // 提示词（SKILL.md 正文 + 少量工具 schema）实测占用：技能正文能到 20k 字符，
+    // 按固定余量算预算会把它当成空气，长技能跑到后半程直接被服务商截断。
+    /** 带当前计划的提示词（docs/32 C2）：计划渲染在末尾，压缩折叠不掉它。 */
+    const systemFor = (plan?: AgentPlanItem[]): string => {
+      const block = formatPlanForPrompt(plan);
+      return block ? [system, block].join('\n\n') : system;
+    };
+    const workerPromptTokens = promptTokensOf(system, workerToolList);
+    const workerLines = (measured?: number) => contextLinesOf({
+      contextWindow: profile?.contextWindow,
+      maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
+      percent: settings.agent.compactionThreshold,
+      promptTokens: measured && measured > 0 ? measured : workerPromptTokens,
+    });
     const runtime = new AgentRuntime({
       provider,
       maxSteps: Math.min(120, Math.max(60, (settings.agent.maxSteps || 20) * 2)),
       temperature: settings.agent.temperature,
       maxTokens: maxOutputTokensOf(settings.agent, profile),
-      resultCharBudget: (usedTokens) =>
+      resultCharBudget: (pressure) =>
         modelResultCharBudget({
           contextWindow: profile?.contextWindow,
           maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
-          usedTokens,
+          usedTokens: pressure.usedTokens,
+          promptTokens: pressure.promptTokens,
         }),
-      contextTokenBudget: midContextTokenBudget(profile?.contextWindow, maxOutputTokensOf(settings.agent, profile)),
+      contextTokenBudget: (pressure) => workerLines(pressure.promptTokens).trigger,
+      contextTokenTarget: (pressure) => workerLines(pressure.promptTokens).target,
       generateId: () => randomUUID(),
-      tools: workerTools(mcpServers.length > 0),
+      tools: workerToolList,
       getTool: (name) => name === 'skill_ask' ? SKILL_ASK_TOOL : WORKER_TOOL_NAMES.includes(name) || (mcpServers.length > 0 && (name === 'mcp_list_tools' || name === 'mcp_call')) ? getTool(name) : undefined,
-      buildSystem: () => system,
+      buildSystem: (run) => systemFor(run.context.plan),
       requestApproval: async () => ({ decision: 'allow', scope: 'once' }),
       emit: (event) => this.emit(state, event),
       executeTool: async (call, signal) => {

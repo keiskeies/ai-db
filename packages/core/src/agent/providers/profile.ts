@@ -11,9 +11,20 @@ export const DEFAULT_REASONING_TIERS: ModelReasoningTier[] = [
   { level: 'high', value: 'high' },
 ];
 
-/** 上下文窗口扣除输出与系统提示词后，留给历史消息的估算余量。 */
+/**
+ * 上下文窗口扣除输出与系统提示词后，留给历史消息的估算余量。
+ *
+ * 这里的值是**兜底**：能实测到 system + 工具 schema 的真实 token 时（见 `promptTokensOf`），
+ * 一律用实测值。固定 8000 在窄库上够用，在几十张表展开列 + 能力目录 + 30 多个工具 schema
+ * 的宽库上会被吃穿，于是历史预算被高估、压缩自认达标而请求仍顶穿窗口。
+ */
 const PROMPT_RESERVE_TOKENS = 8000;
 const MIN_HISTORY_TOKENS = 4000;
+
+/** 实测占用只在「是个正数」时才顶掉兜底值；undefined / 0 / NaN 一律退回固定余量。 */
+function promptReserveOf(measured: number | undefined): number {
+  return Number.isFinite(measured) && (measured as number) > 0 ? Math.floor(measured as number) : PROMPT_RESERVE_TOKENS;
+}
 
 /**
  * 没填模型档案时的默认档位。这两个数**同时是**设置页输入框的占位文案与预填值
@@ -104,29 +115,84 @@ export function contextWindowOf(profile: ModelProfile | undefined): number {
   return value && value > 0 ? Math.floor(value) : DEFAULT_CONTEXT_WINDOW;
 }
 
-/** 历史压缩触发线：占上下文窗口的百分比。 */
-const COMPACTION_PERCENT_DEFAULT = 70;
+/**
+ * 压缩阈值的默认百分比，也是设置页那个输入框的预填值。导出去给界面当默认值用，
+ * 界面与预算计算共用同一个数。
+ */
+export const DEFAULT_COMPACTION_PERCENT = 70;
 
 /**
- * 历史消息的 token 预算。
- *
- * 「压缩阈值」按「占上下文窗口的百分比」解释（compactionThreshold 存 0-100，默认 70）：
- * 历史最多能占到窗口的多少，超过就压缩。随窗口自动缩放——32K 模型压缩线约 22K，
- * 1M 模型约 734K，同一次设置跨模型有效，不再为每个模型手调一个写死的 token 数。
- *
- * 预算 = min(窗口×百分比, 窗口−输出−提示词余量)，兜底不小于 MIN_HISTORY_TOKENS。
- * 窗口没填时用 DEFAULT_CONTEXT_WINDOW，口径和声明了窗口完全一致。
+ * 触发线占「窗口 − 输出 − 提示词」的比例。1.0 = 阈值就是触发线：设置页写 80%、
+ * 200K 窗口，那么历史吃到约 160K 时动手，与用户在界面上读到的那句话字面一致。
  */
-export function historyTokenBudget(agent: AgentSettings, profile = getModelProfile(agent)): number {
-  const room = roomInWindow(profile, agent);
-  const percent = agent.compactionThreshold > 0 ? agent.compactionThreshold : COMPACTION_PERCENT_DEFAULT;
-  const byPercent = Math.floor((room + PROMPT_RESERVE_TOKENS) * (percent / 100));
-  return Math.max(MIN_HISTORY_TOKENS, Math.min(byPercent, Math.floor(room)));
+const TRIGGER_SHARE = 1.0;
+/**
+ * 目标线占触发线的比例，也就是**滞回**：压到触发线的 78% 才算完，而不是压到刚好低于
+ * 触发线。两边相等的实现（业界也有这么做的）会在下一轮立刻再次越线，压缩事件连成一片，
+ * 每次都要重新提交整个提示词，缓存全废。
+ */
+const TARGET_SHARE = 0.78;
+/** 触发线的地板：小窗口上也要留出「压得动一轮」的空间，见 contextBudgetCore 的注释。 */
+const MIN_TRIGGER_TOKENS = MIN_HISTORY_TOKENS * 2;
+
+/** 生效的压缩阈值百分比：没填或填了非正数按默认档。 */
+export function compactionPercentOf(agent: AgentSettings): number {
+  const percent = agent.compactionThreshold;
+  return Number.isFinite(percent) && percent > 0 ? Math.min(100, percent) : DEFAULT_COMPACTION_PERCENT;
 }
 
-/** 窗口扣掉输出与系统提示词后的余量。窗口没填 = 默认档位，所以永远有值。 */
-function roomInWindow(profile: ModelProfile | undefined, agent: AgentSettings): number {
-  return contextWindowOf(profile) - maxOutputTokensOf(agent, profile) - PROMPT_RESERVE_TOKENS;
+/**
+ * 两条压缩线唯一的计算处。
+ *
+ * `trigger` 是**触发线**：当前上下文（提示词 + 历史）超过它就动手压缩，中途压缩与
+ * 跨轮压缩共用这一条。`target` 是**目标线**：压完之后历史要落在这条线以下，
+ * 于是 `historyTokenBudget < midContextTokenBudget` 是结构保证，不是巧合。
+ *
+ * 以前两条线各算各的——跨轮按百分比、中途写死 0.9——阈值调到 86%（200K 窗口）时
+ * 目标线反超触发线，压缩自己追不上自己，每轮都压但每轮都还超。
+ *
+ * 地板 `MIN_TRIGGER_TOKENS` 是给极小窗口的：窗口扣完输出与提示词只剩几千时，
+ * 按百分比算出的触发线会低于历史地板（4000），历史永远「已达标」而中途永远「已超载」。
+ * 这种窗口本来跑不动长回合，这里的取值只保证两条线不打架、且压缩仍会动手。
+ */
+export function contextLinesOf(options: {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  percent?: number;
+  promptTokens?: number;
+}): { room: number; percent: number; trigger: number; target: number } {
+  const window = contextWindowOf(options);
+  const output = options.maxOutputTokens && options.maxOutputTokens > 0 ? Math.floor(options.maxOutputTokens) : DEFAULT_MAX_OUTPUT_TOKENS;
+  const room = Math.max(0, window - output - promptReserveOf(options.promptTokens));
+  const percent = Number.isFinite(options.percent) && (options.percent as number) > 0
+    ? Math.min(100, options.percent as number)
+    : DEFAULT_COMPACTION_PERCENT;
+  const trigger = Math.max(MIN_TRIGGER_TOKENS, Math.floor(room * TRIGGER_SHARE * (percent / 100)));
+  const target = Math.min(
+    Math.max(MIN_HISTORY_TOKENS, Math.floor(trigger * TARGET_SHARE)),
+    Math.max(MIN_HISTORY_TOKENS, trigger - MIN_HISTORY_TOKENS),
+  );
+  return { room, percent, trigger, target };
+}
+
+/**
+ * 历史消息的 token 预算 = 目标线。
+ *
+ * 「压缩阈值」按「占上下文窗口的百分比」解释（compactionThreshold 存 0-100，默认 70）：
+ * 随窗口自动缩放——32K 模型约 8K，1M 模型约 566K，同一次设置跨模型有效，
+ * 不再为每个模型手调一个写死的 token 数。窗口没填时用 DEFAULT_CONTEXT_WINDOW，
+ * 口径和声明了窗口完全一致。
+ *
+ * `promptTokens` 传实测的 system + 工具 schema 占用（`promptTokensOf`），窗口才不会
+ * 被高估；不传则退回固定余量。
+ */
+export function historyTokenBudget(agent: AgentSettings, profile = getModelProfile(agent), promptTokens?: number): number {
+  return contextLinesOf({
+    contextWindow: contextWindowOf(profile),
+    maxOutputTokens: maxOutputTokensOf(agent, profile),
+    percent: compactionPercentOf(agent),
+    promptTokens,
+  }).target;
 }
 
 /**
@@ -145,9 +211,8 @@ const MIN_SCHEMA_TOKENS = 1200;
  * 因为「不设限」在提示词侧等于「按旧的固定档办」，而固定档不认识 256K 这个默认值。
  * 与 historyTokenBudget / midContextTokenBudget 共用同一套余量常量，避免两处口径不一致。
  */
-export function schemaTokenBudget(options: { contextWindow?: number; maxOutputTokens?: number }): number {
-  const window = contextWindowOf(options);
-  const room = window - (options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS) - PROMPT_RESERVE_TOKENS;
+export function schemaTokenBudget(options: { contextWindow?: number; maxOutputTokens?: number; promptTokens?: number }): number {
+  const room = contextLinesOf(options).room;
   if (room <= 0) return MIN_SCHEMA_TOKENS;
   return Math.max(MIN_SCHEMA_TOKENS, Math.floor(room * SCHEMA_ROOM_SHARE));
 }
@@ -174,30 +239,27 @@ const CHARS_PER_TOKEN = 3;
  * 这也是「填了 256K 档案」和「什么都没填」必须得到同一个预算的原因，否则设置页上
  * 写着的数字就只是装饰。
  */
-export function modelResultCharBudget(options: { contextWindow?: number; usedTokens?: number; maxOutputTokens?: number }): number {
+export function modelResultCharBudget(options: { contextWindow?: number; usedTokens?: number; maxOutputTokens?: number; promptTokens?: number }): number {
   const window = contextWindowOf(options);
   const used = Number.isFinite(options.usedTokens) ? Math.max(0, options.usedTokens ?? 0) : 0;
-  const room = window - used - (options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS) - PROMPT_RESERVE_TOKENS;
-  if (room <= 0) return MIN_RESULT_CHARS;
-  return Math.min(MAX_RESULT_CHARS, Math.max(MIN_RESULT_CHARS, Math.floor(room * RESULT_SHARE * CHARS_PER_TOKEN)));
+  const room = contextLinesOf(options).room;
+  const left = room - used;
+  if (left <= 0) return MIN_RESULT_CHARS;
+  return Math.min(MAX_RESULT_CHARS, Math.max(MIN_RESULT_CHARS, Math.floor(left * RESULT_SHARE * CHARS_PER_TOKEN)));
 }
 
 /**
- * 长工具回合的中途总上下文 token 预算。窗口扣掉输出与提示词余量「之后」的剩余空间，
- * runtime 在 contextTokens 超过它时压缩最早的工具往返。
+ * 长工具回合的中途总上下文 token 预算 = **触发线**（`contextLinesOf().trigger`）。
+ * runtime 在「真实 tokensIn 与本地估算取较大者」超过它时压缩最早的工具往返。
  *
  * 窗口没填按 DEFAULT_CONTEXT_WINDOW 算，于是这一手**总是开着**。以前它把「没声明窗口」
  * 当成 0 = 关闭，而没声明恰恰是最常见的状态，于是长回合唯一的自保机制在最需要它的
  * 配置下失效，只能等服务商硬报 context 超限。
  *
- * 窗口的过载线取「窗口 − 输出 − 提示词余量」，比结果预算抓得更紧一点，给压缩留出
- * 执行余量——压缩本身也要占一点 token，不能在刚好顶满窗口时才动手。
+ * 比例来自 `compactionThreshold`（以前这里写死 0.9，与设置页无关），目标线由同一个
+ * 百分比推出并严格低于它，因此跨轮与中途两条路径不会互相追不上。
  */
-export function midContextTokenBudget(contextWindow: number | undefined, maxOutputTokens?: number): number {
-  const window = contextWindowOf({ contextWindow });
-  const output = maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-  const budget = window - output - PROMPT_RESERVE_TOKENS;
-  // 留 10% 剪辑余量（压缩前后的边界抖动），同时至少比 0 大
-  return Math.max(1, Math.floor(budget * 0.9));
+export function midContextTokenBudget(contextWindow: number | undefined, maxOutputTokens?: number, options?: { percent?: number; promptTokens?: number }): number {
+  return contextLinesOf({ contextWindow, maxOutputTokens, ...options }).trigger;
 }
 

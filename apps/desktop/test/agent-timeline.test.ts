@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { AgentMessageBlock } from '@aidb/core';
+import type { AgentCompactionStat, AgentMessageBlock } from '@aidb/core';
 import {
+  compactionDetail,
+  compactionLabel,
   groupTools,
   turnFromBlocks,
   turnFromLive,
@@ -192,4 +194,85 @@ test('连续工具折成一段，正文与思考各自独立且不参与折叠',
   // 折叠段的起始位置就是它在时间线上的位置：折起来是「就地收成一段」，不是搬到底下。
   // （tool_result 不占格，所以第二段正文在 index 4、它的工具卡在 index 5。）
   assert.deepEqual(groups.map((g) => (g.kind === 'tools' ? g.start : g.index)), [0, 1, 2, 4, 5]);
+});
+
+/**
+ * 压缩账的界面读数（docs/32 C10 / C9）。
+ *
+ * 文案本身按当前语言走 i18n，所以这里断言的是「哪几笔账出现在哪一行」与两种口径的差别，
+ * 而不是某一句中文的字面：数字丢了、还原层与中途混成一句、limitedBy 三种原因写成一格，
+ * 都是肉眼在界面上看不出来的错。
+ */
+
+const stat = (over: Partial<AgentCompactionStat> = {}): AgentCompactionStat => ({
+  layer: 'mid',
+  droppedMessages: 4,
+  groups: 2,
+  downgraded: 3,
+  freedTokens: 1234,
+  keptFrom: 0,
+  recovered: true,
+  trigger: 160000,
+  target: 125000,
+  ...over,
+});
+
+const compaction = (s: AgentCompactionStat): AgentMessageBlock => ({ type: 'compaction', compaction: s });
+
+test('压缩块自成时间线的一格，位置就是它发生的那一格', () => {
+  const view = turnFromBlocks([
+    thinking('先查结构', 1),
+    text('我先按 status 分组。', 1),
+    call('c1'),
+    result('c1'),
+    compaction(stat()),
+    text('再按渠道拆。', 2),
+  ]);
+  assert.deepEqual(kinds(view), ['thinking', 'text', 'tool', 'compaction', 'text'], '压缩账不能挪到回合末尾，也不能被折进工具段');
+  const entry = view.entries.find((item) => item.kind === 'compaction');
+  assert.equal((entry as { stat: AgentCompactionStat }).stat.groups, 2, '账目原样带过去，界面不重算');
+});
+
+test('live 回合的压缩格同样按事件顺序落位', () => {
+  const view = turnFromLive(
+    live({
+      tools: [{ callId: 'c1', tool: 'run_sql', args: {}, status: 'ok', result: okResult }],
+      timeline: [
+        { kind: 'text', text: '我先查一下', step: 1 },
+        { kind: 'tool', callId: 'c1' },
+        { kind: 'compaction', stat: stat({ layer: 'history' }) },
+      ],
+    }),
+  );
+  assert.deepEqual(kinds(view), ['text', 'tool', 'compaction']);
+});
+
+test('压缩读数分清「折了多少」与「还能不能拿回来」', () => {
+  const label = compactionLabel(stat());
+  assert.ok(label.includes('2'), '折叠段数要报出来：' + label);
+  assert.ok(label.includes('3'), '降级条数要报出来：' + label);
+  assert.notEqual(compactionLabel(stat({ recovered: true })), compactionLabel(stat({ recovered: false })), '可按指针取回 / 得重查，是两件事');
+  // 只裁正文没删整组时（groups=0、downgraded>0），别报成「什么都没压」。
+  const onlyDowngrade = compactionLabel(stat({ groups: 0, downgraded: 5 }));
+  assert.ok(onlyDowngrade.includes('5'));
+  // 条数窗口少掉的老消息没有组可报，只能按条数说。
+  const onlyWindow = compactionLabel(stat({ groups: 0, downgraded: 0, droppedMessages: 7, layer: 'history' }));
+  assert.ok(onlyWindow.includes('7'), '只剩条数可报时也要有数字：' + onlyWindow);
+  assert.notEqual(compactionLabel(stat({ layer: 'mid' })), compactionLabel(stat({ layer: 'history' })), '还原层与回合中途是两种口径，不能共用一句');
+});
+
+test('压缩详情报出两条线与腾出的量，并说明哪一手先起效', () => {
+  const lines = compactionDetail(stat({ layer: 'history', keptFrom: 6, limitedBy: 'count-cap' })).split('\n');
+  const body = lines.join('\n');
+  assert.ok(body.includes((160000).toLocaleString()), '触发线要写出来');
+  assert.ok(body.includes((125000).toLocaleString()), '目标线要写出来');
+  assert.ok(body.includes((1234).toLocaleString()), '腾出的 tokens 要写出来');
+  assert.equal(lines.length, 4, '口径 + 两条线 + 保留起点 + 起效原因');
+  assert.ok(lines[2].includes('7'), 'keptFrom=6 说的是「第 7 条起还在」（界面从 1 数起）');
+  const reasons = (['count-cap', 'target-tokens', 'all'] as const).map((limitedBy) =>
+    compactionDetail(stat({ layer: 'history', limitedBy })).split('\n').at(-1),
+  );
+  assert.equal(new Set(reasons).size, 3, '三种限制原因要能分开：调阈值没反应时答案在这一行');
+  // 中途压缩没有 keptFrom 可说（下标空间不同），那一行不该出现。
+  assert.equal(compactionDetail(stat({ layer: 'mid', keptFrom: 6 })).split('\n').length, 2);
 });

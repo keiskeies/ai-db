@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentRuntime } from '../src/agent/runtime';
-import type { AgentEvent, ApprovalPayload, LlmProvider, ProviderEvent, ProviderRequest, ToolCall, ToolResult } from '../src/agent/types';
+import type { AgentEvent, ApprovalPayload, ContextPressure, LlmProvider, ProviderEvent, ProviderRequest, ToolCall, ToolResult } from '../src/agent/types';
 
 class ScriptedProvider implements LlmProvider {
   id = 'scripted';
@@ -619,7 +619,7 @@ test('真正的调用失败仍然是 error，不能被停摆分支吞掉', async
 });
 
 /** 造一个跑一次 run_sql 就收尾的 runtime，返回喂给模型的那条 tool 消息。 */
-async function toolMessageForRows(rows: unknown[], budget: (used: number) => number) {
+async function toolMessageForRows(rows: unknown[], budget: (pressure: ContextPressure) => number) {
   const provider = new ScriptedProvider([
     [{ type: 'tool_call', call: { id: 'q1', name: 'run_sql', args: { connectionId: 'c1', sql: 'SELECT * FROM t' } } }, { type: 'usage', tokensIn: 100, tokensOut: 5 }, { type: 'done', stopReason: 'tool_use' }],
     [{ type: 'text', text: 'done' }, { type: 'done', stopReason: 'end_turn' }],
@@ -730,7 +730,7 @@ test('maxSteps=0 表示无步数上限：跑完脚本里所有工具调用，不
   assert.equal(outcome.steps, 6, '跑完 5 个工具轮 + 1 个终止回答 = 6 步，不受固定步数卡停');
 });
 
-test('contextTokenBudget 触发时折叠最早的工具往返并加注说明', async () => {
+test('contextTokenBudget 触发时折叠最早的工具往返并发出结构化事件', async () => {
   const events: AgentEvent[] = [];
   // 每一轮有一个 run_sql 工具调用并上报递增的 tokensIn（contextTokens 用最近一次）；
   // 最后一轮把值抬过阈值，并收敛到一个 end_turn 终局脚本。
@@ -757,9 +757,16 @@ test('contextTokenBudget 触发时折叠最早的工具往返并加注说明', a
     contextTokenBudget: 150,
   });
   const outcome = await runtime.run({ ...baseInput, sessionAllowed: new Set(), alwaysAllowed: new Set() });
-  // 压缩会在某一步把一条 user 占位说明插进上下文（见 compactMessages）
-  const anyCompacted = events.some((e) => e.type === 'text_delta' && /上下文已随预算压缩/.test(e.text));
-  assert.equal(anyCompacted, true, '超过预算后应触发中途压缩');
+  // 压缩发的是结构化事件（docs/32 C10），不再借正文塞一句方括号说明：
+  // 那句话读起来像模型在讲答案，而且报不出「压了哪几段、数据行还能不能取回」。
+  const compacted = events.filter((e): e is Extract<AgentEvent, { type: 'compacted' }> => e.type === 'compacted');
+  assert.ok(compacted.length >= 1, '超过预算后应触发中途压缩');
+  assert.ok(compacted.every((e) => e.layer === 'mid'), '回合中途的压缩标 mid 层');
+  assert.ok(compacted.every((e) => e.droppedMessages > 0 && e.freedTokens > 0), '每条压缩都要报出少带了几条历史、腾出多少，而不是只报个「压过」');
+  // 本用例没给 contextTokenTarget（未填时目标回落到触发线），所以只能断言不越过触发线；
+  // 「目标严格低于触发线」这条不变量针对的是网关那条双线计算，见 gateway 的压缩预算用例。
+  assert.ok(compacted.every((e) => e.target <= e.trigger), '压缩目标不得越过触发线，否则会反复触发');
+  assert.equal(events.some((e) => e.type === 'text_delta' && /上下文已随预算压缩/.test(e.text)), false, '压缩说明不再混进正文');
   assert.ok(outcome.steps >= 4, '压缩后回合仍继续跑完后续步骤，而不是被截停');
 });
 

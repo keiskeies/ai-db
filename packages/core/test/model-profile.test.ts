@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { DEFAULT_SETTINGS, type AgentSettings, type ModelProfile } from '../src/types';
 import {
   activeReasoningTier,
+  contextLinesOf,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
   formatTokenSize,
   historyTokenBudget,
+  midContextTokenBudget,
   parseTokenSize,
   supportsInput,
   withModelProfile,
@@ -113,6 +115,40 @@ test('the context window scales the history budget by the compaction percent', (
   // 百分比越小预算越小
   const lower = agent({ compactionThreshold: 30, modelProfiles: { m: { contextWindow: 1048576, maxOutputTokens: 4096 } } });
   assert.ok(historyTokenBudget(lower) < historyTokenBudget(huge), '更低的百分比应压缩得更狠');
+});
+
+test('the trigger line always sits above the target line (compaction hysteresis)', () => {
+  // 两条线相等时，压缩刚好压到线下、下一步立刻又越线：每个 step 都压一次，
+  // 每压一次重发整个提示词（缓存全废），最早的历史在几步内被吃光。
+  for (const ctxWindow of [32768, 204800, 1048576]) {
+    for (const percent of [10, 50, 70, 90, 100]) {
+      const lines = contextLinesOf({ contextWindow: ctxWindow, maxOutputTokens: 4096, percent });
+      assert.ok(lines.target < lines.trigger, `${ctxWindow} @${percent}%：目标线必须严格低于触发线，实际 ${lines.target} / ${lines.trigger}`);
+      assert.ok(lines.target >= 4000, `${ctxWindow} @${percent}%：目标线不得吃掉最低历史预算`);
+      assert.ok(lines.trigger <= Math.max(8000, lines.room), `${ctxWindow} @${percent}%：触发线不得越过窗口余量`);
+      // 两个对外入口与 contextLinesOf 同源，不允许再各算各的
+      const settings = agent({ compactionThreshold: percent, modelProfiles: { m: { contextWindow: ctxWindow, maxOutputTokens: 4096 } } });
+      const profile: ModelProfile = { contextWindow: ctxWindow, maxOutputTokens: 4096 };
+      assert.equal(midContextTokenBudget(ctxWindow, 4096, { percent }), lines.trigger);
+      assert.equal(historyTokenBudget(settings, profile), lines.target);
+    }
+  }
+});
+
+test('a measured prompt shrinks both lines without closing the gap', () => {
+  const base = contextLinesOf({ contextWindow: 204800, maxOutputTokens: 4096, percent: 70 });
+  const wide = contextLinesOf({ contextWindow: 204800, maxOutputTokens: 4096, percent: 70, promptTokens: 60000 });
+  assert.ok(wide.room < base.room, '实测到 60k 提示词，余量就该比固定 8k 兜底更小');
+  assert.ok(wide.target < base.target && wide.trigger < base.trigger, '两条线都要跟着收紧');
+  assert.ok(wide.target < wide.trigger, '收窄之后滞回仍然存在');
+  // 历史预算同样吃实测值：宽库上「预算达标」不等于「发得出去」
+  const settings = agent({ compactionThreshold: 70, modelProfiles: { m: { contextWindow: 204800, maxOutputTokens: 4096 } } });
+  const profile: ModelProfile = { contextWindow: 204800, maxOutputTokens: 4096 };
+  assert.ok(historyTokenBudget(settings, profile, 60000) < historyTokenBudget(settings, profile));
+  // 0 / NaN / undefined 退回固定余量，而不是把余量算成整个窗口
+  for (const bad of [0, Number.NaN, undefined]) {
+    assert.equal(contextLinesOf({ contextWindow: 204800, maxOutputTokens: 4096, promptTokens: bad }).room, base.room);
+  }
 });
 
 test('model profiles are stored per model without clobbering the others', () => {

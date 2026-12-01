@@ -7,7 +7,7 @@ import { runSqlTool, runMqlTool, runRedisTool, runCypherTool, runCqlTool, runAql
 import { createCollectionTool, deleteCollectionTool, upsertDocumentTool, writeLineProtocolTool, importDocumentsTool, deleteDocumentsTool } from './documents';
 import { createTableTool, alterTableTool, dropObjectTool, manageIndexTool } from './ddl';
 import { exportResultTool, importCsvTool, backupDatabaseTool, getQueryHistoryTool } from './dataops';
-import { updatePlanTool, memoryWriteTool, memorySearchTool } from './agentState';
+import { updatePlanTool, memoryWriteTool, memorySearchTool, fetchResultTool } from './agentState';
 import { auditDatabaseTool, checkDataQualityTool, generateDataTool, renderChartTool, analyzeChartTool, forecastChartTool, schemaDiffTool, reconDataTool } from './analysis';
 import { skillListTool, skillReadTool, skillWriteTool, skillRunTool, skillListFilesTool, skillWorkerRunTool } from './skills';
 import { mcpListServersTool, mcpListToolsTool, mcpCallTool } from './mcp';
@@ -50,6 +50,7 @@ const entries = [
   updatePlanTool,
   memoryWriteTool,
   memorySearchTool,
+  fetchResultTool,
   auditDatabaseTool,
   checkDataQualityTool,
   generateDataTool,

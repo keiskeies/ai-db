@@ -30,7 +30,7 @@ import {
 } from './shared';
 
 /** The outbound MCP bridge is for database reads; never expose the local MCP proxy (filesystem/web). */
-const MCP_BRIDGE_EXCLUDED = new Set(['mcp_list_servers', 'mcp_list_tools', 'mcp_call']);
+const MCP_BRIDGE_EXCLUDED = new Set(['mcp_list_servers', 'mcp_list_tools', 'mcp_call', 'fetch_result']);
 
 /**
  * 出站只读桥的工具白名单。不能只靠 tool.risk：memory_write / update_plan /
@@ -95,7 +95,7 @@ export function createAgentRouter(deps: ApiDeps): Router {
       }
       const name = req.params.name;
       if (MCP_BRIDGE_EXCLUDED.has(name)) {
-        res.status(403).json({ error: { code: 'TOOL_NOT_EXPOSED', message: `出站 MCP 桥不暴露 ${name}；本地 MCP 工具只能在 AiDB 内使用` } });
+        res.status(403).json({ error: { code: 'TOOL_NOT_EXPOSED', message: `出站 MCP 桥不暴露 ${name}` } });
         return;
       }
       const tool = getTool(name);

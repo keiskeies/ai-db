@@ -356,7 +356,15 @@ test('历史预算裁剪不会留下孤立 tool 消息或不完整的 tool_calls
     { role: 'user', content: '最新问题' },
   ];
   assert.deepEqual(compactProviderHistory(messages, Number.MAX_SAFE_INTEGER), messages);
-  assert.deepEqual(compactProviderHistory(messages, 1), [{ role: 'user', content: '最新问题' }]);
+  // 一轮往返是原子单位：预算装不下整组就整组走，绝不留「有 tool_calls 没结果」或
+  // 「有结果没宿主」的半截结构——那会被服务商直接 400。首尾提问属于不变量，必然存活。
+  // 预算狠到什么都装不下时（极端档）留的是四类锚点，其中包含**最近一组往返**：
+  // 那是回答当前提问最新的一手数据，第二层本来也用 `groups.slice(0, -1)` 保着它。
+  assert.deepEqual(compactProviderHistory(messages, 1), messages);
+  // 只有一段往返时无从下手：唯一的候选既是「最近一组」又是硬保留以外的全部，
+  // 压它等于把这一回合刚查到的数全扔了 —— 宁可不压，也不能发一份没有数据的请求。
+  assert.deepEqual(compactProviderHistory(messages, 40), messages);
+  // 只剩一段宿主与半截结果、连一个 user 锚点都没有时：退回纯正文，不发半截 tool_calls。
   assert.deepEqual(compactProviderHistory(messages.slice(1, 3), 1), [
     { role: 'assistant', content: '先查两张表' },
   ]);

@@ -57,7 +57,7 @@ for (step = 0; step < maxSteps; step++) {
     audit(call, result);
   }
   session.messages.push(assistantTurn + toolResults);
-  if (session.tokens > compactionThreshold) compact(session);
+  if (contextTokens > trigger) compact(messages);   // 两条线见 docs/32
 }
 ```
 
@@ -73,7 +73,10 @@ for (step = 0; step < maxSteps; step++) {
 其余约束按资源或进展判定：
 
 - **步数**：`maxSteps`（0 = 不限），先卡住的是步数而不是模型静默。
-- **上下文**：`contextTokenBudget` 触及即压缩最早的工具结果；单条结果按剩余窗口装箱。
+- **上下文**：两条线，同一口径（`contextLinesOf`，`providers/profile.ts`）——触及 `trigger` 就在回合内
+  就地压缩（`contextTokenBudget`），落库历史回灌前按更低的 `target` 复裁（`contextTokenTarget`）；
+  单条结果按剩余窗口装箱。两条线严格 `target < trigger`，差值是本回合的增长空间。
+  压什么、怎么恢复见 [docs/32-agent-compaction-2026-12.md](32-agent-compaction-2026-12.md)。
 - **进展**：模型流的字节级停摆看门狗（`AIDB_PROVIDER_STALL_MS`，默认 300s，0 = 关闭）。
   判定在 `providers/common.ts`：连续无字节才算死，SSE keep-alive 注释帧也算活着，
   本地推理（Ollama）首 token 前可以静默很久，因此该路径直接关闭看门狗。
@@ -208,9 +211,9 @@ for (step = 0; step < maxSteps; step++) {
 - `audit_database` 在入口过滤禁用表（实测 116 表库禁用 1 张后 `tablesChecked=115`），
   聚合结果再做一次递归脱敏，防止 findings/结果对象带出禁用表名。
 
-## 4. 工具目录（55 个）
+## 4. 工具目录（56 个）
 
-> 命令化的任务入口（`/report`、`/compare`、`/diff`、`/recon`、`/fix`）见 [命令化 Agent 工作流设计与开发计划](./11-command-workflows.md)。命令私有工具（如 `compose_report`）只在该命令的 Agent 步骤内可用，不计入下表的 55 个全局工具。
+> 命令化的任务入口（`/report`、`/compare`、`/diff`、`/recon`、`/fix`）见 [命令化 Agent 工作流设计与开发计划](./11-command-workflows.md)。命令私有工具（如 `compose_report`）只在该命令的 Agent 步骤内可用，不计入下表的 56 个全局工具。
 
 ### 4.0 能力目录（Capabilities）
 
@@ -280,6 +283,7 @@ for (step = 0; step < maxSteps; step++) {
 | 53 | `skill_list_files` | read | 列出 Skill 运行的 workspace/input/output | `{ runId }` |
 | 54 | `skill_worker_run` | write | 在独立 Skill Worker 中运行技能，等待完成后返回最终答复与产物 | `{ skill, prompt }`（不再单设等待上限，但受宿主回合绝对预算与上游 abort 约束） |
 | 55 | `manage_pipeline` | write | 数据流处理的增删改查与运行：`list` / `validate` / `create` / `update` / `run` / `delete`；`run` 支持 `dryRun` 只渲染目标端 SQL/请求体不写库；返回逐步状态与行数，不含样本行 | `{ action, id?, name?, description?, connectionId?, database?, spec?, params?, dryRun? }` |
+| 56 | `fetch_result` | read | 按 `resultRef` 取回早先那次工具调用已落库的完整结果：结果被截断或压缩折叠时用它，而不是重跑一遍查询。只能取回本会话的结果，且受结果保留条数限制；取不到时如实返回 `found=false` 并回落到带 LIMIT 重查。出站 MCP 桥不暴露（跨会话 id 不可控） | `{ callId }` |
 
 \* `run_sql`、`run_mql`、`run_redis`、`run_cypher`、`run_cql`、`run_aql` 风险按各自语言的安全分类动态提升；`alter_table` 按 `operations` 动态判定（`add_column` 为 ddl、`drop_column` 为 destructive）；`mcp_call` 按内置 Server 的工具声明动态判定（只读工具为 read，写工具与外部 Server 为 write）；`dryRun=true` 时 DDL 只返回将执行的 SQL（用于预览）。`run_mql` / `run_redis` / `run_cypher` / `run_aql` / `vector_search` 仅用于对应模型的连接，SQL 专属工具（DDL、审计、图表等）在非 SQL 连接上明确返回不支持；例外是 `manage_index`，在 MongoDB 连接上改走结构化索引通道（同一实现服务对象信息面板的建删），不拼 SQL DDL。
 \** 导出写文件为 `write`，不触碰数据库。
@@ -444,7 +448,10 @@ pinned → +0.3 且不衰减
 - **业务上下文取舍（P1）**：用户可在工具箱「Agent 上下文」中禁用无关表/列，为表与字段配置业务别名和描述（含枚举值释义），并手工维护 JOIN 关系。`compressSchema(databases, focusTables, budget, bundle)` 据此过滤与标注：禁用的表整行剔除并追加一行隐藏计数提示，被标注的表优先占用明细预算，列输出形如 `status:VARCHAR(20)→订单状态[PAID=已支付，NEW=新建]`，用户描述优先于数据库原生 comment。
 - **零回归约定**：未配置任何覆盖项时 bundle 为 inactive，`compressSchema` 走与引入该机制前**逐字节相同**的分支（有集成测试断言）；`## Business context` 段落整段省略。
 - **数据库交接文档（`/init` → `AI_DB.md`）**：按 `${connectionId}/${database}` 保存；每回合注入摘要（速览、业务、关联、核心表、口径、性能、坑）与覆盖/漂移状态，不含全量附录以控制 token。提示词硬性规定：文档是说明层，不是白名单；表没写进文档不等于不存在；与 schema/工具结果冲突时以工具为准；`inferred` 段落必须先验证。生成器用 schema 指纹与逐表哈希发现新增/删除/改表，文件内容变化会提示重跑 `/init`；每次 `/init` 都全量重建自动段落（业务地图、核心表、Join、指标、性能、坑、全量清单），只有“数据流与新鲜度”“人工补充”两个 manual 段落保留。需要长期维护的文字应写在 manual 段落，避免自动内容长期不更新。
-- **工具结果摘要**：历史中的大结果替换为 `{summary, rowCount, preview(5)}`，完整结果仅保留最近 2 次，控制 token。
+- **历史里的工具结果分两种瘦法**（`packages/core/src/agent/compaction.ts`）：本回合新产生的一条按
+  字符预算逐行装箱（见下）；已落库、回灌给模型的老结果先「降级」（`downgradeToolContent`）——
+  留 `ok`/`summary`/`error`、SQL 入参和取回指针，只扔 `data.rows`。降级不够才成组删。
+  两条都不动 system prompt 与工具目录（它们不进 `messages`，每步重建，压缩结构上压不到）。
 - **单条工具结果的字符预算按上下文窗口算**（`modelResultCharBudget`，`providers/profile.ts`）：
   `(contextWindow − 本回合已用 tokens − maxOutputTokens − 提示词预留) × 30%`，折成字符（3 字符/token），
   地板 6000、绝对上限 200000；每次工具调用重算，所以上下文越吃越紧时预算自己收窄，不会被单条结果顶穿。
@@ -455,7 +462,14 @@ pinned → +0.3 且不衰减
   256K/32K 算**（`DEFAULT_CONTEXT_WINDOW`/`DEFAULT_MAX_OUTPUT_TOKENS`，`providers/profile.ts`），
   这两个数同时是设置页输入框的预填值与占位文案 —— 界面上写出来的数字就是参与计算的数字，
   不再存在「显示 256K、实际按 16000 字符截」这种分裂。
-- **压缩**：会话 > 阈值（默认 24k tokens）→ 生成摘要（保留目标、决策、schema 变更、未完成事项）写入 `sessions.summary`，丢弃早期工具大结果。
+- **压缩**：两条线 + 两层动作，规范见 [docs/32-agent-compaction-2026-12.md](32-agent-compaction-2026-12.md)。
+  触发线（`trigger`）在回合内就地压，历史线（`target`）在落库历史回灌前复裁；两条线都由
+  `contextLinesOf()` 从同一份窗口/阈值算出，阈值调大时两条一起动。免 LLM 那层
+  （`compactMessages`）先降级再成组删，硬保留 `update_plan`/`memory_write` 与宿主传进来的
+  写操作往返（`protectedCall`），压不动就整刀收回（`MIN_COMPACT_PROGRESS`）。拿回结论有两条路：
+  被裁正文里的取回指针（`fetch_result`，按 `callId`），以及带口径的交接说明
+  （`[context handoff]`，可选让模型润色一版，只在更省时才替换）。每压一刀发一个结构化
+  `compaction` 事件与时间线格，账目（层、条数、段数、降级数、腾出 tokens、真实起效的那一手）落库并上界面。
 
 ## 9. Provider
 
@@ -487,7 +501,7 @@ pinned → +0.3 且不衰减
 
 | 字段 | 作用 |
 |---|---|
-| `contextWindow` | 与 `compactionThreshold` 取小，收紧 `compactHistory` 的历史预算（`window − maxOutput − 8000`）；同时决定单条工具结果预算、中途压缩线与 schema 段上限。缺省 = `DEFAULT_CONTEXT_WINDOW`（256K） |
+| `contextWindow` | 两条压缩线的唯一来源（`contextLinesOf()`：触发线 = 窗口 − 输出 − 实测提示词后按阈值取整，历史线 = 触发线 × 目标占比，且都不低于下界）；同时决定单条工具结果预算与 schema 段上限。缺省 = `DEFAULT_CONTEXT_WINDOW`（256K） |
 | `maxOutputTokens` | 下发 `max_tokens`（OpenAI 兼容）/ `max_tokens`（Anthropic）。缺省 = `DEFAULT_MAX_OUTPUT_TOKENS`（32K）——`maxOutputTokensOf()` 是唯一的定义处，provider 里不再有第二个兜底值 |
 | `inputs` | 含 `image` 才允许聊天面板贴图；Bridge 侧同样校验，缺失时返回 `MODEL_NO_VISION` |
 | `reasoning` + `reasoningTiers` | 档位 → API 参数值映射；`reasoningTier` 记录当前选择 |

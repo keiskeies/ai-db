@@ -623,6 +623,18 @@ For a script that must run several statements in order, pass allowMulti: true. I
     summarize: () => '读取查询历史',
   },
   {
+    name: 'fetch_result',
+    description: 'Re-read the full stored result of an earlier tool call by its resultRef/callId. Use it instead of re-running the query when a result was truncated or folded away.',
+    risk: 'read',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['callId'],
+      properties: { callId: { type: 'string', description: '信封里的 resultRef，也就是那次工具调用的 id' } },
+    },
+    summarize: (a) => `取回结果 ${String(a.callId ?? '').slice(0, 24)}`,
+  },
+  {
     name: 'update_plan',
     description: 'Maintain the visible task plan. Use for multi-step tasks: set the steps first, then update statuses as you progress.',
     risk: 'read',

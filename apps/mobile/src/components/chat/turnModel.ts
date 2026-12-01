@@ -1,5 +1,6 @@
 import { isUnfinishedStop } from '@aidb/core';
-import type { AgentMessageBlock, AgentPlanItem, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
+import type { AgentCompactionStat, AgentMessageBlock, AgentPlanItem, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
+import { translate } from '../../i18n';
 import type { LiveClarification, LiveTool, LiveTurn } from '../../types';
 import type { ChartShape } from '../chart/model';
 
@@ -14,7 +15,7 @@ export function chartOf(result?: ToolResult): ChartShape | undefined {
  * 读的人不知道上面在干什么。
  */
 export interface MobileTurnEntry {
-  kind: 'thinking' | 'text' | 'tool' | 'chart' | 'clarify';
+  kind: 'thinking' | 'text' | 'tool' | 'chart' | 'clarify' | 'compaction';
   key: string;
   text?: string;
   /** 这一步属于第几步。桌面端用它把同一步的思考/解释/SQL 框进同一段，移动端同一套口径。 */
@@ -23,6 +24,48 @@ export interface MobileTurnEntry {
   /** 口径澄清卡（docs/28 C2）：渲染在它被问出的那一格，答过的带着答案。 */
   clarification?: Clarification;
   clarificationAnswer?: ClarificationAnswer;
+  /** 压缩账（docs/32 C10）：折在这一格就地说明压了什么、还能不能取回。 */
+  compaction?: AgentCompactionStat;
+}
+
+/**
+ * 压缩账的一行读数（docs/32 C10）。
+ *
+ * 与桌面端 apps/desktop/src/lib/agentTimeline.ts 的 compactionLabel 同一套说法：
+ * 「压掉了什么」与「还能不能拿回来」是两件事，混成一句「已压缩」等于没报。
+ * 两端的文案各自进自己的语料（桌面 t / 移动端 translate 的目录是分开的），改一处要记得改另一处。
+ */
+export function compactionLabelOf(stat: AgentCompactionStat): string {
+  const head = stat.layer === 'history' ? translate('更早的会话已按上下文预算归档') : translate('上下文已压缩');
+  const parts: string[] = [];
+  if (stat.groups > 0) parts.push(translate('折叠 {0} 段往返', [stat.groups]));
+  if (stat.downgraded > 0) parts.push(translate('{0} 条结果只留结论与 SQL', [stat.downgraded]));
+  if (!parts.length && stat.droppedMessages > 0) parts.push(translate('少带 {0} 条历史', [stat.droppedMessages]));
+  const kept = [head, ...parts].join('：');
+  return `${kept}。${stat.recovered ? translate('口径与已执行写操作已保留，数据行可按指针取回。') : translate('口径与已执行写操作已保留，数据行需重新查询。')}`;
+}
+
+/** 展开后的账目明细：两手口径与腾出量，与桌面端 compactionDetail 同一套数。 */
+export function compactionDetailOf(stat: AgentCompactionStat): string {
+  const lines = [
+    stat.layer === 'history'
+      ? translate('还原历史时压缩：发生在模型开工之前，比第 1 步还早。')
+      : translate('回合中途压缩：占用越过触发线后折叠最早的往返。'),
+    translate('窗口 {0} → 目标 {1} tokens，本次腾出 {2} tokens。', [stat.trigger.toLocaleString(), stat.target.toLocaleString(), stat.freedTokens.toLocaleString()]),
+  ];
+  if (stat.layer === 'history' && stat.keptFrom > 0) {
+    lines.push(translate('从第 {0} 条起的历史仍在下发序列里。', [stat.keptFrom + 1]));
+  }
+  if (stat.limitedBy) {
+    lines.push(
+      stat.limitedBy === 'count-cap'
+        ? translate('条数窗口先起效（按目标预算反推的上界）：调大阈值不会带更多历史，要换更大的窗口档案。')
+        : stat.limitedBy === 'target-tokens'
+          ? translate('生效的是预算算出来的条数：阈值与窗口档案都会改变它。')
+          : translate('历史全量载入，条数没成为限制。'),
+    );
+  }
+  return lines.join('\n');
 }
 
 export function mobileTurnFromBlocks(blocks: AgentMessageBlock[]): { entries: MobileTurnEntry[]; plan?: AgentPlanItem[]; toolCount: number; stepped: boolean; legacyThinking?: string } {
@@ -43,6 +86,10 @@ export function mobileTurnFromBlocks(blocks: AgentMessageBlock[]): { entries: Mo
     }
     if (block.type === 'clarification' && block.clarification) {
       entries.push({ kind: 'clarify', key, clarification: block.clarification as Clarification, ...(block.answer ? { clarificationAnswer: block.answer as ClarificationAnswer } : {}) });
+      return;
+    }
+    if (block.type === 'compaction' && block.compaction) {
+      entries.push({ kind: 'compaction', key, compaction: block.compaction as AgentCompactionStat });
       return;
     }
     if (block.type !== 'tool_call' || !block.callId) return;
@@ -88,6 +135,10 @@ export function mobileTurnFromLive(live: LiveTurn): { entries: MobileTurnEntry[]
       const tool = byId.get(item.callId);
       if (!tool) return;
       entries.push({ kind: chartOf(tool.result) ? 'chart' : 'tool', key: `tool_${tool.callId}`, call: { ...tool } });
+      return;
+    }
+    if (item.kind === 'compaction') {
+      entries.push({ kind: 'compaction', key: `compaction_${index}`, compaction: item.stat });
       return;
     }
     entries.push({ kind: item.kind, key: `${item.kind}_${index}`, text: item.text, step: item.step });
@@ -156,6 +207,24 @@ export function applyAgentEvent(live: LiveTurn, event: any): LiveTurn {
     case 'step_thinking':
       next.timeline.push({ kind: 'thinking', text: event.text, step: event.step });
       next.streamThinking = '';
+      break;
+    case 'compacted':
+      // 压缩账自成时间线的一格（docs/32 C10）：它报的是窗口账，不是模型在讲答案。
+      next.timeline.push({
+        kind: 'compaction',
+        stat: {
+          layer: event.layer,
+          droppedMessages: event.droppedMessages,
+          groups: event.groups,
+          downgraded: event.downgraded,
+          freedTokens: event.freedTokens,
+          keptFrom: event.keptFrom,
+          recovered: event.recovered,
+          trigger: event.trigger,
+          target: event.target,
+          ...(event.limitedBy ? { limitedBy: event.limitedBy } : {}),
+        },
+      });
       break;
     case 'tool_call':
       next.tools.push({ callId: event.callId, tool: event.tool, args: event.args, risk: event.risk, status: 'running', summary: event.summary });

@@ -7,7 +7,7 @@
 
 ## 0. 摘要
 
-AiDB 的 Agent 目前每一回合都向模型下发**全部 55 个工具**，无论用户打的是 `/report` 还是随便问一句。命令（`/report`、`/compare`、`/diff`、`/recon`、`/fix`、`/init`）只是"提示词开关"，不改变模型能看见的工具集合。
+AiDB 的 Agent 目前每一回合都向模型下发**全部 56 个工具**，无论用户打的是 `/report` 还是随便问一句。命令（`/report`、`/compare`、`/diff`、`/recon`、`/fix`、`/init`）只是"提示词开关"，不改变模型能看见的工具集合。
 
 本文定义 **命令作用域（command scope）**：把命令从"提示词"升级为"工具作用域 + 提示词 + 风险上限"的三元组，并规定它在各种输入形态下的确定性解析规则。
 
@@ -51,7 +51,7 @@ AiDB 的 Agent 目前每一回合都向模型下发**全部 55 个工具**，无
 | `apps/gateway/src/agentHost.ts:233` | `/init` 的独立正则 `/^\/init(?:\s+([\s\S]+))?$/i` | 单独分支 → `runInit()` |
 | `apps/desktop/src/components/AgentPanel.tsx:74-110` | 10 条 `SLASH` 宏（`/init` `/schema` `/audit` `/quality` `/chart` `/explain` `/optimize` `/backup` `/memory` `/clear`），只往输入框塞 prompt | 前端自己 |
 
-后果：`/init` 与那 10 条 SLASH 宏**不在注册表里**，拿不到作用域，永远走全量 55 工具。`commandIntents.ts:126` 的正则硬编码 `/report|compare|diff|recon|fix`，与 registry 的 `COMMAND_IDS` 是两套真相。
+后果：`/init` 与那 10 条 SLASH 宏**不在注册表里**，拿不到作用域，永远走全量 56 工具。`commandIntents.ts:126` 的正则硬编码 `/report|compare|diff|recon|fix`，与 registry 的 `COMMAND_IDS` 是两套真相。
 
 ### 1.2 还有第四份工具清单副本
 
@@ -59,7 +59,7 @@ AiDB 的 Agent 目前每一回合都向模型下发**全部 55 个工具**，无
 
 ### 1.3 现成的分组表被当成说明书
 
-`packages/core/src/agent/toolGroups.ts:16-50` 已把 55 个工具分成 12 组（connection 6 / sql 7 / dialect 7 / document 6 / structure 7 / analysis 5 / compare 3 / pipeline 1 / ops 1 / plan 3 / skill 6 / mcp 3），但只被"设置 → MCP 与工具"的只读目录页消费（`agentToolCatalog()`）。它是一张现成的路由表。
+`packages/core/src/agent/toolGroups.ts:16-50` 已把 56 个工具分成 12 组（connection 6 / sql 7 / dialect 7 / document 6 / structure 7 / analysis 5 / compare 3 / pipeline 1 / ops 1 / plan 4 / skill 6 / mcp 3），但只被"设置 → MCP 与工具"的只读目录页消费（`agentToolCatalog()`）。它是一张现成的路由表。
 
 ## 2. 概念模型
 
@@ -101,7 +101,7 @@ export interface CommandDefinition {
 
   /** 本命令可见的工具白名单。undefined = 全量（兼容期），M3 后不允许 undefined。 */
   allowedTools?: string[];
-  /** 命令私有工具（不进 55 工具目录），如 compose_report。 */
+  /** 命令私有工具（不进 56 工具目录），如 compose_report。 */
   extraTools?: string[];
 
   /** 允许出现的最高"声明风险"；对 dynamic 工具放行但运行时再判。 */
@@ -609,7 +609,7 @@ M1 与 M2 之间存在**唯一一次行为变更**：`/report` 下 `run_sql` 写
 
 ### 9.1 为什么不用 `/tool <name>` 直接暴露工具箱
 
-`/tool` 若做成"打开全部工具箱"，等于把 55 个工具换个地方，仍是全量。正确的形态是 `/tool <domain>`（`/tool analysis`、`/tool transfer`），映射到 `scopeGroups`，每个 domain 3–7 个工具。本阶段先把 `scopeGroups` 字段与展开逻辑做好，命令本身留到 §10.2。
+`/tool` 若做成"打开全部工具箱"，等于把 56 个工具换个地方，仍是全量。正确的形态是 `/tool <domain>`（`/tool analysis`、`/tool transfer`），映射到 `scopeGroups`，每个 domain 3–7 个工具。本阶段先把 `scopeGroups` 字段与展开逻辑做好，命令本身留到 §10.2。
 
 ### 9.2 作用域是回合级，不跨回合继承
 

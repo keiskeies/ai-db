@@ -310,6 +310,10 @@ export class Store {
     return this.agent.listToolRuns(sessionId);
   }
 
+  getToolRun(id: string, sessionId: string) {
+    return this.agent.getToolRun(id, sessionId);
+  }
+
   listMemories(
     opts: {
       q?: string;

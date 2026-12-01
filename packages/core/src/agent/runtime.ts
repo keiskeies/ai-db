@@ -4,7 +4,11 @@ import { caliberFromAnswer, caliberInstruction } from './clarify';
 import type { CaliberNote, Clarification, ClarificationAnswer } from './clarify';
 import { applyEnvironmentPolicy, describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
 import { scanToolResultForInjection, toolTrust } from './injection';
-import { estimateMessageTokens } from './prompt';
+import { MAX_MODEL_RESULT_CHARS, serializeForModel } from './result';
+import { compactMessages } from './compaction';
+import { HANDOFF_NOTE_PREFIX } from './handoff';
+import { estimateMessageTokens, estimateMessagesTokens } from './prompt';
+import { promptTokensOf } from './tokens';
 import { getTool, providerTools } from './tools';
 import { rescueXmlToolCalls } from './xmlTools';
 import { PROVIDER_STALL_CODE } from './providers/common';
@@ -54,11 +58,19 @@ export interface AgentRunResult {
    * 记录里仍要看得见「是谁叫的停」，否则用户只看到一坨半截正文。
    */
   abortReason?: string;
+  /**
+   * 本回合的压缩账。`folded` 是被折叠那段的**原文**：界面上的计数（C10）与会话滚动
+   * 摘要（C8）都要它，而消息里此时已经没有这些内容了，事后再想拼也拼不出来。
+   */
+  compaction?: {
+    groups: number;
+    downgraded: number;
+    freedTokens: number;
+    folded: ProviderMessage[];
+  };
   error?: { code: string; message: string };
 }
 
-/** 没有 deps.resultCharBudget 时的兜底，与改造前的写死值一致。 */
-const MAX_MODEL_RESULT_CHARS = 16000;
 /**
  * 被 max_tokens 截断后自动续跑的次数。1 次足够覆盖「就差一口气」的多数情况；
  * 再多就是在替模型反复重写同一段回复，既烧 tokens 也看不出问题在哪，不如如实报错。
@@ -78,12 +90,6 @@ const MAX_LLM_RETRIES = 2;
 const LLM_RETRY_BACKOFF_MS = [1000, 3000];
 /** Retry-After 可能给出小时级数值；尊重它但封顶，不能让一次限流把整个回合挂住。 */
 const MAX_RETRY_AFTER_MS = 30_000;
-/** 裁剪后仍要告诉模型怎么拿剩下的数据，否则它只能反复补问同一件事。 */
-const RESULT_CONTINUATION_HINT =
-  '[truncated] 上面的结果被截断了。不要假设剩下的内容：需要更多行就带上明确的 LIMIT/OFFSET 或更窄的 WHERE 重新查一次；'
-  + '需要单列的完整内容（长文本/JSON/BLOB）就只 SELECT 那一列并把 LIMIT 设为 1。';
-/** 预算被 summary / meta 挤到低于这个值时，宁可只给一句说明也不产出半截结构。 */
-const MIN_USABLE_RESULT_CHARS = 512;
 const NON_REPAIRABLE = new Set([
   'PERMISSION_DENIED',
   'APPROVAL_DENIED',
@@ -93,119 +99,6 @@ const NON_REPAIRABLE = new Set([
   'TABLE_SCOPE_REQUIRED',
   'METADATA_BLOCKED',
 ]);
-
-/**
- * 把工具结果序列化成给模型看的文本，长度受 maxChars 约束。
- *
- * 两条裁剪路径都按预算算，不再按固定行数：
- *  - 行式结果逐行装箱，装到预算边为止。1M 窗口的模型一次能看到几百行，
- *    128K 的本地模型自动只看到几十行；原来那条「超过 50 行就砍到 50」的死规矩
- *    对两边都不对。
- *  - 非行式结果（schema、文件正文、MCP 文本）整块超预算时保留前缀，
- *    留开头永远比整块丢掉有用。
- * 两种情况都在尾部留一句续跑指引，模型才知道该带 LIMIT/OFFSET 再查一次。
- */
-function serializeForModel(result: ToolResult, extra?: Record<string, unknown>, maxChars = MAX_MODEL_RESULT_CHARS): string {
-  const budget = Math.max(0, Math.floor(maxChars));
-  const rows = Array.isArray((result.data as { rows?: unknown[] } | undefined)?.rows)
-    ? ((result.data as { rows: unknown[] }).rows as unknown[])
-    : undefined;
-
-  /** 外层字段保持和 whole 一致，只替换 data，模型读起来格式统一。 */
-  const envelope = (data: unknown): string =>
-    JSON.stringify({
-      ok: result.ok,
-      summary: result.summary,
-      error: result.error,
-      meta: { ...(result.meta as object | undefined), truncated: true },
-      ...(extra ?? {}),
-      data,
-    });
-
-  // 行式结果先逐行探测预算：全部装得下才整体 stringify（此时串本身受预算约束）；
-  // 装不下就直接走逐行装箱，绝不再先把可能 GB 级的完整结果 stringify 一遍再裁——
-  // 那份裁剪前的巨串正是大字段表查询时的 OOM 峰值。
-  if (rows?.length) {
-    let probe = envelope({ rows: [], totalRows: rows.length, rowRange: '1-999' }).length + RESULT_CONTINUATION_HINT.length + 1;
-    let fits = true;
-    for (const row of rows) {
-      probe += JSON.stringify(row).length + 1;
-      if (probe > budget) {
-        fits = false;
-        break;
-      }
-    }
-    if (fits) {
-      const whole = JSON.stringify({ ...result, ...(extra ?? {}) });
-      if (whole.length <= budget) return whole;
-    }
-  } else if (!(typeof result.data === 'string' && result.data.length > budget)) {
-    // 字符串正文本身已超预算时整体必然超预算，跳过这次无谓的全量 stringify。
-    const whole = JSON.stringify({ ...result, ...(extra ?? {}) });
-    if (whole.length <= budget) return whole;
-  }
-
-  const omitted = (reason: string) => envelope(`(result omitted: ${reason})${RESULT_CONTINUATION_HINT}`);
-
-  /**
-   * 行式结果里「连第一行都装不进预算」时的兜底（典型是 GROUP_CONCAT 把整表列并成
-   * 一行、或宽表单行超长）。整行丢掉会让模型连这一行的列名都看不到，只能瞎猜；
-   * 这里保留该行的 JSON 前缀，并用显式占位符标注「行被截」，模型至少知道这行开头
-   * 长什么样、该不该换更窄的查询去取全。
-   */
-  const singleRowPrefix = (omittedReason: string): string => {
-    const single = rows?.[0];
-    const text = typeof single === 'object' && single !== null ? JSON.stringify(single) : String(single ?? '');
-    if (!text) return omitted(omittedReason);
-    // 用和下面非行式路径一致的「实测回退」：JSON 转义会让正文变长，先估再试，越界就再让。
-    const tail = `…(row truncated)${RESULT_CONTINUATION_HINT}`;
-    let room = budget - envelope('').length - tail.length - 12;
-    if (room <= 40) return omitted(omittedReason);
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const built = envelope(`${text.slice(0, room)}${tail}`);
-      if (built.length <= budget) return `${built}\n`;
-      room -= built.length - budget + 8;
-      if (room <= 40) break;
-    }
-    return omitted(omittedReason);
-  };
-
-  if (rows?.length) {
-    const packed: unknown[] = [];
-    // 估算就带上最终会出现的 rowRange / totalRows，装箱才不会差出几十字符。
-    let bytes = envelope({ rows: packed, totalRows: rows.length, rowRange: '1-999' }).length + RESULT_CONTINUATION_HINT.length + 1;
-    for (const row of rows) {
-      const size = JSON.stringify(row).length + 1;
-      if (bytes + size > budget) break;
-      packed.push(row);
-      bytes += size;
-    }
-    if (!packed.length) return singleRowPrefix('the current context budget is too small for even one row; narrow the query or request fewer columns');
-    const built = `${envelope({ rows: packed, totalRows: rows.length, rowRange: `1-${packed.length}` })}\n${RESULT_CONTINUATION_HINT}`;
-    // 装箱是估算，越界就丢掉最后一行重来，绝不把超预算的内容发给模型。
-    if (built.length <= budget) return built;
-    packed.pop();
-    if (!packed.length) return singleRowPrefix('the current context budget is too small for even one row; narrow the query or request fewer columns');
-    return `${envelope({ rows: packed, totalRows: rows.length, rowRange: `1-${packed.length}` })}\n${RESULT_CONTINUATION_HINT}`;
-  }
-
-  if (budget < MIN_USABLE_RESULT_CHARS) return omitted('the envelope alone fills the current context budget');
-  const text = typeof result.data === 'string' ? result.data : JSON.stringify(result.data ?? null);
-  // 外壳（ok/summary/meta/extra）的实际长度要量出来再决定 data 能留多少；
-  // JSON 转义还会让正文变长，所以裁完必须实测一次，超了就按溢出量回退。
-  const tail = `…(truncated)${RESULT_CONTINUATION_HINT}`;
-  const shellLength = envelope('').length + tail.length + 8;
-  let room = budget - shellLength;
-  if (room <= 0 || !text) return omitted('the envelope alone fills the current context budget');
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const built = envelope(`${text.slice(0, room)}${tail}`);
-    if (built.length <= budget) return built;
-    room -= built.length - budget + 8;
-    if (room <= 0) break;
-  }
-  return omitted('the envelope alone fills the current context budget');
-}
-
 /** 提取 FROM / JOIN 后的表名；支持 `db.table` 与反引号包裹。 */
 function referencedTables(sql: string): string[] {
   const out = new Set<string>();
@@ -239,95 +132,6 @@ function parseMissingIdentifier(message: string): { kind: 'column' | 'table'; na
     if (match?.[1]) return { kind: 'table', name: match[1].split('.').pop() ?? match[1] };
   }
   return undefined;
-}
-
-/**
- * 长回合中途压缩消息历史（不依赖任何 summarizer，无额外 LLM 调用）。
- *
- * 策略：从最老的开始，成对丢弃「assistant(工具调用) + 对应 tool 结果」，直到总 token
- * 落回预算内；首尾 user（历史起点令牌 + 当前回合提问）与最近几轮工具往返被保留。
- * 丢弃的最老结果用一条靠前的 user 占位说明顶替，让模型知道「前面有些结果因上下文
- * 预算被归档了」——否则它可能误以为那些步骤没发生过、或结果对不上而重复查询。
- *
- * 代价可接受：长工具回合的后续步骤通常只需要最近结果与当前计划；早先的查询数值
- * 若真被引用，模型会再查一次（这正是截断提示想让它做的）。
- */
-function compactMessages(messages: ProviderMessage[], budget: number): ProviderMessage[] {
-  const total = (list: ProviderMessage[]) => list.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
-  if (total(messages) <= budget) return messages;
-
-  const firstUserIdx = messages.findIndex((m) => m.role === 'user');
-  const out: ProviderMessage[] = [...messages];
-  const trimmed: string[] = [];
-
-  // 迭代地从最老开始，删「assistant(工具) + 它的全部 tool 结果」，直到达标。
-  // 必须整组删：一步多工具调用时只删到第一条 tool，剩下的 tool 消息失去宿主，
-  // 下一轮请求会被服务商以「tool 消息必须紧跟 tool_calls」直接 400。
-  let guard = 0;
-  while (total(out) > budget && guard < 200) {
-    guard++;
-    let found = false;
-    for (let i = 1; i < out.length - 1; i++) {
-      const message = out[i];
-      if (message.role === 'tool') {
-        const toolCallId = message.toolCallId;
-        let host = -1;
-        for (let j = i - 1; j >= 0; j--) {
-          const candidate = out[j];
-          if (candidate.role === 'user') break;
-          if (candidate.role === 'assistant') {
-            if (candidate.toolCalls?.some((call) => call.id === toolCallId)) host = j;
-            break;
-          }
-        }
-        const start = host >= 0 ? host : i;
-        let end = i;
-        while (end + 1 < out.length && out[end + 1].role === 'tool') end++;
-        out.splice(start, end - start + 1);
-        trimmed.push(start === host ? 'assistant+tool' : 'tool');
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      // 无可成对删的 tool（只剩 user/纯文本 assistant），删最老非 user
-      for (let i = 1; i < out.length - 1; i++) {
-        if (out[i].role !== 'user') { out.splice(i, 1); trimmed.push('message'); found = true; break; }
-      }
-    }
-    if (!found) break; // 剩头尾 user，删无可删
-  }
-
-  if (trimmed.length) {
-    // 在第一个 user 之后插一条说明，功劳真话：别让模型以为归档步骤从没发生。
-    const note = `[context trimmed] 早先的 ${trimmed.length} 段工具往返因接近上下文预算被折叠，结果与中间推理已归档。回答仍不确定的数值时，请务必重新查询，不要凭印象。`;
-    out.splice(firstUserIdx + 1, 0, { role: 'user', content: note });
-  }
-
-  const withoutOrphanTools = (list: ProviderMessage[]): ProviderMessage[] => {
-    const valid: ProviderMessage[] = [];
-    let hosts = new Set<string>();
-    for (const message of list) {
-      if (message.role === 'assistant') {
-        hosts = new Set((message.toolCalls ?? []).map((call) => call.id));
-        valid.push(message);
-      } else if (message.role === 'tool') {
-        if (hosts.delete(message.toolCallId)) valid.push(message);
-      } else {
-        hosts.clear();
-        valid.push(message);
-      }
-    }
-    return valid;
-  };
-
-  // 极端：单条消息本身超预算（超宽单行）。保头尾 user，中间宁可空。
-  if (total(out) > budget) {
-    const tail = out.length > firstUserIdx + 1 && out[out.length - 1].role === 'user' ? out.slice(-1) : [];
-    const head = firstUserIdx >= 0 ? out.slice(0, firstUserIdx + 1) : [];
-    return withoutOrphanTools([...head, ...tail]);
-  }
-  return withoutOrphanTools(out);
 }
 
 /** 只用于修复提示的轻量编辑距离，候选量很小。 */
@@ -516,6 +320,17 @@ export class AgentRuntime {
      */
     let injectionSuspect = false;
     let plan: AgentPlanItem[] = [];
+    /**
+     * 计划变更的唯一入口：除发到界面，还挂回 `input.context.plan`。
+     *
+     * 宿主在 `buildSystem` 里按引用读它，于是计划渲染进 system 段而不是寄生在
+     * `update_plan` 那对可压缩消息里——中途压缩折叠最早几对之后，模型仍看得到
+     * 当前条目，`[plan reminder]` 也不会再催它凭空编一批（docs/32 C2）。
+     */
+    const publishPlan = (items: AgentPlanItem[]): void => {
+      plan = items;
+      input.context.plan = plan;
+    };
     let toolsSincePlan = 0;
     /** 本回合被 max_tokens 截断过几次；见循环里的截断续跑。 */
     let truncatedSteps = 0;
@@ -543,6 +358,13 @@ export class AgentRuntime {
     const writtenThisTurn: Array<{ tool: string; risk: Risk; summary: string }> = [];
 
     /**
+     * 本回合已判定为非只读的调用 id。压缩层用它辨认「已执行的写操作」：那类往返是既成事实
+     * （数据已经改了），降级或删组会让模型看不到自己动过什么，接着重复写一遍。
+     * 风险只有 resolveRisk 判得准（要看 SQL 正文与方言），所以在这里记账、压缩时只查表。
+     */
+    const nonReadCalls = new Set<string>();
+
+    /**
      * 口径澄清的回合内状态（docs/28 C2）。
      *
      * usedCalibers 引用宿主挂进 context 的同一个数组：离线 provider 的 buildSystem
@@ -555,6 +377,32 @@ export class AgentRuntime {
     let clarifySkipped = false;
     let clarifyResumes = 0;
 
+    /**
+     * 最近一步提示词的实测 token 占用（system + 工具 schema）。
+     *
+     * 为什么不是常量：提示词里最重的两块——展开列的 schema 段与能力目录——随会话状态变化，
+     * 而设置页/宿主算预算时必须知道它到底多大。固定 8000 的余量在宽库上会被吃穿，
+     * 结果是压缩自认达标、请求却被服务商以 context 超限拒掉。
+     */
+    let promptTokens = 0;
+    /** 当前上下文占用 = 服务商上报值与本地估算取较大者（见循环里的估算说明）。 */
+    let usedTokensEstimate = 0;
+    /** 宿主侧预算函数统一的入参。 */
+    const pressure = () => ({ usedTokens: Math.max(contextTokens, usedTokensEstimate), promptTokens });
+    /**
+     * 本回合每次中途压缩的账。
+     *
+     * 事件在压缩发生的那一刻就地发（见循环里的 `compacted`），这里攒的是给宿主的账：
+     * `AgentRunResult.compaction` 要拿被折叠的原文滚会话摘要（C8），回合结束时才知道总量。
+     */
+    const compactEvents: Array<{ dropped: number; groups: number; downgraded: number; freedTokens: number; keptFrom: number; recovered: boolean; trigger: number; target: number }> = [];
+    /**
+     * 本回合被折叠掉的原文，交给宿主做交接摘要（C3 第二层）与滚动会话摘要（C8）。
+     *
+     * 必须在机械层就收集：这些消息删掉之后窗口里再没有痕迹，事后无从重建。
+     */
+    const foldedMessages: ProviderMessage[] = [];
+
     const usageSummary = () => ({
       tokensIn,
       tokensOut,
@@ -562,12 +410,26 @@ export class AgentRuntime {
     });
 
     /**
-     * 单条工具结果的字符预算。每次调用都重新算：contextTokens 随模型调用增长，
-     * 所以开局能给一大块、跑到后半程自动收窄，不会在第 10 步把窗口顶穿。
+     * 回合出口统一带上的压缩账。宿主靠它做两件事：把「压过」这件事落库（C10），
+     * 以及用被折叠的原文滚出会话摘要（C8）。没压过就整个字段缺席，不要留一个空壳。
+     */
+    const compactionAccount = (): AgentRunResult['compaction'] | undefined => {
+      if (!compactEvents.length) return undefined;
+      return {
+        groups: compactEvents.reduce((sum, item) => sum + item.groups, 0),
+        downgraded: compactEvents.reduce((sum, item) => sum + item.downgraded, 0),
+        freedTokens: compactEvents.reduce((sum, item) => sum + item.freedTokens, 0),
+        folded: foldedMessages,
+      };
+    };
+
+    /**
+     * 单条工具结果的字符预算。每次调用都重新算：上下文占用随模型调用增长、提示词也会随
+     * schema 展开与计划段变化，所以开局能给一大块、跑到后半程自动收窄，不会在第 10 步把窗口顶穿。
      */
     const resultBudget = () => {
       try {
-        return deps.resultCharBudget?.(contextTokens) ?? MAX_MODEL_RESULT_CHARS;
+        return deps.resultCharBudget?.(pressure()) ?? MAX_MODEL_RESULT_CHARS;
       } catch {
         return MAX_MODEL_RESULT_CHARS;
       }
@@ -639,7 +501,7 @@ export class AgentRuntime {
       if (status === 'done') {
         deps.emit({ type: 'done', turnId, durationMs: now() - started, summary: finalText.slice(0, 280), stop });
       }
-      return { text: finalText.trim(), status, stop, usage: usageSummary(), steps, modelCalls, contextTokens, modelDurationMs, toolCalls: toolCount, plan, error };
+      return { text: finalText.trim(), status, stop, usage: usageSummary(), steps, modelCalls, contextTokens, modelDurationMs, toolCalls: toolCount, plan, error, compaction: compactionAccount() };
     };
 
     /**
@@ -676,6 +538,7 @@ export class AgentRuntime {
         // 「用户中止」这类事由界面本来就自己会说，不落库；只有预算这种带数字、
         // 且只有 runtime 知道的句子才要求持久化，避免每回手停都多一条系统消息。
         abortReason: reason,
+        compaction: compactionAccount(),
       };
     };
 
@@ -746,21 +609,6 @@ export class AgentRuntime {
       if (input.signal?.aborted) return aborted();
       steps = step + 1;
 
-      // 中途压缩：上下文占用越过窗口预算时，把最早的几段「assistant+工具结果」折叠成一行说明，
-      // 而不是让它们把窗口顶穿到最后服务商硬报 context 超限。长回合（尤其无步数上限）真正
-      // 靠这一手保命——单条结果预算（resultCharBudget）只放缓新数据进窗，不回收已进窗的旧数据。
-      const tokenBudget = deps.contextTokenBudget;
-      if (tokenBudget && tokenBudget > 0 && contextTokens > 0 && contextTokens > tokenBudget) {
-        const before = messages.length;
-        messages = compactMessages(messages, tokenBudget);
-        if (messages.length !== before) {
-          deps.emit({
-            type: 'text_delta',
-            text: `\n[上下文已随预算压缩：早期工具结果被归档，共 ${before - messages.length} 条历史消息。不确定的数值会重新查询。]\n`,
-          });
-        }
-      }
-
       const request = {
         system: deps.buildSystem(input),
         messages,
@@ -770,6 +618,85 @@ export class AgentRuntime {
         ...(deps.reasoning ? { reasoning: deps.reasoning } : {}),
         context: input.context,
       };
+      // 提示词占用在本步实测：schema 段、能力目录、计划段都随会话状态变，
+      // 用固定余量算预算会把窗口高估，压缩自认达标而请求被服务商以 context 超限拒掉。
+      promptTokens = promptTokensOf(request.system, request.tools);
+
+      // 中途压缩：上下文占用越过触发线时，把最早的几段「assistant+工具结果」折叠成一行说明，
+      // 而不是让它们把窗口顶穿到最后服务商硬报 context 超限。长回合（尤其无步数上限）真正
+      // 靠这一手保命——单条结果预算（resultCharBudget）只放缓新数据进窗，不回收已进窗的旧数据。
+      //
+      // 占用取「服务商上报的 tokensIn」与「本地估算（提示词 + 消息）」的较大者。只看上报值
+      // 有两个失效场景：网关不回 usage（contextTokens 一直是 0），以及提示词缓存命中把输入
+      // 报小——两种情况下压缩自认没超载，直到服务商硬报 context 超限。
+      usedTokensEstimate = promptTokens + estimateMessagesTokens(messages);
+      const pressureNow = pressure();
+      const lineOf = (value: number | ((p: { usedTokens: number; promptTokens: number }) => number) | undefined) =>
+        (typeof value === 'function' ? value(pressureNow) : value ?? 0);
+      const trigger = lineOf(deps.contextTokenBudget);
+      if (trigger > 0 && pressureNow.usedTokens > trigger) {
+        // 压到目标线，不是压到刚好低于触发线（见 contextTokenTarget 的滞回说明）。
+        // 预算作用在 messages 上，所以两条线都先扣掉提示词占用。
+        const target = Math.min(trigger, lineOf(deps.contextTokenTarget) || trigger);
+        const cut = compactMessages(messages, Math.max(1, target - promptTokens), {
+          protectedCall: (call) => nonReadCalls.has(call.id),
+          // 降级后的 recover 指引按调用判定：这条结果落库了才给取回方式。
+          pointer: (callId) => deps.resultPointer?.(callId),
+        });
+        if (cut && (cut.messages.length !== messages.length || cut.downgraded > 0)) {
+          const before = messages.length;
+          messages = cut.messages;
+          request.messages = messages;
+          usedTokensEstimate = promptTokens + estimateMessagesTokens(messages);
+          compactEvents.push({ dropped: before - messages.length, groups: cut.groups, downgraded: cut.downgraded, freedTokens: cut.freedTokens, keptFrom: cut.keptFrom, recovered: cut.recovered, trigger, target });
+          foldedMessages.push(...cut.folded);
+          // 交接摘要（C3 第二层）：宿主拿被折叠的原文做一次一次性模型调用，把机械说明换成
+          // 模型写的正文。这里等它，因为说明要在**下一次请求之前**换好——异步补就等于
+          // 这一步照旧发机械版、下一步才发润色版，白丢一次缓存。失败/超时/离线一律
+          // 不返回正文，窗口保持机械版原样（不变量 6：摘要只是增强，不是必需）。
+          if (cut.note && deps.handoffNote && cut.folded.length) {
+            const at = cut.note.index;
+            const current = messages[at];
+            if (current?.role === 'user' && typeof current.content === 'string' && current.content.startsWith(HANDOFF_NOTE_PREFIX)) {
+              let polished = '';
+              try {
+                polished = (await deps.handoffNote({ folded: cut.folded, budgetTokens: cut.note.budgetTokens, engine: input.context.connection?.engine, signal: input.signal })) ?? '';
+              } catch {
+                polished = '';
+              }
+              if (polished) {
+                // 润色只是换正文，不能顺手把窗口顶回预算线外：`fitHandoffTokens` 按节裁，
+                // 而 CALIBER/WRITES 每节至少留一行，超长单行时裁不下去（机械版靠
+                // compactMessages 里那次真实成本复核挡掉）。这里按同一口径复核：
+                // 比窗口里那条机械说明更贵就整条不换，保持机械版。
+                const swapped = { role: 'user' as const, content: polished };
+                if (estimateMessageTokens(swapped) <= estimateMessageTokens(current)) {
+                  messages = [...messages.slice(0, at), swapped, ...messages.slice(at + 1)];
+                  request.messages = messages;
+                  usedTokensEstimate = promptTokens + estimateMessagesTokens(messages);
+                }
+              }
+            }
+          }
+          deps.emit({
+            // 结构化事件（docs/32 C10）：就地发一条，位置就是压缩发生的那一格。
+            // 以前这里是往正文里塞一句方括号说明——用户读到的是混在答案里的一行字，
+            // 丢了哪几步、能不能拿回来一个都答不上来；界面只能把它当正文渲染。
+            // 现在由 `compacted` 事件自带账目，正文保持干净（模型侧的说明是另一回事：
+            // 那是 compactMessages 折进窗口的那条归档说明，不受这里影响）。
+            type: 'compacted',
+            layer: 'mid',
+            droppedMessages: before - messages.length,
+            groups: cut.groups,
+            downgraded: cut.downgraded,
+            freedTokens: cut.freedTokens,
+            keptFrom: cut.keptFrom,
+            recovered: cut.recovered,
+            trigger,
+            target,
+          });
+        }
+      }
       const calls: ToolCall[] = [];
       // stepText / stepThinking 是回合层的变量（见 commitStep 注释）：上一步在出口处
       // 已经把它们交付并清空，这里直接复用，不能再声明一次把外层遮掉。
@@ -807,7 +734,7 @@ export class AgentRuntime {
             } else if (ev.type === 'plan') {
               // 离线推理器没有模型可以调 update_plan，计划由规划器直接给出。
               emittedOutput = true;
-              plan = ev.items.slice(0, 20);
+              publishPlan(ev.items.slice(0, 20));
               deps.emit({ type: 'plan', items: plan });
             } else if (ev.type === 'tool_call') {
               calls.push(ev.call);
@@ -886,6 +813,7 @@ export class AgentRuntime {
           toolCalls: toolCount,
           plan,
           error: providerError,
+          compaction: compactionAccount(),
         };
       }
 
@@ -969,6 +897,7 @@ export class AgentRuntime {
           toolCalls: toolCount,
           plan,
           error: { code: 'OUTPUT_TRUNCATED', message },
+          compaction: compactionAccount(),
         };
       }
 
@@ -1104,17 +1033,18 @@ export class AgentRuntime {
           ? activeConnection.engine
           : undefined;
         const risk = resolveRisk(call, tool, engine);
+        if (risk !== 'read') nonReadCalls.add(call.id);
         const described = describeCall(call);
         const summary = tool.summarize?.(call.args) ?? described.summary;
         deps.emit({ type: 'tool_call', callId: call.id, tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary });
 
         if (call.name === 'update_plan') {
           const raw = Array.isArray(call.args.items) ? (call.args.items as Array<Record<string, unknown>>) : [];
-          plan = raw.slice(0, 20).map((it, i) => ({
+          publishPlan(raw.slice(0, 20).map((it, i) => ({
             id: `p${i + 1}`,
             text: String(it.text ?? ''),
             status: it.status === 'done' || it.status === 'doing' ? it.status : 'todo',
-          }));
+          })));
           deps.emit({ type: 'plan', items: plan });
           toolsSincePlan = 0;
           planUpdatedThisStep = true;
@@ -1257,13 +1187,16 @@ export class AgentRuntime {
         // repair / plan 提醒是往尾部追加的短句，这里先留出一点余量，
         // 免得拼完恰好越过预算。
         const budget = Math.max(1024, resultBudget() - 512);
-        let modelContent = serializeForModel(res, { resultRef: call.id }, budget);
+        // resultRef 让被截断的结果能按 id 取回；指针文案由宿主判定（结果是否落库、
+        // fetch_result 是否真下发），没落库的拦截类结果只能退回「带 LIMIT 重查」。
+        const pointer = deps.resultPointer?.(call.id);
+        let modelContent = serializeForModel(res, { resultRef: call.id }, budget, pointer);
         if (call.name === 'run_sql' && !res.ok && typeof call.args.sql === 'string' && !NON_REPAIRABLE.has(res.error?.code ?? '')) {
           sqlRepairs += 1;
           modelContent = serializeForModel(res, {
             resultRef: call.id,
             repair: buildRepairHint(String(call.args.sql), res, input.context.databases, sqlRepairs),
-          }, budget);
+          }, budget, pointer);
         }
         toolsSincePlan += 1;
         // 模型常常只在开头建一次计划就忘了更新：连续两个工具后仍停在旧状态时，
@@ -1298,6 +1231,7 @@ export class AgentRuntime {
       toolCalls: toolCount,
       plan,
       error,
+      compaction: compactionAccount(),
     };
   }
 }

@@ -1,4 +1,5 @@
-import type { AgentMessageBlock, AgentPlanItem, CaliberNote, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
+import type { AgentCompactionStat, AgentMessageBlock, AgentPlanItem, CaliberNote, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
+import { t as tr } from '../i18n';
 
 /**
  * 一条回合的渲染形状：按发生顺序排列的条目，图表也在它产生的位置上。
@@ -36,7 +37,13 @@ export type TurnEntry =
    * 而不是弹遮罩——问的是「这句人话怎么理解」，属于对话的一部分，不是系统告警。
    * 答完（answer 有值）卡片留在原地显示选定口径，历史里回看才知道那个数字按什么口径算的。
    */
-  | { kind: 'clarify'; key: string; step?: number; clarification: Clarification; answer?: ClarificationAnswer; live?: boolean };
+  | { kind: 'clarify'; key: string; step?: number; clarification: Clarification; answer?: ClarificationAnswer; live?: boolean }
+  /**
+   * 压缩账（docs/32 C10）：折在这里就地显示一行，而不是混进正文的方括号句子。
+   *
+   * `layer: 'history'` 的那条来自开工前的还原层——它比模型的第 1 步还早，所以永远排在最前。
+   */
+  | { kind: 'compaction'; key: string; stat: AgentCompactionStat };
 
 export interface TurnView {
   /** 按发生顺序排列的时间线条目。 */
@@ -59,7 +66,9 @@ export type TimelineItem =
   | { kind: 'thinking'; text: string; step?: number }
   | { kind: 'text'; text: string; step?: number }
   | { kind: 'tool'; callId: string }
-  | { kind: 'clarify'; clarificationId: string };
+  | { kind: 'clarify'; clarificationId: string }
+  /** 压缩账自带数值，不需要另开一张表按下标找回。 */
+  | { kind: 'compaction'; stat: AgentCompactionStat };
 
 /** 正在跑的回合里挂着的澄清卡（答案到达前 answer 缺省）。 */
 export interface LiveClarification {
@@ -112,6 +121,10 @@ export function turnFromBlocks(blocks: AgentMessageBlock[]): TurnView {
     }
     if (block.type === 'clarification' && block.clarification) {
       entries.push({ kind: 'clarify', key, clarification: block.clarification as Clarification, ...(block.answer ? { answer: block.answer as ClarificationAnswer } : {}) });
+      return;
+    }
+    if (block.type === 'compaction' && block.compaction) {
+      entries.push({ kind: 'compaction', key, stat: block.compaction as AgentCompactionStat });
       return;
     }
     if (block.type !== 'tool_call' || !block.callId) return;
@@ -175,6 +188,10 @@ export function turnFromLive(live: LiveTurnLike): TurnView {
       });
       return;
     }
+    if (item.kind === 'compaction') {
+      entries.push({ kind: 'compaction', key: `compaction_${index}`, stat: item.stat });
+      return;
+    }
     // 计划不进时间线：计划卡单独渲染在时间线外面（它要一直看得见，不该跟着步骤滚走）
     entries.push({ kind: item.kind, key: `${item.kind}_${index}`, text: item.text, step: item.step });
   });
@@ -224,3 +241,46 @@ export function groupTools(entries: TurnEntry[]): TurnGroup[] {
   });
   return groups;
 }
+
+/**
+ * 压缩账的界面读数（docs/32 C10 / C9）。
+ *
+ * 文案与详情都放这里而不是写在组件里，有两件事要钉住：
+ * 时间线上那一行与输入框上方圆环的悬浮提示必须说同一套数——两边各写一遍迟早对不上；
+ * 而且「压掉了什么」与「还能不能拿回来」是两件事，混成一句「已压缩」等于没报。
+ */
+
+/** 一行摘要：折了多少、保留了什么。 */
+export function compactionLabel(stat: AgentCompactionStat): string {
+  const head = stat.layer === 'history' ? tr("更早的会话已按上下文预算归档") : tr("上下文已压缩");
+  const parts: string[] = [];
+  if (stat.groups > 0) parts.push(tr("折叠 {0} 段往返", [stat.groups]));
+  if (stat.downgraded > 0) parts.push(tr("{0} 条结果只留结论与 SQL", [stat.downgraded]));
+  if (!parts.length && stat.droppedMessages > 0) parts.push(tr("少带 {0} 条历史", [stat.droppedMessages]));
+  const kept = [head, ...parts].join('：');
+  return `${kept}。${stat.recovered ? tr("口径与已执行写操作已保留，数据行可按指针取回。") : tr("口径与已执行写操作已保留，数据行需重新查询。")}`;
+}
+
+/** 悬浮详情：两笔账的口径、哪一手先起效（C9），以及腾出了多少。 */
+export function compactionDetail(stat: AgentCompactionStat): string {
+  const lines = [
+    stat.layer === 'history'
+      ? tr("还原历史时压缩：发生在模型开工之前，比第 1 步还早。")
+      : tr("回合中途压缩：占用越过触发线后折叠最早的往返。"),
+    tr("窗口 {0} → 目标 {1} tokens，本次腾出 {2} tokens。", [stat.trigger.toLocaleString(), stat.target.toLocaleString(), stat.freedTokens.toLocaleString()]),
+  ];
+  if (stat.layer === 'history' && stat.keptFrom > 0) {
+    lines.push(tr("从第 {0} 条起的历史仍在下发序列里。", [stat.keptFrom + 1]));
+  }
+  if (stat.limitedBy) {
+    lines.push(
+      stat.limitedBy === 'count-cap'
+        ? tr("条数窗口先起效（按目标预算反推的上界）：调大阈值不会带更多历史，要换更大的窗口档案。")
+        : stat.limitedBy === 'target-tokens'
+          ? tr("生效的是预算算出来的条数：阈值与窗口档案都会改变它。")
+          : tr("历史全量载入，条数没成为限制。"),
+    );
+  }
+  return lines.join('\n');
+}
+

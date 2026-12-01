@@ -39,6 +39,36 @@ export const memoryWriteTool = defineTool('memory_write', async (call, ctx, s) =
   return ok(started, `已记住：${memory.title}（${merged ? '已合并相近记忆' : '新记忆'}）`, { memory, merged });
 });
 
+/**
+ * 按调用 id 取回早先那条工具结果的完整内容（docs/32 C7）。
+ *
+ * 为什么要它：结果被截断或折叠时，旧指引只有「带 LIMIT 重查」——多花一次查询，还可能因
+ * 数据变动查出另一套数，而完整内容本来就躺在 tool_runs 里。取回是尽力而为：结果记录受
+ * 保留条数裁剪，取不到时如实说明并回落到重查，绝不返回半截东西让模型当成全量。
+ */
+export const fetchResultTool = defineTool('fetch_result', async (call, ctx, s) => {
+  const a = call.args;
+  const started = s.started;
+  const callId = String(a.callId ?? '').trim();
+  if (!callId) throw new DbError('callId 不能为空');
+  const run = s.store.getToolRun(callId, ctx.sessionId);
+  if (!run) {
+    return ok(started, '这条结果已经取不回来了', {
+      callId,
+      found: false,
+      recover: '结果记录已按保留策略清理，或这个 id 从未落库。请带明确的 LIMIT/OFFSET 或更窄的 WHERE 重新查询。',
+    });
+  }
+  return ok(started, `取回 ${run.tool} 的完整结果（${run.status === 'ok' ? '成功' : '失败'}）`, {
+    callId,
+    found: true,
+    tool: run.tool,
+    status: run.status,
+    args: run.args,
+    result: run.result,
+  });
+});
+
 export const memorySearchTool = defineTool('memory_search', async (call, ctx, s) => {
   const a = call.args;
   const started = s.started;

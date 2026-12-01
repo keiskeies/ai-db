@@ -420,6 +420,11 @@ type AgentEvent =
   | { type: 'approval_required'; approvalId: string; call: {tool, args, risk, summary, sql?}; expiresIn: number }
   | { type: 'approval_resolved'; approvalId: string; decision: 'allow'|'deny'; scope: 'once'|'session'|'always' }
   | { type: 'plan'; items: { id: string; text: string; status: 'todo'|'doing'|'done' }[] }
+  // 上下文压缩的账：layer 分清是回合内中途压还是落库历史回灌前压，limitedBy 说明哪一手先起效。
+  // 一次压一刀一个事件，同时落进 blocks，重进会话仍能看到当时压过什么。
+  | { type: 'compacted'; layer: 'mid' | 'history'; droppedMessages: number; groups: number; downgraded: number;
+      freedTokens: number; keptFrom: number; recovered: boolean; trigger: number; target: number;
+      limitedBy?: 'all' | 'target-tokens' | 'count-cap' }
   | { type: 'memory_used'; memories: { id: string; title: string; kind: string }[] }
   | { type: 'suggestions'; items: QuestionSuggestion[] }   // 回合结束后基于本轮实际涉及的表生成的追问建议
   // 单次模型调用的用量。cacheHitTokens/cacheMissTokens 只在服务商真的返回缓存统计时出现，

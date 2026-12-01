@@ -1,7 +1,7 @@
 import type { AgentContextData, ProviderMessage, ProviderRequest } from './types';
 import type { CaliberNote } from './clarify';
 import { caliberInstruction, caliberWhere } from './clarify';
-import type { AgentContextBundle, ColumnInfo, ConnectionConfig, DatabaseSchema, Memory, PermissionMode, TableInfo } from '../types';
+import type { AgentContextBundle, AgentPlanItem, ColumnInfo, ConnectionConfig, DatabaseSchema, Memory, PermissionMode, TableInfo } from '../types';
 import { isAgentContextActive } from '../types';
 import { engineMeta } from '../engines';
 import { contextWindowOf, schemaTokenBudget } from './providers/profile';
@@ -39,6 +39,13 @@ export interface SystemPromptOptions {
    * caliberNotes 是本轮/本会话由人亲自点定的，模型不得再问一遍，也不得换一列算。
    */
   caliberNotes?: CaliberNote[];
+  /**
+   * runtime 当前持有的计划条目（docs/32 C2）。
+   *
+   * 渲染在整段提示词的**最末尾**：前面的 schema/口径/业务段不随计划状态变，更新计划时
+   * 不至于换掉整段前缀。放 system 而不是塞回消息里——消息会被压缩，计划不该跟着一起压掉。
+   */
+  plan?: AgentPlanItem[];
 }
 
 const MODE_TEXT: Record<PermissionMode, string> = {
@@ -544,8 +551,24 @@ export function formatBusinessContext(opts: { context?: AgentContextBundle; glos
   return sections.join('\n\n');
 }
 
+/**
+ * 当前计划段落。
+ *
+ * 计划以前只活在 `update_plan` 那对消息里，而那是**可压缩载体**：中途压缩把最早几对
+ * 折叠掉之后，模型看不到自己定过的条目，`[plan reminder]` 还在催它「用同一批条目更新
+ * 计划」，它只能凭空编一批。system 每步重建、且不在 messages 里，压缩永远碰不到它，
+ * 所以有状态的东西放这儿。
+ */
+export function formatPlanForPrompt(plan: AgentPlanItem[] | undefined): string {
+  if (!plan?.length) return '';
+  const marks: Record<AgentPlanItem['status'], string> = { done: 'x', doing: '~', todo: ' ' };
+  const lines = plan.map((item) => `- [${marks[item.status]}] ${item.id}. ${item.text}`);
+  const done = plan.filter((item) => item.status === 'done').length;
+  return `## Current plan (${done}/${plan.length} done — authoritative, live)\n${lines.join('\n')}\nThese are the live plan items. When you call update_plan, reuse exactly these items and only change their statuses; never invent a shorter or different plan.`;
+}
+
 export function buildSystemPrompt(opts: SystemPromptOptions): string {
-  const { connection, databases, memories, glossary, sqlExamples, context, mode, attachmentTables = [], question, contextWindow, maxOutputTokens, tiers, caliberNotes } = opts;
+  const { connection, databases, memories, glossary, sqlExamples, context, mode, attachmentTables = [], question, contextWindow, maxOutputTokens, tiers, caliberNotes, plan } = opts;
   const totalTables = (databases ?? []).reduce((sum, db) => sum + (db.tables?.length ?? 0), 0);
   const hasTiers = Boolean(tiers && Object.keys(tiers).length);
   // 按「整库完整展开的 token 估算」决定是否聚焦：展开后占用超过窗口可读余量的一定比例
@@ -567,6 +590,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
     : '(no active connection selected)';
   const business = formatBusinessContext({ context, glossary, sqlExamples });
   const calibers = formatCalibers(caliberNotes);
+  const planBlock = formatPlanForPrompt(plan);
   const queryRule = isSql
     ? '- Prefer read-only SQL. Add LIMIT to exploratory SELECTs. Use maxRows to bound results. One write or DDL statement per run_sql call; several read-only SELECTs may go in one call.'
     : language === 'mql'
@@ -624,38 +648,12 @@ ${calibers ? `\n${calibers}\n` : ''}
 ${business ? `\n${business}\n` : ''}
 ## Memories recalled for this turn
 ${formatMemoriesForPrompt(memories)}
-`;
+${planBlock ? `\n${planBlock}\n` : ''}`;
 }
 
-export function estimateTokens(text: string): number {
-  if (!text) return 0;
-  const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
-  return Math.ceil(cjk * 1.3 + (text.length - cjk) / 4);
-}
-
-export function estimateMessageTokens(message: ProviderMessage): number {
-  const toolCalls = message.role === 'assistant' && message.toolCalls?.length
-    ? estimateTokens(JSON.stringify(message.toolCalls))
-    : 0;
-  return 20 + estimateTokens(message.content) + toolCalls + (message.role === 'user' ? (message.images?.length ?? 0) * 1000 : 0);
-}
-
-export function estimateMessagesTokens(messages: ProviderMessage[]): number {
-  return messages.reduce((total, message) => total + estimateMessageTokens(message), 0);
-}
-
-/** Keep recent messages while staying under a rough token budget; drop oldest first, preserving the current user turn. */
-export function compactHistory(messages: ProviderMessage[], maxTokens: number): ProviderMessage[] {
-  const cost = estimateMessageTokens;
-  let total = messages.reduce((a, m) => a + cost(m), 0);
-  if (total <= maxTokens) return messages;
-  const out = [...messages];
-  while (out.length > 2 && total > maxTokens) {
-    const removed = out.shift()!;
-    total -= cost(removed);
-  }
-  return out;
-}
+// 估算器住在 tokens.ts：profile.ts 也要用它量 system + 工具 schema 的真实占用，
+// 而本文件依赖 profile.ts，留在原位会成环。这里保持转出，既有调用方不必改导入路径。
+export { estimateMessageTokens, estimateMessagesTokens, estimateTokens } from './tokens';
 
 export function buildProviderRequest(base: {
   system: string;

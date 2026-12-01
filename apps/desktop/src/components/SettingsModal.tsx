@@ -960,7 +960,7 @@ export function SettingsModal() {
                   <div className="field">
                     <label>{tr("上下文压缩阈值")}</label>
                     <input className="input" type="number" min={1} max={100} step={1} value={form.agent.compactionThreshold} onChange={(e) => setAgent({ compactionThreshold: Number(e.target.value) })} />
-                    <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{tr("占模型上下文窗口的百分比，超过即压缩历史对话")}</div>
+                    <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{tr("占模型上下文窗口的百分比：到这条线触发压缩，压到它的 78% 才停手，留出这段差才不会每一步都压一遍。")}</div>
                   </div>
                   <div className="field">
                     <label>{tr("单回合 token 预算")}</label>

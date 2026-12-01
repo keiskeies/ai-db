@@ -1,5 +1,5 @@
 import type { CaliberNote, Clarification, ClarificationAnswer } from './agent/clarify';
-import type { EnvironmentPolicy } from './agent/types';
+import type { EnvironmentPolicy, AgentCompactionStat } from './agent/types';
 
 export type Engine =
   | 'sqlite'
@@ -878,7 +878,7 @@ export interface AgentMessageBlock {
    * 有它们才能把「这段解释是在哪个工具之前说的」渲染回真实顺序。
    * 不带 step 的老 thinking 是整回合合并的一坨，仅为兼容旧数据保留。
    */
-  type: 'tool_call' | 'tool_result' | 'plan' | 'thinking' | 'text' | 'image' | 'clarification';
+  type: 'tool_call' | 'tool_result' | 'plan' | 'thinking' | 'text' | 'image' | 'clarification' | 'compaction';
   callId?: string;
   tool?: string;
   args?: unknown;
@@ -900,6 +900,13 @@ export interface AgentMessageBlock {
    */
   clarification?: Clarification;
   answer?: ClarificationAnswer;
+  /**
+   * type 为 compaction：这一回合（或这一回合开工前的还原层）压过上下文的账（docs/32 C10）。
+   *
+   * 落库是为了重进会话时还看得见「当时压过」。不落库的现象是：回答里写着「按前面查到的
+   * 数据」，人却不知道为什么后面几步不见了，也不确定那些数还在不在。
+   */
+  compaction?: AgentCompactionStat;
 }
 
 export interface AgentMessage {

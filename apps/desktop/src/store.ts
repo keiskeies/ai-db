@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { ReactNode } from 'react';
 import type {
   AgentEvent,
+  AgentCompactionStat,
   AgentMessage,
   AgentPlanItem,
   AgentSessionMeta,
@@ -300,6 +301,12 @@ interface AppStore {
    * 一帧，用户根本看不到。带 sessionId：切会话后不能把别处的上一回合带来。
    */
   agentLastTurnUsage?: { sessionId: string; tokensIn: number; tokensOut: number; cacheHitTokens?: number };
+  /**
+   * 最近一次压缩的账（docs/32 C9）。上下文圆环的悬浮提示要说「这次真的腾出了多少、
+   * 是被条数还是预算卡住的」，而 live 随回合收尾清掉、落库消息又要等下一轮才读得到，
+   * 所以这里单独定格一份。带 sessionId：切会话后不能把别处的账带来。
+   */
+  agentLastCompaction?: { sessionId: string; stat: AgentCompactionStat };
   agentStarting: boolean;
   agentStartingGeneration?: number;
   /** 本地已断流，但服务端是否结束尚未确认；确认前禁止换会话或作用域。 */
@@ -1674,6 +1681,15 @@ export const useApp = create<AppStore>((set, get) => ({
           live.timeline = [...live.timeline, { kind: 'thinking', text: event.text, step: event.step }];
           live.streamThinking = '';
           break;
+        case 'compacted': {
+          // 压缩账自成时间线的一格（docs/32 C10）：以前它是一句混进正文的方括号说明，
+          // 读起来像模型在讲答案，其实是在报窗口账。还原层那条比第 1 步还早，也在这一格。
+          const stat: AgentCompactionStat = { layer: event.layer, droppedMessages: event.droppedMessages, groups: event.groups, downgraded: event.downgraded, freedTokens: event.freedTokens, keptFrom: event.keptFrom, recovered: event.recovered, trigger: event.trigger, target: event.target, ...(event.limitedBy ? { limitedBy: event.limitedBy } : {}) };
+          live.timeline = [...live.timeline, { kind: 'compaction', stat }];
+          // 同一份账也定格一份给上下文圆环（C9）：回合收尾会清掉 live，
+          // 「上一次压缩」的读数不能跟着蒸发。
+          return { live, ...(prev.agentSessionId ? { agentLastCompaction: { sessionId: prev.agentSessionId, stat } } : {}) };
+        }
         case 'tool_call':
           live.tools = [
             ...live.tools,

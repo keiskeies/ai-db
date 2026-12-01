@@ -14,7 +14,7 @@ import { Markdown } from '../components/markdown';
 import { ChartInsightContext } from '../components/chart/ChartInsightContext';
 import { MobileChart } from '../components/chart/MobileChart';
 import { chartOf, isUnfinishedLiveTurn, liveTurnEndLabel, mobileTurnFromLive } from '../components/chat/turnModel';
-import { UserBubble, ThinkingBlock, ExecutionSection, MobileToolCard, PlanCard } from '../components/chat/cards';
+import { UserBubble, ThinkingBlock, ExecutionSection, CompactionLine, MobileToolCard, PlanCard } from '../components/chat/cards';
 import { AssistantMessage, MobileTurnTimeline } from '../components/chat/AssistantMessage';
 import type { BridgeClient } from '../bridge';
 
@@ -347,6 +347,11 @@ export function ChatScreen({
                 const cardTools = turn.entries.filter((entry) => entry.kind === 'tool').length;
                 return (
                   <>
+                    {/* 还原层的压缩发生在模型开工之前：第 1 步还没出来时它也要看得见，
+                        而且不能折进「执行过程」——那等于把「压过」藏起来。 */}
+                    {turn.entries
+                      .filter((entry) => entry.kind === 'compaction')
+                      .map((entry) => <CompactionLine key={entry.key} stat={entry.compaction!} />)}
                     {live.thinking || cardTools || live.plan.length ? (
                       <ExecutionSection count={cardTools} running={busy}>
                         {live.thinking ? <ThinkingBlock text={live.thinking} /> : null}

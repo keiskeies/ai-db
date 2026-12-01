@@ -329,6 +329,34 @@ export class AgentRepo {
     return this.db.all<Record<string, unknown>>('SELECT * FROM tool_runs WHERE session_id = ? ORDER BY created_at ASC', [sessionId]);
   }
 
+  /**
+   * 按调用 id 取回一条工具结果（docs/32 C7 的 fetch_result）。
+   *
+   * 两条边界：① 必须限定会话——id 由模型提供，跨会话取读等于越权；② 主键可能带
+   * `#随机后缀`（tool call id 复用时 addToolRun 会退让成后缀行），所以精确匹配落空后
+   * 按前缀取最新一条。取不到就是没有：结果记录会被保留策略裁掉，取回只能尽力而为。
+   */
+  getToolRun(id: string, sessionId: string): { tool: string; args: unknown; result: unknown; status: string; createdAt: string } | undefined {
+    if (!id || !sessionId) return undefined;
+    const row = this.db.one<{ tool: string; args_json: string | null; result_json: string | null; status: string; created_at: string }>(
+      'SELECT tool, args_json, result_json, status, created_at FROM tool_runs WHERE id = ? AND session_id = ?',
+      [id, sessionId],
+    ) ?? this.db.one<{ tool: string; args_json: string | null; result_json: string | null; status: string; created_at: string }>(
+      "SELECT tool, args_json, result_json, status, created_at FROM tool_runs WHERE id LIKE ? AND session_id = ? ORDER BY created_at DESC LIMIT 1",
+      [`${id}#%`, sessionId],
+    );
+    if (!row) return undefined;
+    const parse = (value: string | null): unknown => {
+      if (value === null) return undefined;
+      try {
+        return JSON.parse(value) as unknown;
+      } catch {
+        return value;
+      }
+    };
+    return { tool: row.tool, args: parse(row.args_json), result: parse(row.result_json), status: row.status, createdAt: row.created_at };
+  }
+
   // ---------- memories ----------
   private rowToMemory(row: MemoryRow): Memory {
     let tags: string[] = [];

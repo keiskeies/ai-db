@@ -8,7 +8,7 @@ import { Text } from '../base';
 import { Markdown } from '../markdown';
 import { MobileChart } from '../chart/MobileChart';
 import { chartOf, mobileTurnFromBlocks, type MobileTurnEntry } from './turnModel';
-import { ExecutionSection, MobileClarifyCard, ThinkingBlock, MobileToolCard, PlanCard } from './cards';
+import { ExecutionSection, MobileClarifyCard, CompactionLine, ThinkingBlock, MobileToolCard, PlanCard } from './cards';
 
 /**
  * 连续的工具条目折成一段执行过程；正文、思考与图表摊在流里，位置保持真实顺序。
@@ -112,6 +112,12 @@ function StepEntries({ entries, running, inlineCharts = true, onAskClarification
       );
       return;
     }
+    if (entry.kind === 'compaction') {
+      // 压缩账不折进「执行过程」：它报的是窗口账，用户要知道的是「压过、还能不能取回」。
+      // 旧数据外壳里由 AssistantMessage 统一摆在执行过程之前，这里不重复渲染（与图表同规则）。
+      if (inlineCharts) nodes.push(<CompactionLine key={entry.key} stat={entry.compaction!} />);
+      return;
+    }
     nodes.push(
       entry.kind === 'text' ? (
         <Markdown key={entry.key} text={entry.text ?? ''} />
@@ -148,6 +154,11 @@ export function AssistantMessage({ message }: { message: AgentMessage }) {
             {latestPlan ? <PlanCard items={latestPlan.items ?? []} /> : null}
           </ExecutionSection>
         ) : null}
+        {/* 旧数据外壳：压缩账排在最前（还原层的压缩在模型开工之前，本来就在第 1 步之前），
+            且必须落在执行过程那层折叠的外面——否则连「压过」都要先点开才看得见。 */}
+        {turn.stepped ? null : turn.entries
+          .filter((entry) => entry.kind === 'compaction')
+          .map((entry) => <CompactionLine key={`${message.id}_${entry.key}`} stat={entry.compaction!} />)}
         {turn.stepped ? null : message.content ? <Markdown text={message.content} /> : null}
         {turn.stepped ? null : turn.entries
           .filter((entry) => entry.kind === 'chart')

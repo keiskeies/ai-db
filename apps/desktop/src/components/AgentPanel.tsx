@@ -41,7 +41,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, AgentMessageBlock, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait, Clarification, ClarificationAnswer } from '@aidb/core';
+import type { AgentMessage, AgentMessageBlock, AgentCompactionStat, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait, Clarification, ClarificationAnswer } from '@aidb/core';
 import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel, buildFeedbackAttachment } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
 import { BUDGET_APPROVAL_TOOL, budgetSummaryPatterns, contextWindowOf, estimateTokenCost, formatTokenCost, formatTokensCompact, getModelProfile, isBudgetStopReason, isUnfinishedStop, modelTraits, supportsInput, buildQueryEvidence, hasUnverifiedWrite, hasVerificationFailed } from '@aidb/core';
@@ -58,6 +58,8 @@ import {
 import { ReportIssuePopover } from './ReportIssuePopover';
 import { schemaSnippetFor, turnSqlForFeedback } from '../lib/answerFeedback';
 import {
+  compactionDetail,
+  compactionLabel,
   groupTools,
   turnFromBlocks,
   turnFromLive,
@@ -152,6 +154,7 @@ const TOOL_LABELS: Record<string, string> = {
   schema_diff: tr("结构对比"),
   recon_data: tr("数据核对"),
   memory_search: tr("检索记忆"),
+  fetch_result: tr("取回完整结果"),
   memory_write: tr("写入记忆"),
   skill_run: tr("运行技能"),
   skill_worker_run: tr("技能进程"),
@@ -171,6 +174,7 @@ function toolLabel(name?: string) {
 // 语言切换后才知道翻成哪种），所以这里不能提前 tr(字面量)——逐行豁免扫描。
 const SUMMARY_PATTERNS: Array<[RegExp, string]> = [
   [/^更新计划（(\d+) 项）$/, '更新计划（{0} 项）'], // i18n-ignore
+  [/^取回结果 (.+)$/, '取回结果 {0}'], // i18n-ignore
   [/^查看结构 (.+)$/, '查看结构 {0}'], // i18n-ignore
   [/^执行计划：(.+)$/, '执行计划：{0}'], // i18n-ignore
   [/^样例数据 (.+)$/, '样例数据 {0}'], // i18n-ignore
@@ -301,6 +305,8 @@ function describeTool(tool: LiveTool): ActivityState {
       return mention(tr("正在迁移数据"));
     case 'memory_search':
       return mention(tr("正在检索相关记忆"), <Brain size={11} />);
+    case 'fetch_result':
+      return mention(text(args.callId) ? tr("正在取回 {0} 的完整结果", [text(args.callId)]) : tr("正在取回完整结果"), <Brain size={11} />);
     case 'memory_write':
       return mention(tr("正在记录长期记忆"), <Brain size={11} />);
     case 'skill_run':
@@ -488,6 +494,11 @@ interface ComposerStatsInput {
    * 在 live 上，单次调用的回合里那格数字只存在一帧，等于没有这个功能。
    */
   lastTurnUsage?: { tokensIn: number; tokensOut: number; cacheHitTokens?: number };
+  /**
+   * 最近一次压缩的账（docs/32 C9）。圆环只说「占了 80%」是不够的：同一格占用，
+   * 可能是条数窗口先截断（调阈值没用，得换窗口档案），也可能是预算截断（阈值会改变它）。
+   */
+  lastCompaction?: AgentCompactionStat;
   /** 右侧风险提示文案；由调用方按当前语言传入。 */
   disclaimer: string;
 }
@@ -539,7 +550,7 @@ function BudgetBlock({ args }: { args: Record<string, unknown> }) {
  * 保证类措辞等于替产品背书，出事时反而成为把柄；权限档位已经由左侧胶囊直接标明，
  * 不需要再用文字重复一遍。
  */
-function ComposerStats({ live, session, contextWindow, pricing, showCost, sessionTokenBudget, turnTokenBudget, lastTurnUsage, disclaimer }: ComposerStatsInput) {
+function ComposerStats({ live, session, contextWindow, pricing, showCost, sessionTokenBudget, turnTokenBudget, lastTurnUsage, lastCompaction, disclaimer }: ComposerStatsInput) {
   const running = live?.status === 'streaming' || live?.status === 'awaiting';
   // 运行中显示「会话累计 + 本轮」，结束后会话已刷新，直接用会话值，避免重复相加
   const turns = (session?.turns ?? 0) + (running ? 1 : 0);
@@ -562,6 +573,8 @@ function ComposerStats({ live, session, contextWindow, pricing, showCost, sessio
   const contextRatio = contextWindow && contextWindow > 0 && contextTokens > 0 ? Math.min(1, contextTokens / contextWindow) : 0;
   // 没有真实占用时不显示这一格——一个空的 0% 只会误导人
   const showContext = Boolean(contextWindow && contextWindow > 0 && contextTokens > 0);
+  // 圆环的悬浮提示：压过就顺带说清这次腾出多少、是条数还是预算先起效（C9）。
+  const contextTitle = `${tr("上下文占用 {0} / {1} tokens", [contextTokens.toLocaleString(), (contextWindow ?? 0).toLocaleString()])}${lastCompaction ? `\n${compactionDetail(lastCompaction)}` : ''}`;
   const hasStats = Boolean(turns || steps || total);
   // 成本按「会话累计」算：单价是每百万 token 的比率，累计与单次口径一致，
   // 而用户关心的本来就是「这个会话花掉多少」。没单价 → undefined → 整格不渲染。
@@ -671,7 +684,7 @@ function ComposerStats({ live, session, contextWindow, pricing, showCost, sessio
           {showContext && contextWindow ? (
             <>
               <span className="stat-sep" aria-hidden="true" />
-              <span className="stat-group" title={tr("上下文占用 {0} / {1} tokens", [contextTokens.toLocaleString(), contextWindow.toLocaleString()])}>
+              <span className="stat-group" title={contextTitle}>
                 <span className="stat-ring" aria-hidden="true">
                   <svg viewBox="0 0 16 16" width="11" height="11">
                     <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.22" strokeWidth="2" />
@@ -1157,7 +1170,7 @@ function TurnTimeline({
   };
   const grouped = fold === 'step';
   groupTools(view.entries).forEach((group) => {
-    const step = group.kind === 'tools' || group.entry.kind === 'chart' ? undefined : group.entry.step;
+    const step = group.kind === 'tools' || group.entry.kind === 'chart' || group.entry.kind === 'compaction' ? undefined : group.entry.step;
     if (step !== undefined && grouped) {
       // 同一步的思考与正文并到一块；换了步号就另起一段（正在生成的尾巴没有 step，
       // 也另起：它跟在上一步后面会被误读成那一步已经讲完了）。
@@ -1167,8 +1180,10 @@ function TurnTimeline({
     }
     // 工具与图表属于上面那一步：它们是那一步的模型调用发出来的。并进去，
     // 「我先按 status 分组」和它那条 SQL 才在一个框里——这正是「执行和解释对应不上」的反面。
+    // 压缩账例外：它发生在两次模型调用之间，不属于任何一步；挂进上一步会被读成
+    // 「那一步压掉了什么东西」，而它压的是更早的往返。
     const tail = nodes.at(-1);
-    (grouped && tail && tail.step !== undefined ? tail : open()).groups.push(group);
+    (grouped && tail && tail.step !== undefined && group.kind === 'entry' && group.entry.kind !== 'compaction' ? tail : open()).groups.push(group);
   });
   return (
     <>
@@ -1199,6 +1214,21 @@ function ChartBlock({ call, onOpenEditor }: { call: TurnTool; onOpenEditor: (sql
       </div>
       <ResultView result={result} chartHeight={CHART_BODY_HEIGHT} onOpenEditor={onOpenEditor} />
     </div>
+  );
+}
+
+/**
+ * 压缩账一行读数（docs/32 C10）。
+ *
+ * 折在 details 里：多数回合只想知道「压过」，点数才看压了哪几段、数据行还能不能取回。
+ * 文案与详情都来自 lib/agentTimeline，与输入框上方圆环的悬浮提示同源，两边不会对不上。
+ */
+function CompactionLine({ stat }: { stat: AgentCompactionStat }) {
+  return (
+    <details className="turn-compaction" data-testid="turn-compaction">
+      <summary><Database size={11} /> {compactionLabel(stat)}</summary>
+      <div className="turn-compaction-detail">{compactionDetail(stat)}</div>
+    </details>
   );
 }
 
@@ -1251,6 +1281,10 @@ function StepNodeView({
             />
           );
         }
+        if (entry.kind === 'compaction') {
+          // 旧数据外壳（fold='none'）由 TurnBody 统一摆在执行过程之前，这里不重复渲染
+          return foldTools ? <CompactionLine key={entry.key} stat={entry.stat} /> : null;
+        }
         if (entry.kind === 'text') {
           return (
             <div className="prose step-text" key={entry.key} data-testid="step-text">
@@ -1297,9 +1331,13 @@ function TurnBody({
   const onOpenEditor = (sql: string) => openQuery(undefined, sql);
   if (!view.stepped) {
     const foldedTools = view.entries.filter((entry) => entry.kind === 'tool').length;
+    const compactions = view.entries.filter((entry) => entry.kind === 'compaction');
     const hasExecution = foldedTools > 0 || Boolean(view.legacyThinking) || Boolean(view.plan);
     return (
       <>
+        {/* 压缩账排在最前：还原层的压缩发生在模型开工之前，本来就在第 1 步之前。
+            这个外壳里 TurnTimeline 用 fold='none'，那条分支不画压缩行，得在这里补。 */}
+        {compactions.map((entry) => <CompactionLine key={entry.key} stat={entry.stat} />)}
         {hasExecution ? (
           <ExecutionSection count={foldedTools} running={running} testId={testId}>
             {view.plan ? <PlanCard items={view.plan} running={running} /> : null}
@@ -1859,6 +1897,7 @@ export function AgentPanel() {
   const agentSessionId = useApp((s) => s.agentSessionId);
   // 「本回合」读数在回合收尾后仍要留一会儿：live 会被清掉，用量在 store 里按会话定格。
   const lastTurnUsage = useApp((s) => (s.agentLastTurnUsage?.sessionId === s.agentSessionId ? s.agentLastTurnUsage : undefined));
+  const lastCompaction = useApp((s) => (s.agentLastCompaction && s.agentLastCompaction.sessionId === s.agentSessionId ? s.agentLastCompaction.stat : undefined));
   const sessionMeta = useApp((s) => s.agentSessionMeta);
   const sessionTitle = (title?: string) => (title === '新会话' ? tr(title) : title);
   const settings = useApp((s) => s.settings);
@@ -3030,6 +3069,7 @@ export function AgentPanel() {
           sessionTokenBudget={settings.agent.sessionTokenBudget}
           turnTokenBudget={settings.agent.turnTokenBudget}
           lastTurnUsage={lastTurnUsage}
+          lastCompaction={lastCompaction}
           disclaimer={t('aiDisclaimer')}
         />
       </div>

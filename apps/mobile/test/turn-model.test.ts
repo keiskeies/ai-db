@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyAgentEvent, caliberAnswerOf, isUnfinishedLiveTurn, liveTurnEndLabel, mobileTurnFromLive } from '../src/components/chat/turnModel';
+import { applyAgentEvent, caliberAnswerOf, compactionDetailOf, compactionLabelOf, isUnfinishedLiveTurn, liveTurnEndLabel, mobileTurnFromLive } from '../src/components/chat/turnModel';
 import type { LiveTurn } from '../src/types';
 
 const startLive = (): LiveTurn => ({
@@ -106,4 +106,39 @@ test('回合被中止时未答的卡片留在对话流里，不凭空消失', ()
   assert.equal(entries.length, 1);
   assert.equal(entries[0]?.kind, 'clarify');
   assert.equal(entries[0]?.clarificationAnswer, undefined);
+});
+
+const compactionEvent = {
+  type: 'compacted' as const,
+  layer: 'mid' as const,
+  droppedMessages: 4,
+  groups: 2,
+  downgraded: 3,
+  freedTokens: 1234,
+  keptFrom: 0,
+  recovered: true,
+  trigger: 160000,
+  target: 125000,
+};
+
+test('压缩事件自成时间线的一格，账目原样带过去', () => {
+  let live = applyAgentEvent(startLive(), { type: 'step_text', text: '我先查一下', step: 1 });
+  live = applyAgentEvent(live, compactionEvent);
+  const entries = mobileTurnFromLive(live).entries;
+  assert.deepEqual(entries.map((entry) => entry.kind), ['text', 'compaction']);
+  assert.deepEqual(entries[1]?.compaction?.groups, 2);
+  assert.equal(live.timeline.length, 2, '压缩不进正文，单独一格');
+});
+
+test('压缩读数分清「折了多少」「还能不能拿回来」与两种口径', () => {
+  assert.notEqual(compactionLabelOf({ ...compactionEvent, recovered: true }), compactionLabelOf({ ...compactionEvent, recovered: false }));
+  assert.notEqual(compactionLabelOf({ ...compactionEvent, layer: 'mid' }), compactionLabelOf({ ...compactionEvent, layer: 'history' }));
+  assert.ok(compactionLabelOf(compactionEvent).includes('2'));
+  assert.ok(compactionLabelOf({ ...compactionEvent, groups: 0, downgraded: 0, droppedMessages: 7 }).includes('7'));
+  const lines = compactionDetailOf({ ...compactionEvent, layer: 'history', keptFrom: 6, limitedBy: 'count-cap' }).split('\n');
+  assert.equal(lines.length, 4, '口径 + 两条线 + 保留起点 + 起效原因');
+  assert.ok(lines[1].includes((1234).toLocaleString()));
+  assert.ok(lines[2].includes('7'), 'keptFrom=6 在界面上从 1 数起');
+  assert.equal(new Set((['count-cap', 'target-tokens', 'all'] as const).map((limitedBy) => compactionDetailOf({ ...compactionEvent, limitedBy })).values()).size, 3, '三种限制原因要能分开：调阈值没反应时答案在这一行');
+  assert.equal(compactionDetailOf(compactionEvent).split('\n').length, 2, '中途压缩没有 keptFrom 可说，那一行不该出现');
 });

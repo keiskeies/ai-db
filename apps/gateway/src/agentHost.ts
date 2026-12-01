@@ -7,22 +7,35 @@ import {
   buildReportBrief,
   builtinMcpServer,
   caliberFromAnswer,
-  compactHistory,
+  classifySql,
+  compactMessages,
+  deterministicFacts,
+  PROTECTED_TOOLS,
+  capModelContent,
   createProvider,
+  fetchResultPointer,
+  FETCH_RESULT_TOOL,
   extractHeuristicMemories,
   formatPeriodForPrompt,
   formatReportBriefForPrompt,
+  estimateTokens,
   getModelProfile,
   getTool,
-  historyTokenBudget,
+  HANDOFF_NOTE_PREFIX,
+  handoffSkeletonPrompt,
   isBudgetStopReason,
   providerTools,
   redactToolSecrets,
   maxOutputTokensOf,
   modelResultCharBudget,
-  midContextTokenBudget,
+  contextLinesOf,
+  polishHandoffNote,
+  promptTokensOf,
   resolvePeriod,
+  rollSessionSummary,
+  sessionSummaryTokenBudget,
   suggestFollowUps,
+  transcriptForSummary,
   supportsInput,
   tablesFromSql,
   disabledTableInSql,
@@ -33,6 +46,7 @@ import {
   isDevicePermissionMode,
   type Capability,
   type AgentContextBundle,
+  type AgentCompactionStat,
   type AgentEvent,
   type AgentMessage,
   type AgentMessageBlock,
@@ -44,7 +58,9 @@ import {
   type CaliberNote,
   type Clarification,
   type ClarificationAnswer,
+  type CompactionCut,
   type DatabaseSchema,
+  type Engine,
   type Memory,
   type MemoryCandidate,
   type PermissionMode,
@@ -87,6 +103,40 @@ import { caliberGlossaryCandidate, detectTurnClarification } from './features/cl
  * 每回合 listMessages 全量读回、每个 WS 客户端再拿一份完整帧，长会话仍会把堆堆高。
  * UI 预览本来只渲染前几行，模型侧另有更紧的 serializeForModel 预算，这里按展示预算裁剪。
  */
+/** 还原历史时补看整组工具往返的倍数（docs/32 C9）。 */
+const HISTORY_WINDOW_SAFETY = 3;
+/** 条数窗口下界：与改造前的硬窗口一致，短会话行为不变。 */
+const HISTORY_WINDOW_MIN = 24;
+/** 条数窗口上界：再宽就变成「整段会话回灌」，交给压缩层处理更合适。 */
+const HISTORY_WINDOW_MAX = 200;
+
+/** 落库消息的粗略 token 占用：正文 + blocks（工具参数与结果都藏在 blocks 里）。 */
+function storedMessageTokens(message: AgentMessage): number {
+  const blocks = message.blocks?.length ? estimateTokens(JSON.stringify(message.blocks)) : 0;
+  return 20 + estimateTokens(message.content ?? '') + blocks;
+}
+
+/**
+ * 还原历史应该读多少条落库消息（docs/32 C9）。
+ *
+ * 以前这里是写死的 `slice(-24)`：更早的消息连进预算计算的机会都没有，于是把压缩阈值
+ * 从 70% 调到 90% 在大窗口模型上可能毫无变化。现在按「目标预算 ÷ 单条均值」反推条数，
+ * 再夹在 [24, 200]。乘一个安全倍数是因为工具往返成组出现——按目标预算的条数取，
+ * 边界那一步的 tool 结果会落到窗口外，还原时只能整对丢掉。
+ */
+export function historyLoadWindow(messages: AgentMessage[], targetTokens: number): { count: number; reason: 'all' | 'target-tokens' | 'count-cap' } {
+  if (messages.length <= HISTORY_WINDOW_MIN) return { count: messages.length, reason: 'all' };
+  const sample = messages.slice(-HISTORY_WINDOW_MAX);
+  const avg = Math.max(1, Math.round(sample.reduce((sum, m) => sum + storedMessageTokens(m), 0) / sample.length));
+  const byBudget = Math.floor(targetTokens / avg);
+  const capped = Math.min(HISTORY_WINDOW_MAX, byBudget);
+  const reason = byBudget >= HISTORY_WINDOW_MAX ? 'count-cap' : 'target-tokens';
+  const count = Math.min(HISTORY_WINDOW_MAX, Math.max(HISTORY_WINDOW_MIN, capped * HISTORY_WINDOW_SAFETY));
+  // 落库消息本身就是一组（一条 assistant 带上它全部 tool_call / tool_result blocks），
+  // 按条切不会拆散往返，所以只要夹进上下界，不需要再回退窗口边界。
+  return { count: Math.min(messages.length, count), reason };
+}
+
 const TOOL_RESULT_STORE_CHARS = 256 * 1024;
 
 /** 超长的单元格字符串截到预算内，保留行结构（列数/列序不变）。 */
@@ -213,10 +263,21 @@ const DEVICE_AGENT_TOOLS = new Set([
   'check_data_quality',
   'generate_data',
   'update_plan',
+  // 取回指针只对「结果真落进 tool_runs」的回合有意义，device 也一并开放：
+  // 它读的是本会话自己的历史结果，不接触连接。
+  'fetch_result',
 ]);
 
 export function isDeviceAgentToolAllowed(name: string): boolean {
   return DEVICE_AGENT_TOOLS.has(name);
+}
+
+/**
+ * 本回合是否真的会把 `fetch_result` 下发给模型（可见工具与 `allowedTools` 都按 `getTool`
+ * 过滤）。指针只能在这种回合里给：否则模型会去调一个不存在的工具，白白烧一步。
+ */
+export function fetchResultAvailable(restrictedDevice = false): boolean {
+  return getTool(FETCH_RESULT_TOOL) !== undefined && (!restrictedDevice || DEVICE_AGENT_TOOLS.has(FETCH_RESULT_TOOL));
 }
 
 export interface AgentHostOptions {
@@ -470,15 +531,6 @@ async function imagesOf(blocks: AgentMessageBlock[], dir: string): Promise<Attac
   return out;
 }
 
-function toolResultContent(result: unknown): string {
-  if (typeof result === 'string') return result;
-  try {
-    return JSON.stringify(result) ?? String(result);
-  } catch {
-    return String(result);
-  }
-}
-
 /**
  * 结构化工具（create_table/alter_table/drop_object/manage_index）不带 args.sql，
  * 对象名直接落在 args.table / args.name 上；返回该对象名供影响面展示。
@@ -497,7 +549,11 @@ function structuredObject(call: ToolCall, sql: string): string[] | undefined {
  * tool_result 都要紧跟对应的 assistant.toolCalls；只留工具名会让下一轮模型
  * 忘记查过什么，而没有宿主的孤立 tool 消息则会被服务商直接拒绝。
  */
-export async function providerHistory(messages: AgentMessage[], attachmentDir: string): Promise<ProviderMessage[]> {
+export async function providerHistory(
+  messages: AgentMessage[],
+  attachmentDir: string,
+  opts: { resultCharBudget?: number; pointer?: (callId: string) => string | undefined } = {},
+): Promise<ProviderMessage[]> {
   const history: ProviderMessage[] = [];
   for (const message of messages) {
     if (message.role === 'user') {
@@ -541,16 +597,101 @@ export async function providerHistory(messages: AgentMessage[], attachmentDir: s
         role: 'tool',
         toolCallId: block.callId,
         name: block.tool ?? calls.find((call) => call.id === block.callId)?.name ?? '',
-        content: toolResultContent(block.result),
+        // 落库那份是按界面预算存的（256KB），直接整块回灌等于按上一回合的窗口给这一
+        // 回合的模型喂数据。这里按当前预算复裁一次，与 runtime 共用 serializeForModel。
+        content: capModelContent(block.result, opts.resultCharBudget, opts.pointer?.(block.callId)),
       });
     }
   }
   return history;
 }
 
-/** 压缩历史时按 tool_call/tool_result 整组保留，避免预算裁剪制造服务商拒绝的残对。 */
-export function compactProviderHistory(messages: ProviderMessage[], maxTokens: number): ProviderMessage[] {
-  const compacted = compactHistory(messages, maxTokens);
+/**
+ * 跨回合还原时的机械压缩（docs/32 C6）。
+ *
+ * 与回合内中途压缩走同一个 `compactMessages`：先降级旧结果正文，仍超预算才整组删，
+ * 硬保留清单（plan 往返、写操作、memory_write）两边共用一份判定。以前的 `compactHistory`
+ * 是纯 `shift()`：从头部丢，第一条 user（往往就是最初的目标）最先没，还会把
+ * assistant 与它的 tool 结果拆散，再靠下面那段兜底把孤儿 tool 抹掉。
+ */
+export function compactProviderHistory(
+  messages: ProviderMessage[],
+  maxTokens: number,
+  pointer?: (callId: string) => string | undefined,
+  onCut?: (cut: CompactionCut) => void,
+): ProviderMessage[] {
+  const cut = compactMessages(messages, maxTokens, {
+    protectedCall: (call) => isProtectedHistoryCall(call),
+    pointer,
+    // 还原历史不需要「前面步骤被归档」的说明：降级保留了结论与 SQL，整组删的那些
+    // 本来就是更早会话里已交付给用户的内容，塞一句只会占预算。
+    trimNote: () => undefined,
+  });
+  // 账要交给调用方（docs/32 C10）：还原层压缩发生在模型开工之前，界面本来就看不见它，
+  // 不落一条事件的话「这一回合为什么比上一回合短」无人可答。
+  if (cut) onCut?.(cut);
+  return dedupeProviderGroups(cut ? cut.messages : messages);
+}
+
+/** 第二层摘要调用的时限：它会挡在下一次模型请求之前，不能拖垮整个回合。 */
+const HANDOFF_SUMMARY_TIMEOUT_MS = 20000;
+
+/**
+ * C3 第二层：让模型为被折叠的原文写交接摘要正文（docs/32 §C3-2）。
+ *
+ * core 只出规格与确定性事实——provider 在宿主这一侧，runtime 不碰网络。任何失败路径
+ * （离线 provider、网络错误、超时、模型没吐出可读正文）都返回 undefined，窗口保持机械
+ * 说明原样：恢复路径绝不依赖一次 LLM 调用成功（不变量 6）。
+ *
+ * 不带工具、温度压低：它只浓缩已有事实，不该发明数字，也不该顺手去查库。
+ */
+export async function summarizeHandoffNote(
+  settings: AppSettings,
+  folded: ProviderMessage[],
+  opts: { budgetTokens: number; engine?: Engine; signal?: AbortSignal },
+): Promise<string | undefined> {
+  // 离线 demo 模型没有浓缩能力，直接停在第一层（与跳过能力目录的处理一致）。
+  if (settings.agent.provider === 'local' || !folded.length || opts.signal?.aborted) return undefined;
+  // 摘要自己的超时，与回合的 signal 取或：任一到位就停流。
+  const controller = new AbortController();
+  const forward = (): void => controller.abort();
+  opts.signal?.addEventListener('abort', forward);
+  const timer = setTimeout(() => controller.abort(), HANDOFF_SUMMARY_TIMEOUT_MS);
+  try {
+    const provider = createProvider(settings.agent);
+    let text = '';
+    for await (const event of provider.stream(
+      {
+        system: handoffSkeletonPrompt(deterministicFacts(folded, opts.engine)),
+        messages: [{ role: 'user', content: transcriptForSummary(folded, 24000) }],
+        tools: [],
+        temperature: 0.2,
+        // 正文按额度裁，但输出上限要比额度松一点：模型爱写开场白，卡太紧会截在半行上。
+        maxTokens: Math.min(1200, Math.max(300, Math.round(opts.budgetTokens * 1.5))),
+      },
+      controller.signal,
+    )) {
+      if (event.type === 'text') text += event.text;
+    }
+    return polishHandoffNote(text, opts.budgetTokens) || undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', forward);
+  }
+}
+
+/** 历史还原路径的硬保留判定：工具定义没有风险（run_sql 是 dynamic），只能按名字与 SQL 粗判。 */
+function isProtectedHistoryCall(call: ToolCall): boolean {
+  if (PROTECTED_TOOLS.has(call.name)) return true;
+  const sql = typeof call.args?.sql === 'string' ? call.args.sql : '';
+  if (!sql) return false;
+  return classifySql(sql).risk !== 'read';
+}
+
+/** 组结构规整：删掉无宿主的 tool、把「结果不全」的 toolCalls 退回纯正文。 */
+function dedupeProviderGroups(compacted: ProviderMessage[]): ProviderMessage[] {
   const out: ProviderMessage[] = [];
   for (let i = 0; i < compacted.length;) {
     const message = compacted[i];
@@ -1338,8 +1479,40 @@ export class AgentHost {
 
     const store = this.opts.store;
     const historyMessages = store.listMessages(sessionId);
+    // 取回指针的前提是「工具会下发」：device 之外的桌面/移动回合都满足，
+    // 未注册（例如关闭该工具）时整条指针不出现，回落成「带 LIMIT 重查」。
+    const historyPointer = fetchResultAvailable(access.scope === 'device')
+      ? (callId: string) => fetchResultPointer(callId)
+      : undefined;
+    const historyOpts = {
+      // 还原的历史也按当前预算复裁一次（docs/32 C6）：落库那份上限 256KB 是给界面的，
+      // 整块回灌等于用上一回合的窗口喂这一回合的模型。开局还没有实测占用，按 0 已用算。
+      resultCharBudget: modelResultCharBudget({
+        contextWindow: profile?.contextWindow,
+        maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
+      }),
+      // 被裁掉的结果带取回指针：内容在 tool_runs 里，取回比重查便宜，也不会因数据变动查出另一套数。
+      // 只有真正下发 fetch_result 的会话才给，否则模型会调一个不存在的工具。
+      pointer: historyPointer,
+    };
     // 按落库消息成组还原，避免先切 ProviderMessage 再把 tool_call 与结果拆散。
-    const history = await providerHistory(historyMessages.slice(-24), this.opts.config.attachmentDir);
+    // 条数窗口按「目标预算能装下多少条」反推（docs/32 C9），不再写死 24 条：
+    // 阈值调大时窗口也要真的变宽，否则调设置在长会话上毫无效果。
+    const historyWindow = historyLoadWindow(historyMessages, contextLinesOf({
+      contextWindow: profile?.contextWindow,
+      maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
+      percent: settings.agent.compactionThreshold,
+    }).target);
+    // 真实生效的是哪一手：条数封顶（调阈值也没用）还是预算算出来的条数。
+    // 同一个原因也要让界面看见（docs/32 C9）：用户把阈值从 70 调到 90 却毫无变化时，
+    // 答案在这儿——是 24 条的窗口先截断了，不是预算没算到。
+    this.opts.logger?.('info', 'agent.history.window', {
+      sessionId,
+      stored: historyMessages.length,
+      loaded: historyWindow.count,
+      limited_by: historyWindow.reason,
+    });
+    const history = await providerHistory(historyMessages.slice(-historyWindow.count), this.opts.config.attachmentDir, historyOpts);
     this.throwIfExpired(turn);
     this.assertConnectionAccess(access, connectionId);
     if (!this.isCurrentTurn(sessionId, turn) || turn.signal.aborted) return;
@@ -1382,7 +1555,6 @@ export class AgentHost {
         focusTables: attachmentTables,
       })
       : undefined;
-    const compacted = compactProviderHistory(history, historyTokenBudget(settings.agent, profile));
     this.throwIfExpired(turn);
     this.assertConnectionAccess(access, connectionId);
     if (!this.isCurrentTurn(sessionId, turn) || turn.signal.aborted) return;
@@ -1448,6 +1620,7 @@ export class AgentHost {
             result: capped,
             status: capped.ok ? 'ok' : 'error',
           });
+          toolRunCallIds.add(event.callId);
           store.addToolRun({
             id: event.callId,
             sessionId,
@@ -1484,6 +1657,12 @@ export class AgentHost {
           if (block) block.answer = event.answer;
           break;
         }
+        // 压缩账落库（docs/32 C10）：不落库的话，重进会话只剩「回答里引用了前面查到的数」，
+        // 而那几个数所在的步骤已经不在窗口里了——看记录的人无从知道当时压过、压掉了哪几段。
+        // 回合中途与还原层两条来源都归到这里，一个回合可以有多条（还原一次 + 回合内每次折叠）。
+        case 'compacted':
+          blocks.push({ type: 'compaction', compaction: { layer: event.layer, droppedMessages: event.droppedMessages, groups: event.groups, downgraded: event.downgraded, freedTokens: event.freedTokens, keptFrom: event.keptFrom, recovered: event.recovered, trigger: event.trigger, target: event.target, ...(event.limitedBy ? { limitedBy: event.limitedBy } : {}) } });
+          break;
         default:
           break;
       }
@@ -1491,6 +1670,8 @@ export class AgentHost {
     };
 
     const memoryContext: Memory[] = memories;
+    /** 本回合真正写进 tool_runs 的调用 id：取回指针只对它们成立（docs/32 C7）。 */
+    const toolRunCallIds = new Set<string>();
     const restrictedDevice = access.scope === 'device';
     // device 的 disableMcp:false 不能重新打开宿主命令；自定义 MCP 仅 admin 可执行。
     const allowMcp = !restrictedDevice && input.disableMcp !== true;
@@ -1511,6 +1692,126 @@ export class AgentHost {
      */
     const turnCalibers: CaliberNote[] = (session.calibers ?? []).map((note) => ({ ...note }));
     const statusValueCache = new Map<string, string[]>();
+    /**
+     * 本步提示词的组装：schema 段、命令指令、brief、早前会话摘要、能力目录。
+     *
+     * 提到 runtime 之外只多了一层命名：宿主需要在开工前量出它到底多大
+     * （`promptTokensOf`），而提示词占用决定历史预算与压缩线。留在对象字面量里
+     * 就没法在构造 runtime 之前调用它。
+     */
+    type SystemView = Pick<AgentRunInput, 'mode' | 'userText'> & { caliberNotes: CaliberNote[]; plan?: AgentPlanItem[] };
+    /** runtime 每一步传进来的形状只有这几样，宿主自己量提示词时也按同一形状造。 */
+    const systemView = (run: AgentRunInput): SystemView => ({ mode: run.mode, userText: run.userText, caliberNotes: run.context.caliberNotes ?? [], plan: run.context.plan });
+    const composeSystem = (view: SystemView): string => {
+      const base = buildSystemPrompt({
+        connection: conn,
+        databases: schemas,
+        memories: memoryContext,
+        glossary: recall.glossary,
+        sqlExamples: recall.sqlExamples,
+        context: businessContext,
+        mode: view.mode,
+        attachmentTables,
+        question: view.userText,
+        contextWindow: profile?.contextWindow,
+        maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
+        // /init 落盘的表用途分档：决定 schema 段每张表的展开形状。brief 早于分档
+        // 功能（没有 table_tiers）时为 undefined，prompt 退回旧的窗口聚焦逻辑。
+        tiers: brief?.meta.tiers,
+        // 人已确认的口径（docs/28 C2）。每次重新取：runtime 在回合内会往同一个数组
+        // 追加，下一次模型调用必须看得到，否则澄清就白问了。
+        caliberNotes: view.caliberNotes,
+        // 当前计划（docs/32 C2）：runtime 每次 update_plan 会整体替换 context.plan。
+        // 渲染在这里，压缩折叠掉 update_plan 那对消息后模型仍看得到条目原文。
+        plan: view.plan,
+      });
+      const extra: string[] = [];
+      if (intent) {
+        extra.push(intent.instruction);
+        // 模型没有时钟：日期话术必须由网关解析成确定边界，否则「本周」「上月」全靠猜。
+        const period = resolvePeriod({ topic: text });
+        if (intent.id === 'report') {
+          extra.push(formatPeriodForPrompt(period));
+          if (reportBrief) extra.push(formatReportBriefForPrompt(reportBrief));
+          extra.push(
+            `## Report period rules\nEvery query in this report must stay inside ${period.current.from} ~ ${period.current.to}` +
+              (period.previous ? `; the baseline is ${period.previous.from} ~ ${period.previous.to} (${period.previous.label.split('（')[0]?.trim()}).` : '.') +
+              ' If the user explicitly names a different period, follow the user and state the window you used.',
+          );
+        } else {
+          extra.push(`## Clock\nToday is ${period.today}. Resolve relative periods ("this week", "last month", "近 7 天") into exact dates before querying, and state the dates you used.`);
+        }
+      }
+      if (brief) extra.push(briefPromptBlock(brief));
+      if (sessionForAudit.summary) extra.push(`## Earlier session summary\n${sessionForAudit.summary}`);
+      if (schemaError) extra.push(`## Schema loading warning\n${schemaError}`);
+      if (settings.features.mcp && allowMcp) extra.push(mcpPromptBlock(this.opts.store));
+      // 能力目录是常量开销（12 条约 1.4k token），本地推理器用不到，跳过。
+      if (!restrictedDevice && settings.agent.provider !== 'local') extra.push(capabilityPromptBlock());
+      if (settings.agent.provider === 'local') {
+        extra.push('## Runtime\nYou are running with the built-in offline demo model. Keep to clear, rule-parsable instructions; if a request is ambiguous, explain what you can do.');
+      }
+      return `${base}\n${extra.join('\n\n')}`;
+      };
+
+    /**
+     * 提示词（system + 本回合下发的工具 schema）的实测 token 占用。
+     *
+     * 用实测而不是设置里的固定余量：schema 段展开到什么程度、装不装能力目录、早前会话摘要
+     * 多长，都是运行期才知道的。宽库上固定 8000 会被吃穿，历史预算于是被高估——
+     * 压缩自认达标，请求仍被服务商以 context 超限拒掉。
+     */
+    const promptCost = () => promptTokensOf(composeSystem({ mode, userText: text, caliberNotes: turnCalibers }), allowedTools);
+    /**
+     * 本回合的两条压缩线（触发 / 目标），与 historyTokenBudget 同源：阈值百分比、窗口、
+     * 输出上限、实测提示词占用四者共用一套算术（contextLinesOf）。以前这里各算各的，
+     * 阈值调高时两条线会互换，压缩每轮都动但每轮都还超。
+     */
+    const contextLines = (measured?: number) => contextLinesOf({
+      contextWindow: profile?.contextWindow,
+      maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
+      percent: settings.agent.compactionThreshold,
+      // 优先用 runtime 本步实测的提示词占用（它含计划段，宿主这边量的是开工那一刻的）；
+      // 开工前那次裁剪没有实测值，退回自己拼一遍。
+      promptTokens: measured && measured > 0 ? measured : promptCost(),
+    });
+    // 历史按**目标线**裁：还原的历史 + 本回合新增往返合计不该超过触发线，开局就要给
+    // 本回合留出增长空间，否则第一次工具往返把提示词一叠加，中途压缩立刻被顶响。
+    const historyLines = contextLines();
+    const historyPromptCost = promptCost();
+    /** 还原层这一刀压缩的账（无刀则缺席），下面与条数窗口合成一条 `compacted` 事件。 */
+    let historyCut: CompactionCut | undefined;
+    const compacted = compactProviderHistory(history, Math.max(1, historyLines.target - historyPromptCost), historyPointer, (cut) => {
+      historyCut = cut;
+    });
+    // 还原层少了历史就发一条事件（docs/32 C10）：这一层发生在模型开工之前，界面上本来
+    // 完全看不见——不落账的话，「这一回合为什么比上一回合短、最早那段还在不在」无人能答。
+    // 两笔账分开报口径：条数窗口按**落库消息**计（连进预算计算的机会都没有），
+    // 预算裁剪按**下发给模型的消息**计。合成一条会逼两边共用一个下标空间，说不清。
+    const windowDropped = historyMessages.length - historyWindow.count;
+    if (historyCut || windowDropped > 0) {
+      wrappedEmit({
+        type: 'compacted',
+        layer: 'history',
+        droppedMessages: (historyCut?.dropped ?? 0) + windowDropped,
+        groups: historyCut?.groups ?? 0,
+        downgraded: historyCut?.downgraded ?? 0,
+        freedTokens: historyCut?.freedTokens ?? 0,
+        // 只有预算裁剪那一刀有「第几条起还在」可说（它对着的是下发序列）；
+        // 条数窗口少的是最老的那些落库消息，下标空间和下发序列不同，留 0 表示不宣称。
+        keptFrom: historyCut?.keptFrom ?? 0,
+        recovered: historyCut?.recovered ?? true,
+        trigger: Math.max(0, historyLines.trigger - historyPromptCost),
+        target: Math.max(1, historyLines.target - historyPromptCost),
+        // 条数窗口与预算窗口哪一手先起效（docs/32 C9）：阈值调大却毫无变化时原因在这。
+        limitedBy: historyWindow.reason,
+      });
+    }
+
+    // 本回合拿到的交接摘要（C8 素材）：有它就代替 Q/A 行滚进会话摘要——复用同一次模型调用，
+    // 不为会话摘要再花一次钱。
+    const turnHandoffNotes: string[] = [];
+
     const runtime = new AgentRuntime({
       provider,
       maxSteps,
@@ -1518,15 +1819,32 @@ export class AgentHost {
       maxTokens: maxOutputTokensOf(settings.agent, profile),
       // 单条工具结果给模型看的字符预算：窗口越大开局给得越多，跑到后半程按已用 tokens
       // 自动收窄。没填档案时按默认档位（256K/32K）算——就是设置页输入框里预填的那两个数。
-      resultCharBudget: (usedTokens) =>
+      // 截断/降级的结果里留取回指针（docs/32 C7）。只有真落进 tool_runs 的调用才给：
+      // 拦截类结果（计划、权限拒绝）与未落库的命令回合取不回，给了就是让模型去调一个查不到的 id。
+      resultPointer: (callId) => (toolRunCallIds.has(callId) ? fetchResultPointer(callId) : undefined),
+      resultCharBudget: (pressure) =>
         modelResultCharBudget({
           contextWindow: profile?.contextWindow,
           maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
-          usedTokens,
+          usedTokens: pressure.usedTokens,
+          promptTokens: pressure.promptTokens,
         }),
-      // 长回合的中途压缩线：contextTokens 超过它时折叠最早的工具往返，防止窗口顶穿。
+      // 中途压缩的**触发线**：占用越过它时折叠最早的工具往返，防止窗口顶穿。
       // 没填档案也开着（按默认档位算）——以前这条在最常见配置下是关的。
-      contextTokenBudget: midContextTokenBudget(profile?.contextWindow, maxOutputTokensOf(settings.agent, profile)),
+      contextTokenBudget: (pressure) => contextLines(pressure.promptTokens).trigger,
+      // 压到**目标线**才停手（滞回）；两条线随本步实测提示词占用每步重算。
+      contextTokenTarget: (pressure) => contextLines(pressure.promptTokens).target,
+      // C3 第二层：被折叠的原文交给一次性的模型摘要，把机械说明换成模型写的正文。
+      // 离线 provider / 失败 / 超时都返回 undefined，窗口保持机械版（不变量 6）。
+      handoffNote: async (info) => {
+        const note = await summarizeHandoffNote(settings, info.folded, {
+          budgetTokens: info.budgetTokens,
+          engine: info.engine,
+          signal: info.signal,
+        });
+        if (note) turnHandoffNotes.push(note);
+        return note;
+      },
       // token 预算（docs/28 C7）：超限不是掐断，是在下一个工具调用前问一句。
       // 基准取回合开始时会话里已存的累计量——本回合结束时还要再累加一次，
       // 若从会话的实时值取，同一批 token 会被算两遍。
@@ -1535,54 +1853,7 @@ export class AgentHost {
       sessionTokensUsed: (session.tokensIn ?? 0) + (session.tokensOut ?? 0),
       reasoning: activeReasoningTier(settings.agent, profile),
       generateId: () => randomUUID(),
-      buildSystem: (run: AgentRunInput) => {
-        const base = buildSystemPrompt({
-          connection: conn,
-          databases: schemas,
-          memories: memoryContext,
-          glossary: recall.glossary,
-          sqlExamples: recall.sqlExamples,
-          context: businessContext,
-          mode: run.mode,
-          attachmentTables,
-          question: run.userText,
-          contextWindow: profile?.contextWindow,
-          maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
-          // /init 落盘的表用途分档：决定 schema 段每张表的展开形状。brief 早于分档
-          // 功能（没有 table_tiers）时为 undefined，prompt 退回旧的窗口聚焦逻辑。
-          tiers: brief?.meta.tiers,
-          // 人已确认的口径（docs/28 C2）。每次重新取：runtime 在回合内会往同一个数组
-          // 追加，下一次模型调用必须看得到，否则澄清就白问了。
-          caliberNotes: run.context.caliberNotes,
-        });
-        const extra: string[] = [];
-        if (intent) {
-          extra.push(intent.instruction);
-          // 模型没有时钟：日期话术必须由网关解析成确定边界，否则「本周」「上月」全靠猜。
-          const period = resolvePeriod({ topic: text });
-          if (intent.id === 'report') {
-            extra.push(formatPeriodForPrompt(period));
-            if (reportBrief) extra.push(formatReportBriefForPrompt(reportBrief));
-            extra.push(
-              `## Report period rules\nEvery query in this report must stay inside ${period.current.from} ~ ${period.current.to}` +
-                (period.previous ? `; the baseline is ${period.previous.from} ~ ${period.previous.to} (${period.previous.label.split('（')[0]?.trim()}).` : '.') +
-                ' If the user explicitly names a different period, follow the user and state the window you used.',
-            );
-          } else {
-            extra.push(`## Clock\nToday is ${period.today}. Resolve relative periods ("this week", "last month", "近 7 天") into exact dates before querying, and state the dates you used.`);
-          }
-        }
-        if (brief) extra.push(briefPromptBlock(brief));
-        if (sessionForAudit.summary) extra.push(`## Earlier session summary\n${sessionForAudit.summary}`);
-        if (schemaError) extra.push(`## Schema loading warning\n${schemaError}`);
-        if (settings.features.mcp && allowMcp) extra.push(mcpPromptBlock(this.opts.store));
-        // 能力目录是常量开销（12 条约 1.4k token），本地推理器用不到，跳过。
-        if (!restrictedDevice && settings.agent.provider !== 'local') extra.push(capabilityPromptBlock());
-        if (settings.agent.provider === 'local') {
-          extra.push('## Runtime\nYou are running with the built-in offline demo model. Keep to clear, rule-parsable instructions; if a request is ambiguous, explain what you can do.');
-        }
-        return `${base}\n${extra.join('\n\n')}`;
-      },
+      buildSystem: (run: AgentRunInput) => composeSystem(systemView(run)),
       tools: allowedTools,
       getTool: (name) => allowedTools.some((tool) => tool.name === name) ? getTool(name) : undefined,
       estimateImpact: (call, risk, input) => this.estimateImpact(call, risk, input, conn),
@@ -1771,8 +2042,15 @@ export class AgentHost {
           });
         }
         const previous = store.getSession(sessionId);
-        const summaryLine = `Q: ${text.slice(0, 200)}\nA: ${result.text.slice(0, 400)}`;
-        const summary = `${previous?.summary ? `${previous.summary}\n---\n` : ''}${summaryLine}`.slice(-6000);
+        // C8：滚动摘要按固定字段合并，超预算从最老的条目往下丢，GOAL 节不参与淘汰。
+        // 原先的 `slice(-6000)` 在头部砍——会话越长，最初的口径与用户纠偏丢得越干净。
+        // 本回合若出了交接摘要就用它当素材（已是浓缩版，带口径/数字/写操作），否则退回 Q/A 行。
+        const added = turnHandoffNotes.length
+          ? turnHandoffNotes.map((note) => note.split('\n').filter((line) => !line.startsWith(HANDOFF_NOTE_PREFIX)).join('\n')).join('\n')
+          : `Q: ${text.slice(0, 200)}\nA: ${result.text.slice(0, 400)}`;
+        // 存量摘要是 `---` 分隔的 Q/A 纯文本：丢掉分隔符即可按固定字段读入（旧条目落进 GOAL）。
+        const carried = (previous?.summary ?? '').split('\n').filter((line) => line.trim() !== '---').join('\n');
+        const summary = rollSessionSummary(carried, added, sessionSummaryTokenBudget(contextLines().target));
         store.updateSession(sessionId, {
           status: turn.deadlineExpired ? 'error' : result.status === 'done' ? 'done' : result.status === 'aborted' ? 'aborted' : 'error',
           summary,

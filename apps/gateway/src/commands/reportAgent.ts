@@ -6,13 +6,16 @@ import {
   createProvider,
   formatBusinessContext,
   formatPeriodForPrompt,
+  formatPlanForPrompt,
   getModelProfile,
   getTool,
   maxOutputTokensOf,
-  midContextTokenBudget,
+  contextLinesOf,
+  promptTokensOf,
   modelResultCharBudget,
   providerTools,
   resolvePeriod,
+  type AgentPlanItem,
   type CommandSourceInput,
   type ProviderTool,
   type ReportActionItem,
@@ -713,6 +716,9 @@ Rules:
 - Example KPI block: {"kind":"metric","metrics":[{"label":"订单额","value":1234567.89,"unit":"元","resultRef":"<id>","baseline":1100000.5,"baselineLabel":"环比 上周","baselineResultRef":"<id2>","goodDirection":"up"}]}
 - After compose_report succeeds, give one short sentence. Reply in the user's language.`;
 
+  // 开工前的提示词占用基线：没有 runtime 实测值时用它算两条压缩线（docs/32 C1）。
+  const reportPromptTokens = promptTokensOf(system, providerToolsForReport());
+
   let captured: ReportSpec | undefined;
   let composeError = '';
   let rejections = 0;
@@ -721,22 +727,40 @@ Rules:
   const toolNumbers = new Map<string, Set<number>>();
   const evidence = new Map<string, ReportEvidence>();
   const maxReportSteps = Math.min(40, Math.max(20, (settings.agent.maxSteps || 12) * 2));
+  /**
+   * 带当前计划的提示词（docs/32 C2）。计划条目挂在 runtime 每步递进来的
+   * `context.plan` 上，渲染在提示词末尾，压缩折叠掉 update_plan 往返后模型仍看得见。
+   */
+  const systemFor = (plan?: AgentPlanItem[]): string => {
+    const block = formatPlanForPrompt(plan);
+    return block ? [system, block].join('\n\n') : system;
+  };
+  const reportLines = (measured?: number) => contextLinesOf({
+    contextWindow: profile?.contextWindow,
+    maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
+    percent: settings.agent.compactionThreshold,
+    promptTokens: measured && measured > 0 ? measured : reportPromptTokens,
+  });
   const runtime = new AgentRuntime({
     provider,
     maxSteps: maxReportSteps,
     temperature: settings.agent.temperature,
     maxTokens: maxOutputTokensOf(settings.agent, profile),
-    resultCharBudget: (usedTokens) =>
+    resultCharBudget: (pressure) =>
       modelResultCharBudget({
         contextWindow: profile?.contextWindow,
         maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
-        usedTokens,
+        usedTokens: pressure.usedTokens,
+        promptTokens: pressure.promptTokens,
       }),
-    contextTokenBudget: midContextTokenBudget(profile?.contextWindow, maxOutputTokensOf(settings.agent, profile)),
+    // 报告的提示词是常量字符串，占用直接量出来（约 2k token，写死会低估）。
+    // 触发线/目标线同源，与桌面端问数走同一套阈值口径。
+    contextTokenBudget: (pressure) => reportLines(pressure.promptTokens).trigger,
+    contextTokenTarget: (pressure) => reportLines(pressure.promptTokens).target,
     generateId: () => randomUUID(),
     tools: providerToolsForReport(),
     getTool: (name) => TOOL_DEFS.get(name),
-    buildSystem: () => system,
+    buildSystem: (run) => systemFor(run.context.plan),
     requestApproval: async () => ({ decision: 'deny', scope: 'once' }),
     emit: (event) => {
       if (event.type === 'tool_result' && event.tool === 'compose_report' && !event.result.ok) {

@@ -5,6 +5,7 @@ import type {
   AgentPlanItem,
   ConnectionConfig,
   DatabaseSchema,
+  Engine,
   Environment,
   Memory,
   PermissionMode,
@@ -73,6 +74,20 @@ export interface ToolDefinition {
   summarize?: (args: Record<string, unknown>) => string;
 }
 
+/**
+ * 一个 step 的上下文压力，由 runtime 在每次模型调用前算好传给宿主侧的预算函数。
+ *
+ * `promptTokens` 是对**本步真正要发出去的** system + 工具 schema 的实测估算，不是常量兜底：
+ * 固定余量在窄库上够用，在几十张表展开列 + 能力目录 + 40 多个工具 schema 的宽库上会被吃穿，
+ * 于是预算被高估、压缩自认达标而请求仍顶穿窗口。
+ */
+export interface ContextPressure {
+  /** 当前上下文占用：服务商上报的 tokensIn 与本地估算取较大者。 */
+  usedTokens: number;
+  /** 本步提示词（system + 工具 schema）的估算占用。 */
+  promptTokens: number;
+}
+
 export interface ProviderTool {
   name: string;
   description: string;
@@ -124,6 +139,14 @@ export interface AgentContextData {
    * 否则换一种模型口径就丢。runtime 在回合内会往这个数组里追加。
    */
   caliberNotes?: CaliberNote[];
+  /**
+   * 当前任务计划（docs/32 C2）。runtime 在每次 `update_plan` 时整体替换它。
+   *
+   * 与 caliberNotes 同一手法：宿主在 `buildSystem` 里按引用读，于是计划渲染进 system、
+   * 不再寄生于会被中途压缩折叠的那对消息。渲染与否由宿主决定（都渲染 update_plan 的宿主
+   * 才需要），所以这里只是可选字段。
+   */
+  plan?: AgentPlanItem[];
   /** 回复语言。离线推理器的文案按它切换；云端模型由 system prompt 决定。 */
   locale?: 'zh' | 'en';
 }
@@ -341,6 +364,39 @@ export function isUnfinishedStop(reason: AgentStopReason | undefined): boolean {
   return Boolean(reason && (UNFINISHED_STOP_REASONS as readonly string[]).includes(reason));
 }
 
+/**
+ * 一次上下文压缩的账（docs/32 C10）。
+ *
+ * 同一个形状既走事件、也落库到 `AgentMessageBlock.compaction`，所以类型只写一处：
+ * 界面上「折叠了几段」与记录里「当时折了几段」不能各说一套。
+ *
+ * 字段口径：
+ * - `droppedMessages` / `groups`：净少掉的消息条数 / 被整组归档的工具往返数（界面上的「N 段」用后者）。
+ * - `downgraded`：被降级（只留结论与 SQL、删掉数据行）的结果条数——内容没丢，正文变薄。
+ * - `freedTokens`：本次腾出的窗口占用。
+ * - `keptFrom`：压缩后窗口里第一条消息在**原始历史**里的下标，即「从第几条开始还在」。
+ *   有它用户才知道「最早那句口径还在不在」，没有它「丢了什么」只能靠猜。
+ * - `recovered`：被折掉的内容是否还能取回（降级留下的取回指针，或写操作根本不会折）。
+ *   它是「压缩是不是丢了事实」与「只是暂时没摊开」的分界。
+ * - `trigger` / `target`：本回合的触发线与目标线（tokens），界面能说清「压到多少才算完」。
+ * - `layer`：哪一层做的压缩——`mid` 是回合中途，`history` 是跨回合还原时。
+ *   后者用户从来看不见（它发生在模型开工之前），但它同样在丢历史。
+ * - `limitedBy`：还原层「为什么只装了这些条」的真实生效原因（docs/32 C9）：
+ *   `count-cap` 是条数封顶（调阈值也没用），`target-tokens` 是预算算出来的条数，`all` 是全量载入。
+ */
+export interface AgentCompactionStat {
+  droppedMessages: number;
+  groups: number;
+  downgraded: number;
+  freedTokens: number;
+  keptFrom: number;
+  recovered: boolean;
+  trigger: number;
+  target: number;
+  layer: 'mid' | 'history';
+  limitedBy?: 'all' | 'target-tokens' | 'count-cap';
+}
+
 export type AgentEvent =
   | { type: 'start'; turnId: string; sessionId: string; model: string }
   | { type: 'text_delta'; text: string }
@@ -373,6 +429,17 @@ export type AgentEvent =
   | { type: 'clarification_resolved'; id: string; answer: ClarificationAnswer }
   | { type: 'plan'; items: AgentPlanItem[] }
   | { type: 'memory_used'; memories: { id: string; title: string; kind: string }[] }
+  /**
+   * 本回合的上下文压缩账，回合结束时发一次（多次折叠合并成一条）。
+   *
+   * 为什么要有结构化事件：以前只有一句 text_delta，界面只能把它当正文渲染，
+   * 用户看到的是「突然冒出来一句方括号说明」，而真正想知道的三件事——丢了什么、
+   * 还剩什么、是不是该换个更大的模型——一个都答不上来。丢了数字与释放的 token
+   * 也进不了统计，「压缩是不是太激进了」永远只能靠猜。
+   *
+   * 字段口径见 `AgentCompactionStat`（同一形状还要落库，两边必须同步）。
+   */
+  | ({ type: 'compacted' } & AgentCompactionStat)
   | { type: 'suggestions'; items: QuestionSuggestion[] }
   /** 单次模型调用的用量；一次 agent 回合可能因为多步工具循环而发出多次。 */
   | ({ type: 'usage'; durationMs: number } & ProviderUsage)
@@ -471,14 +538,31 @@ export interface AgentRuntimeDeps {
    * 上下文走（开局给得多，越跑越紧），上层通常按「窗口 − 已用 − 输出 − 提示词余量」推。
    * 省略时 runtime 用固定的 16000 兜底。
    */
-  resultCharBudget?: (usedContextTokens: number) => number;
+  resultCharBudget?: (pressure: ContextPressure) => number;
+  /**
+   * 取回指引（docs/32 C7）：这条调用的完整结果是否真能按 id 取回。宿主确认「结果已落库
+   * 且 `fetch_result` 确实下发给模型」时才返回文案，否则返回 undefined，指引退回
+   * 「带 LIMIT/OFFSET 重查」。截断只写「被截了」而不写「怎么拿回来」，模型只能反复补问。
+   */
+  resultPointer?: (callId: string) => string | undefined;
   /**
    * 本回合累积的可控词元预算。上下文占用触及它时，runtime 会压缩/丢弃最早的
    * 工具结果，保证长回合（尤其 maxSteps=0 无限制）不会把窗口顶穿、也不会在
    * 循环中途被服务商硬截断。省略时不做中途压缩（行为与改造前一致）。
    * 0 或空也表示「不设限、不压缩」。
+   *
+   * 传函数时 runtime **每步重算**并传入本步压力：压缩线取决于提示词实测占用
+   * （schema 展开程度、计划段长度都会随回合变化），一次性算成常量就退回旧口径。
    */
-  contextTokenBudget?: number;
+  contextTokenBudget?: number | ((pressure: ContextPressure) => number);
+  /**
+   * 压缩**目标线**：折叠到本地估算低于这条线才停手。缺省时等于触发线（旧行为）。
+   *
+   * 两条线相等时，压缩刚好压到线下、下一步立刻又越线，于是每个 step 都压一次：
+   * 每压一次都要重发整个提示词，缓存全废，而且最早的历史在几步内被吃光。
+   * 留出这段差就是滞回，取值由 `contextLinesOf` 与触发线同源算出（见 TARGET_SHARE）。
+   */
+  contextTokenTarget?: number | ((pressure: ContextPressure) => number);
   /**
    * 单回合 token 预算（输入+输出合计）。0/未填表示不限。
    *
@@ -494,6 +578,20 @@ export interface AgentRuntimeDeps {
   sessionTokensUsed?: number;
   /** 单会话 token 预算（含本回合已烧掉的）。0/未填表示不限。 */
   sessionTokenBudget?: number;
+  /**
+   * 交接摘要（docs/32 C3 第二层）：机械压缩折叠掉一段原文后，runtime 把那些原文交给宿主，
+   * 由宿主做一次一次性模型调用，把窗口里那条机械说明换成模型写的正文。
+   *
+   * runtime 自己不碰 provider：摘要是增强不是必需，离线 provider、调用失败、超时三种情况
+   * 都必须原样退回机械版（不变量 6）。返回空/undefined 即保持机械说明。
+   * 省略时永远停在第一层，与 provider 为 local 时同义。
+   */
+  handoffNote?: (info: {
+    folded: ProviderMessage[];
+    budgetTokens: number;
+    engine?: Engine;
+    signal?: AbortSignal;
+  }) => Promise<string | undefined>;
   reasoning?: ProviderReasoning;
   /** 本轮下发给模型的工具；缺省使用全局 40+ 工具目录。 */
   tools?: ProviderTool[];

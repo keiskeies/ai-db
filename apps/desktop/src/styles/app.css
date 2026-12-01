@@ -846,6 +846,13 @@ table.designer-grid { width: 100%; min-width: 700px; border-collapse: separate; 
 .turn-step .step-text { padding: 1px 0; }
 /* 旧数据那条形：工具卡不折（外层已经有一个「执行过程」了），只需要竖着排开 */
 .turn-tools { display: flex; flex-direction: column; gap: 6px; }
+/**
+ * 压缩账一行（docs/32 C10）：虚线框与「思考过程」同族——它是过程说明，不是结论。
+ * 用 --warning 点一下，是因为压缩确实丢了东西（数据行要重查），不该长得像正常输出。
+ */
+.turn-compaction { border: 1px dashed color-mix(in srgb, var(--warning) 32%, var(--border-strong)); border-radius: var(--radius-md); background: var(--bg-app); }
+.turn-compaction summary { cursor: pointer; padding: 5px 9px; color: var(--text-muted); font-size: 10.5px; display: flex; align-items: center; gap: 5px; }
+.turn-compaction .turn-compaction-detail { padding: 0 10px 8px; color: var(--text-muted); font-size: 10.5px; line-height: 1.65; white-space: pre-wrap; }
 .turn-end { display: flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 10px; }
 .turn-end::before, .turn-end::after { content: ''; height: 1px; background: var(--border-subtle); flex: 1; }
 .typing-caret { display: inline-block; width: 6px; height: 13px; background: var(--agent); margin-left: 2px; vertical-align: -1px; animation: blink 1s step-end infinite; }

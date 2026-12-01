@@ -39,7 +39,7 @@ export const AGENT_TOOL_GROUPS: AgentToolGroup[] = [
   { id: 'compare', label: '对比与迁移', tools: ['schema_diff', 'recon_data', 'transfer_data'] },
   { id: 'pipeline', label: '数据流处理', tools: ['manage_pipeline'] },
   { id: 'ops', label: '运维', tools: ['backup_database'] },
-  { id: 'plan', label: '计划与记忆', tools: ['update_plan', 'memory_write', 'memory_search'] },
+  { id: 'plan', label: '计划与记忆', tools: ['update_plan', 'memory_write', 'memory_search', 'fetch_result'] },
   {
     id: 'skill',
     label: 'Skill',
@@ -76,6 +76,7 @@ for (const group of AGENT_TOOL_GROUPS) {
 /** Extra gates that are per-tool rather than per-risk. */
 const TOOL_NOTES: Record<string, string> = {
   run_sql: '多语句写脚本受 设置 → 查询「允许多语句」约束',
+  fetch_result: '只能取回本会话已落库的结果，且受结果保留条数限制；取不到就带 LIMIT 重查',
   mcp_call: '省略 server 时按内置工具名反推所属 Server',
 };
 

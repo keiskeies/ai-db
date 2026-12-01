@@ -110,6 +110,9 @@ const makeStyles = () => StyleSheet.create({
   turnEnd: { color: colors.muted, fontSize: 9.5, textAlign: 'center', marginTop: 4 },
 
   thinking: { borderWidth: 1, borderStyle: 'dashed', borderColor: colors.borderStrong, borderRadius: radius.sm, padding: 8, backgroundColor: colors.panel },
+  // 压缩账（docs/32 C10）：与思考过程同族的虚线框——它是过程说明，不是结论；
+  // 描边偏 warning，因为压缩确实丢了东西（数据行要重查），不该长得像正常输出。
+  compaction: { borderWidth: 1, borderStyle: 'dashed', borderColor: colors.warning, borderRadius: radius.sm, padding: 8, backgroundColor: colors.panel },
   jumpWrap: { position: 'absolute', left: 0, right: 0, bottom: 12, alignItems: 'center' },
   jumpButton: { flexDirection: 'row', alignItems: 'center', gap: 5, height: 30, paddingHorizontal: 12, borderRadius: 999, borderWidth: 1, borderColor: colors.borderStrong, backgroundColor: colors.elevated, shadowColor: '#000', shadowOpacity: 0.28, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 4 },
   jumpText: { color: colors.secondary, fontSize: 10.5 },

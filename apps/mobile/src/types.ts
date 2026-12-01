@@ -1,4 +1,4 @@
-import type { AgentAbortCause, AgentPlanItem, AgentStopReason, Clarification, ClarificationAnswer, ProviderUsage, QueryBatchResult, QuestionSuggestion, Risk, ToolResult } from '@aidb/core';
+import type { AgentAbortCause, AgentCompactionStat, AgentPlanItem, AgentStopReason, Clarification, ClarificationAnswer, ProviderUsage, QueryBatchResult, QuestionSuggestion, Risk, ToolResult } from '@aidb/core';
 
 export type TabKey = 'chat' | 'data' | 'tools' | 'me';
 
@@ -17,7 +17,9 @@ export type TimelineItem =
   | { kind: 'thinking'; text: string; step?: number }
   | { kind: 'text'; text: string; step?: number }
   | { kind: 'tool'; callId: string }
-  | { kind: 'clarify'; clarificationId: string };
+  | { kind: 'clarify'; clarificationId: string }
+  /** 压缩账自带数值（docs/32 C10），不需要另开一张表按下标找回。 */
+  | { kind: 'compaction'; stat: AgentCompactionStat };
 
 /** 挂在回合里的口径澄清卡（docs/28 C2）：答案到达前 answer 缺省。 */
 export interface LiveClarification {

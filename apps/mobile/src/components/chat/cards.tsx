@@ -1,14 +1,14 @@
 import React from 'react';
 import { Image, Pressable, ScrollView, View } from 'react-native';
 import { Check, ChevronRight, ImagePlus, Loader2, Target, X } from 'lucide-react-native';
-import type { AgentPlanItem, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
+import type { AgentCompactionStat, AgentPlanItem, Clarification, ClarificationAnswer, Risk, ToolResult } from '@aidb/core';
 import type { LiveTool } from '../../types';
 import { colors, riskColor, riskLabels } from '../../theme';
 import { styles } from '../../styles';
 import { Text } from '../base';
 import type { ChartShape } from '../chart/model';
 import { MobileChart } from '../chart/MobileChart';
-import { caliberAnswerOf } from './turnModel';
+import { caliberAnswerOf, compactionDetailOf, compactionLabelOf } from './turnModel';
 import type { BridgeClient } from '../../bridge';
 
 function ChatImage({ client, attachmentId }: { client: BridgeClient; attachmentId: string }) {
@@ -64,6 +64,17 @@ export function ThinkingBlock({ text }: { text: string }) {
     <Pressable style={styles.thinking} onPress={() => setOpen(!open)}>
       <Text style={styles.listMeta}>{open ? '▾' : '▸'} 思考过程</Text>
       {open ? <Text style={[styles.listMeta, { marginTop: 5, lineHeight: 17 }]}>{text}</Text> : null}
+    </Pressable>
+  );
+}
+
+/** 压缩账一行（docs/32 C10）：折一行读数，点开才看压了哪几段、数据行还能不能取回。 */
+export function CompactionLine({ stat }: { stat: AgentCompactionStat }) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <Pressable testID="m-compaction" style={styles.compaction} onPress={() => setOpen(!open)}>
+      <Text style={styles.listMeta}>{open ? '▾' : '▸'} {compactionLabelOf(stat)}</Text>
+      {open ? <Text style={[styles.listMeta, { marginTop: 5, lineHeight: 17 }]}>{compactionDetailOf(stat)}</Text> : null}
     </Pressable>
   );
 }

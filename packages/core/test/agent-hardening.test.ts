@@ -452,9 +452,14 @@ test('极端压缩超过删除轮次上限时也不会保留无宿主 tool', asy
   assert.equal(outcome.status, 'done');
   const second = provider.requests[1];
   assert.ok(second);
-  assert.equal(second.messages.some((message) => message.role === 'tool'), false, '极端兜底不能把末尾 tool 单独留下');
+  // 极端兜底保的是「历史起点 + 最近一组往返 + 当前提问」，不是把工具消息清空：
+  // 本轮刚跑完的那一段正是回答当前提问唯一的素材，删了模型就只能重跑一遍查询。
+  // 所以这里查的是账目而不是条数——旧历史都没了，且留下的 tool 都有宿主。
   const hosts = new Set(second.messages.flatMap((message) => message.role === 'assistant' ? (message.toolCalls ?? []).map((call) => call.id) : []));
-  for (const message of second.messages) if (message.role === 'tool') assert.ok(hosts.has(message.toolCallId));
+  assert.ok(hosts.has('new'), '最近一组往返必须留下（否则模型会重跑刚跑完的查询）');
+  assert.equal(second.messages.some((message) => message.content === 'old question'), true, '历史起点要留下');
+  assert.equal(second.messages.filter((message) => message.role === 'tool').length, 1, '201 段旧往返应当全被折掉');
+  for (const message of second.messages) if (message.role === 'tool') assert.ok(message.toolCallId && hosts.has(message.toolCallId), '极端兜底不能把末尾 tool 单独留下');
 });
 
 test('长回合压缩整组删除 assistant+tool，不产生孤儿 tool 消息', async () => {
@@ -480,10 +485,14 @@ test('长回合压缩整组删除 assistant+tool，不产生孤儿 tool 消息',
   assert.equal(outcome.status, 'done');
   const second = provider.requests[1];
   assert.ok(second, '应有第二次模型调用');
-  second.messages.forEach((m, i) => {
-    if (m.role === 'tool') {
-      const prev = second.messages[i - 1];
-      assert.ok(prev && prev.role === 'assistant' && 'toolCalls' in prev && prev.toolCalls?.length, '压缩后出现孤儿 tool 消息');
-    }
-  });
+  // 「tool 的前一条必须是 assistant」这条写法本身就错：一步发两个工具时，第二条结果
+  // 前面是第一条结果。按宿主配对查（与 compactMessages 内部同一口径）。
+  let hosts = new Set<string>();
+  for (const message of second.messages) {
+    if (message.role === 'assistant') hosts = new Set((message.toolCalls ?? []).map((call) => call.id));
+    else if (message.role === 'tool') {
+      assert.ok(message.toolCallId && hosts.has(message.toolCallId), '压缩后出现孤儿 tool 消息');
+      hosts.delete(message.toolCallId);
+    } else hosts = new Set();
+  }
 });
