@@ -27,6 +27,28 @@ test('同一个 tool call id 重复上报时不丢记录、不抛错', () => {
   }
 });
 
+test('按 id 取回结果时，模型给的 id 里的 LIKE 通配符不当通配符用', () => {
+  // 主键退让查询用的是 LIKE（`<id>#%`）。id 由模型提供（fetch_result 的 callId），
+  // 里面出现 `_` / `%` 就退化成通配符：`call_1` 会命中 `callX1#…`，取回的是**别的调用**
+  // 的结果——模型拿假数据当真话讲，比查不到更糟。查不到才是正确答案。
+  const dir = tempDir();
+  const store = new Store(join(dir, 'aidb.db'), 'secret');
+  try {
+    const session = store.createSession({ database: 'escape' });
+    store.addToolRun({ id: 'callX1#a1b2c3d4', sessionId: session.id, tool: 'run_sql', result: { ok: true, summary: '别的调用' }, status: 'ok' });
+    store.addToolRun({ id: 'pct_2#deadbeef', sessionId: session.id, tool: 'run_sql', result: { ok: true, summary: '按渠道拆' }, status: 'ok' });
+    assert.equal(store.getToolRun('call_1', session.id), undefined, 'call_1 不该通配命中 callX1#…');
+    assert.equal(store.getToolRun('pct%2', session.id), undefined, '含 % 的 id 不该通配命中 pct_2#…');
+    // 转义只吃掉通配符，正常的带后缀退让照常工作（tool call id 复用时主键会带 #随机后缀）。
+    store.addToolRun({ id: 'call_7#11111111', sessionId: session.id, tool: 'run_sql', result: { ok: true, summary: '退让后的那一条' }, status: 'ok' });
+    assert.ok(JSON.stringify(store.getToolRun('call_7', session.id)?.result).includes('退让后的那一条'), '精确命中落空时仍要按 # 前缀取到退让行');
+    assert.equal(store.getToolRun('call_7', 'other-session'), undefined, '跨会话取读仍然是越权');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('主键冲突的退让只针对唯一约束，其它错误照常抛出', () => {
   const dir = tempDir();
   const store = new Store(join(dir, 'aidb.db'), 'secret');

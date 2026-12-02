@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentRuntime } from '../src/agent/runtime';
+import { contextLinesForModel } from '../src/agent/providers/profile';
 import type { AgentEvent, ApprovalPayload, ContextPressure, LlmProvider, ProviderEvent, ProviderRequest, ToolCall, ToolResult } from '../src/agent/types';
 
 class ScriptedProvider implements LlmProvider {
@@ -768,6 +769,53 @@ test('contextTokenBudget 触发时折叠最早的工具往返并发出结构化�
   assert.ok(compacted.every((e) => e.target <= e.trigger), '压缩目标不得越过触发线，否则会反复触发');
   assert.equal(events.some((e) => e.type === 'text_delta' && /上下文已随预算压缩/.test(e.text)), false, '压缩说明不再混进正文');
   assert.ok(outcome.steps >= 4, '压缩后回合仍继续跑完后续步骤，而不是被截停');
+});
+
+test('回归：提示词很宽时中途压缩也不许把历史清空（口径两次扣提示词的事故）', async () => {
+  // 事故形状（2026-12-02 回归核查）：宿主给的两条线是历史口径（room 已扣提示词），
+  // runtime 又拿它们减一次 promptTokens 当历史预算。提示词 9000 / 窗口 16384 时预算算成
+  // 1 token，于是每一步都把整段历史压成「最初提问 + 最近一组」，模型第 3 步就看不见
+  // 第 1–2 步查到了什么——用户表现为「聊着聊着全忘了、同一条 SQL 反复重跑」。
+  const events: AgentEvent[] = [];
+  const rounds = 6;
+  const scripts: ProviderEvent[][] = [
+    ...Array.from({ length: rounds }, (_, i) => [
+      { type: 'tool_call' as const, call: { id: `c${i}`, name: 'run_sql', args: { sql: `select a, b from t_${i}` } } },
+      { type: 'done' as const, stopReason: 'tool_use' as const },
+    ]),
+    [{ type: 'text' as const, text: 'done' }, { type: 'done' as const, stopReason: 'end_turn' as const }],
+  ];
+  // 提示词实测约 9000 token（宽库 schema + 满工具目录的形状：4 字符 ≈ 1 token）。
+  const system = 's'.repeat(4 * 9000);
+  const prompts: number[] = [];
+  const lines = (p: ContextPressure) => {
+    prompts.push(p.promptTokens);
+    return contextLinesForModel({ contextWindow: 16384, maxOutputTokens: 4096, percent: 70, promptTokens: p.promptTokens });
+  };
+  const provider = new ScriptedProvider(scripts);
+  const runtime = new AgentRuntime({
+    provider,
+    tools: [{ name: 'run_sql', description: 'run sql', inputSchema: { type: 'object', properties: {} } }],
+    buildSystem: () => system,
+    executeTool: async () => ({ ok: true, summary: '查到 40 行', data: { columns: ['a', 'b'], rows: [['x', 'v'.repeat(5000)]] }, meta: { durationMs: 1 } }),
+    requestApproval: async () => ({ decision: 'allow', scope: 'once' }),
+    emit: (event) => events.push(event),
+    generateId: () => 'turn_1',
+    contextTokenBudget: (p) => lines(p).trigger,
+    contextTokenTarget: (p) => lines(p).target,
+  });
+  const outcome = await runtime.run({ ...baseInput, userText: '最初的问题：算 3 月 GMV', sessionAllowed: new Set(), alwaysAllowed: new Set() });
+  const compacted = events.filter((e): e is Extract<AgentEvent, { type: 'compacted' }> => e.type === 'compacted');
+  assert.equal(outcome.status, 'done', '回合要跑完');
+  assert.ok(compacted.length >= 1, '宽提示词 + 小窗口确实越过了触发线');
+  // 修复后：一次降级就达标（早几条结果折叠成一行），后续步骤不再反复压。
+  assert.equal(compacted.length, 1, `压缩只做一次就达标，每步都压说明历史预算又算错了：${compacted.length} 次`);
+  const historyBudget = compacted[0].target - prompts[prompts.length - 1];
+  assert.ok(historyBudget >= 4000, `裁完的历史至少保住 MIN_HISTORY_TOKENS，实际 ${historyBudget}`);
+  const last = provider.requests[provider.requests.length - 1];
+  assert.ok(last.messages.length >= 2 * rounds, `最近一次请求要带着整段历史（只裁正文不删组），实际 ${last.messages.length} 条`);
+  assert.ok(JSON.stringify(last.messages).includes('最初的问题'), '最初目标不能被压掉');
+  assert.ok(JSON.stringify(last.messages).includes('t_0'), '早先跑过的 SQL 要留着，否则模型会把同一条查询再跑一遍');
 });
 
 // ---------- 输出被截断：「莫名其妙就停了」的头号来源 ----------

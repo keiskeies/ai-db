@@ -9,7 +9,7 @@ import {
   getModelProfile,
   getTool,
   maxOutputTokensOf,
-  contextLinesOf,
+  contextLinesForModel,
   formatPlanForPrompt,
   promptTokensOf,
   modelResultCharBudget,
@@ -368,7 +368,8 @@ ${(skill.body ?? '').slice(0, 20000)}`;
       return block ? [system, block].join('\n\n') : system;
     };
     const workerPromptTokens = promptTokensOf(system, workerToolList);
-    const workerLines = (measured?: number) => contextLinesOf({
+    // 同 agentHost：中途压缩比的是「提示词 + 历史」，线必须是总占用口径。
+    const workerLines = (measured?: number) => contextLinesForModel({
       contextWindow: profile?.contextWindow,
       maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
       percent: settings.agent.compactionThreshold,

@@ -132,7 +132,7 @@ const TRIGGER_SHARE = 1.0;
  * 每次都要重新提交整个提示词，缓存全废。
  */
 const TARGET_SHARE = 0.78;
-/** 触发线的地板：小窗口上也要留出「压得动一轮」的空间，见 contextBudgetCore 的注释。 */
+/** 触发线的地板（历史口径）：小窗口上也要留出「压得动一轮」的空间，见 contextBudgetCore 的注释。 */
 const MIN_TRIGGER_TOKENS = MIN_HISTORY_TOKENS * 2;
 
 /** 生效的压缩阈值百分比：没填或填了非正数按默认档。 */
@@ -173,6 +173,43 @@ export function contextLinesOf(options: {
     Math.max(MIN_HISTORY_TOKENS, trigger - MIN_HISTORY_TOKENS),
   );
   return { room, percent, trigger, target };
+}
+
+/**
+ * 中途压缩用的三条数：提示词占用、触发线、目标线，全部换算到**总占用**口径。
+ *
+ * `contextLinesOf` 的两条线建立在 `room = 窗口 − 输出 − 提示词` 上，量的是历史；而
+ * runtime 每次模型调用真正发出去的是「提示词 + 历史」。把带提示词的占用拿去比历史线，
+ * 等于把提示词罚了两次：一次在 room 里、一次在比较值里。宽库 + 满工具目录时提示词
+ * 能到 10 万 token，256K 窗口 70% 阈值下历史预算被算成 1 token，一次压缩就把整段历史
+ * 删光（2026-12-02 回归核查查出）。这里把两条线各自加回同一个提示词，两边口径一致：
+ *
+ *  - 比较：`used = prompt + 历史` 越过 `trigger`；
+ *  - 目标：历史裁到 `target − prompt`，即 `contextLinesOf().target` 本身。
+ *
+ * 地板也一并说明：`contextLinesOf` 的 `MIN_TRIGGER_TOKENS` 地板是给历史的，加回提示词后
+ * 触发线仍是「提示词 + 至少 8000 历史」，不会出现「第一条历史还没落窗就喊超载」。
+ *
+ * 加回的是 `room` 实际扣掉的那个数（`promptReserveOf`：实测值，或没实测时的 8000 兜底），
+ * 不是另一个来源的估计——两边用不同的数就等于把口径错位换个地方重新引入。
+ */
+export function contextLinesForModel(options: {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  percent?: number;
+  promptTokens?: number;
+}): { promptTokens: number; room: number; percent: number; trigger: number; target: number } {
+  const lines = contextLinesOf(options);
+  const prompt = promptReserveOf(options.promptTokens);
+  return {
+    promptTokens: prompt,
+    room: lines.room,
+    percent: lines.percent,
+    // 地板（MIN_TRIGGER_TOKENS）在小窗口上会顶到「窗口 − 输出 − 提示词」之上，这是故意的：
+    // 房间不够时两条线只是「压得动一轮」的兜底，不是承诺能发出去的负载。
+    trigger: lines.trigger + prompt,
+    target: lines.target + prompt,
+  };
 }
 
 /**
@@ -234,26 +271,35 @@ const CHARS_PER_TOKEN = 3;
  *
  * 之前是写死的 16000 字符：200K 窗口的模型也只喂 16K，一次 JOIN 出来的宽表被砍掉大半，
  * 模型只能反复补问；128K 的本地小模型用同一个值又偏大，几步就把窗口挤爆。
- * 现在按「窗口 − 已用 − 输出 − 提示词余量」算出剩余空间，取其中一部分给单条结果：
+ * 现在按「窗口 − 输出 − 提示词 − 历史已用」算出剩余空间，取其中一部分给单条结果：
  * 开局宽松，越跑越紧，天然和上下文占用联动。窗口没填按 DEFAULT_CONTEXT_WINDOW 算——
  * 这也是「填了 256K 档案」和「什么都没填」必须得到同一个预算的原因，否则设置页上
  * 写着的数字就只是装饰。
+ *
+ * 口径：`usedTokens` 是 runtime 的**总占用**（提示词 + 历史，见 ContextPressure），
+ * 而 `room` 里已经扣过提示词，所以这里要先把提示词那份从 used 里退出来再减——否则
+ * 同一笔钱扣两遍。256K 窗口 + 10 万 token 提示词（宽库 + 满工具目录）下，双扣会把
+ * 剩余额度直接算成负数，整回合每条结果都只给 MIN_RESULT_CHARS，表现为「明明窗口很空
+ * 却动不动截断」（2026-12-02 回归核查查出，与中途压缩那条是同一个洞）。
  */
 export function modelResultCharBudget(options: { contextWindow?: number; usedTokens?: number; maxOutputTokens?: number; promptTokens?: number }): number {
-  const window = contextWindowOf(options);
   const used = Number.isFinite(options.usedTokens) ? Math.max(0, options.usedTokens ?? 0) : 0;
   const room = contextLinesOf(options).room;
-  const left = room - used;
+  const left = room - Math.max(0, used - promptReserveOf(options.promptTokens));
   if (left <= 0) return MIN_RESULT_CHARS;
   return Math.min(MAX_RESULT_CHARS, Math.max(MIN_RESULT_CHARS, Math.floor(left * RESULT_SHARE * CHARS_PER_TOKEN)));
 }
 
 /**
- * 长工具回合的中途总上下文 token 预算 = **触发线**（`contextLinesOf().trigger`）。
+ * 长工具回合的中途压缩触发线 = **历史**口径的 `contextLinesOf().trigger`。
+ *
+ * 宿主别用它：runtime 比较的是「提示词 + 历史」，要的是**总占用**口径，用这条会双扣
+ * 提示词（见 contextLinesForModel）。这里保留是为了「线程有多高」这个历史口径本身，
+ * 以及下面那条「没填档案也总开着」的断言。
  * runtime 在「真实 tokensIn 与本地估算取较大者」超过它时压缩最早的工具往返。
  *
  * 窗口没填按 DEFAULT_CONTEXT_WINDOW 算，于是这一手**总是开着**。以前它把「没声明窗口」
- * 当成 0 = 关闭，而没声明恰恰是最常见的状态，于是长回合唯一的自保机制在最需要它的
+ * 当成 0 = 关闭，而没声明恰恰是最常见的配置，于是长回合唯一的自保机制在最需要它的
  * 配置下失效，只能等服务商硬报 context 超限。
  *
  * 比例来自 `compactionThreshold`（以前这里写死 0.9，与设置页无关），目标线由同一个

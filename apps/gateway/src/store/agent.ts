@@ -342,8 +342,10 @@ export class AgentRepo {
       'SELECT tool, args_json, result_json, status, created_at FROM tool_runs WHERE id = ? AND session_id = ?',
       [id, sessionId],
     ) ?? this.db.one<{ tool: string; args_json: string | null; result_json: string | null; status: string; created_at: string }>(
-      "SELECT tool, args_json, result_json, status, created_at FROM tool_runs WHERE id LIKE ? AND session_id = ? ORDER BY created_at DESC LIMIT 1",
-      [`${id}#%`, sessionId],
+      // id 由模型提供，可能含 % / _：不转义就退化成通配符，前缀查询会命中同会话里
+      // 别的行（拿错结果的后果是模型拿假数据当真话）。
+      "SELECT tool, args_json, result_json, status, created_at FROM tool_runs WHERE id LIKE ? ESCAPE '\\' AND session_id = ? ORDER BY created_at DESC LIMIT 1",
+      [`${id.replace(/[\\%_]/g, (ch) => `\\${ch}`)}#%`, sessionId],
     );
     if (!row) return undefined;
     const parse = (value: string | null): unknown => {

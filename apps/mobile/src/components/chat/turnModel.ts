@@ -51,7 +51,7 @@ export function compactionDetailOf(stat: AgentCompactionStat): string {
     stat.layer === 'history'
       ? translate('还原历史时压缩：发生在模型开工之前，比第 1 步还早。')
       : translate('回合中途压缩：占用越过触发线后折叠最早的往返。'),
-    translate('窗口 {0} → 目标 {1} tokens，本次腾出 {2} tokens。', [stat.trigger.toLocaleString(), stat.target.toLocaleString(), stat.freedTokens.toLocaleString()]),
+    translate('压缩线 {0} → 目标 {1} tokens，本次腾出 {2} tokens。', [stat.trigger.toLocaleString(), stat.target.toLocaleString(), stat.freedTokens.toLocaleString()]),
   ];
   if (stat.layer === 'history' && stat.keptFrom > 0) {
     lines.push(translate('从第 {0} 条起的历史仍在下发序列里。', [stat.keptFrom + 1]));

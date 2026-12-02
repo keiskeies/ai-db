@@ -4,7 +4,7 @@ import { caliberFromAnswer, caliberInstruction } from './clarify';
 import type { CaliberNote, Clarification, ClarificationAnswer } from './clarify';
 import { applyEnvironmentPolicy, describeCall, evaluatePermission, redactToolSecrets, resolveRisk, toolSignature } from './policy';
 import { scanToolResultForInjection, toolTrust } from './injection';
-import { MAX_MODEL_RESULT_CHARS, serializeForModel } from './result';
+import { FETCH_RESULT_TOOL, MAX_MODEL_RESULT_CHARS, serializeForModel } from './result';
 import { compactMessages } from './compaction';
 import { HANDOFF_NOTE_PREFIX } from './handoff';
 import { estimateMessageTokens, estimateMessagesTokens } from './prompt';
@@ -636,9 +636,15 @@ export class AgentRuntime {
       const trigger = lineOf(deps.contextTokenBudget);
       if (trigger > 0 && pressureNow.usedTokens > trigger) {
         // 压到目标线，不是压到刚好低于触发线（见 contextTokenTarget 的滞回说明）。
-        // 预算作用在 messages 上，所以两条线都先扣掉提示词占用。
+        //
+        // 口径（2026-12-02 回归修正）：宿主给的两条线是**总占用**口径（contextLinesForModel
+        // 把 room 里扣掉的提示词加回来了），与这里的比较值 usedTokens = 提示词 + 历史 同边。
+        // 这条预算作用在 messages 上，所以减掉提示词——只减这一次。改造前两条线直接来自
+        // contextLinesOf（已在 room 里扣过提示词），这里又减一次，宽库 + 满工具目录时
+        // 提示词十万 token 能把历史预算压成 1，一次压缩就把整段历史删光。
         const target = Math.min(trigger, lineOf(deps.contextTokenTarget) || trigger);
-        const cut = compactMessages(messages, Math.max(1, target - promptTokens), {
+        const historyBudget = Math.max(1, target - promptTokens);
+        const cut = compactMessages(messages, historyBudget, {
           protectedCall: (call) => nonReadCalls.has(call.id),
           // 降级后的 recover 指引按调用判定：这条结果落库了才给取回方式。
           pointer: (callId) => deps.resultPointer?.(callId),
@@ -1189,7 +1195,9 @@ export class AgentRuntime {
         const budget = Math.max(1024, resultBudget() - 512);
         // resultRef 让被截断的结果能按 id 取回；指针文案由宿主判定（结果是否落库、
         // fetch_result 是否真下发），没落库的拦截类结果只能退回「带 LIMIT 重查」。
-        const pointer = deps.resultPointer?.(call.id);
+        // fetch_result 自己的结果**不给指针**：它按 id 取回的就是这条 run，指针会让模型
+        // 再取一次同样的半截内容——取回套取回的死循环。截了就直说，让它带 LIMIT 重查源表。
+        const pointer = call.name === FETCH_RESULT_TOOL ? undefined : deps.resultPointer?.(call.id);
         let modelContent = serializeForModel(res, { resultRef: call.id }, budget, pointer);
         if (call.name === 'run_sql' && !res.ok && typeof call.args.sql === 'string' && !NON_REPAIRABLE.has(res.error?.code ?? '')) {
           sqlRepairs += 1;

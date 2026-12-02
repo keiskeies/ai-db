@@ -291,6 +291,24 @@ test('C7：降级留下取回指针时 recovered=true，没指针时如实为 fa
   assert.ok(/select .* from orders/.test(downgradedBody), 'SQL 要留着，否则模型会重查一遍同样的东西');
 });
 
+test('fetch_result 自己的结果不留指向自己的指针（取回套取回的死循环）', () => {
+  // 事故形状（2026-12-02 回归核查）：降级把指针挂在 fetch_result 这条结果上，等于告诉
+  // 模型「再 fetch_result 一次这条」。取回的还是同样半截内容，模型便反复取回同一份。
+  const messages: ProviderMessage[] = [
+    { role: 'user', content: '把第 3 步那批行拿回来' },
+    ...roundTrip('取回', [call('f1', 'fetch_result', { callId: 'c3' })], 4000),
+    ...roundTrip('第7步', [call('c7')], 4000),
+    { role: 'user', content: '继续' },
+  ];
+  const cut = compactMessages(messages, 600, { pointer: (id) => `fetch_result，callId=${id}` });
+  assert.ok(cut, '这一档应当动手压缩');
+  const bodies = cut!.messages.filter((m) => m.role === 'tool').map((m) => String(m.content));
+  assert.ok(bodies.some((body) => body.includes('"tool":"fetch_result"')), '夹具里要有 fetch_result 降级后的结果正文');
+  assert.ok(!bodies.some((body) => body.includes('callId=f1')), 'fetch_result 的结果不能留 callId=f1 这种自指指针');
+  // 别的结果照常留指针，别把这个修复做成一刀切。
+  assert.ok(bodies.some((body) => body.includes('callId=c7')), '其它被降级的结果仍要留各自取回指针');
+});
+
 test('C6/C7：降级只删正文，结论/入参/行数仍在；省不出空间时不改写', () => {
   const wide = JSON.stringify({ ok: true, summary: '查到 42 行', data: { columns: ['a'], rows: [[big(3000)]] } }, null, 2);
   const lighter = downgradeToolContent(wide, call('d1', 'run_sql', { sql: 'select sum(pay_cents) from orders' }), 'fetch_result(d1)');

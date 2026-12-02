@@ -1,3 +1,4 @@
+import { FETCH_RESULT_TOOL } from './result';
 import { estimateMessageTokens } from './tokens';
 import { HANDOFF_NOTE_MIN_BODY_TOKENS, foldedHandoffNote, handoffNoteHeaderTokens, handoffNoteTokenBudget } from './handoff';
 import type { Engine } from '../types';
@@ -269,7 +270,13 @@ export function compactMessages(messages: ProviderMessage[], budget: number, opt
       const call = group.calls.find((item) => item.id === message.toolCallId);
       if (call && isProtected(call)) continue;
       const content = typeof message.content === 'string' ? message.content : '';
-      const pointer = typeof opts.pointer === 'function' ? call?.id && opts.pointer(call.id) : opts.pointer;
+      // fetch_result 这条不指向自己：它的结果就是「按 id 取回的那份」，指针会让模型再取
+      // 一次同样的内容，取回套取回。降级后退回默认的「带 LIMIT 重查」指引。
+      const pointer = call?.name === FETCH_RESULT_TOOL
+        ? undefined
+        : typeof opts.pointer === 'function'
+          ? call?.id && opts.pointer(call.id)
+          : opts.pointer;
       const lighter = downgradeToolContent(content, call, pointer);
       if (!lighter) continue;
       const saved = estimateMessageTokens(message) - estimateMessageTokens({ ...message, content: lighter });

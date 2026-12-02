@@ -168,6 +168,7 @@
   "卡片标题": "Card title",
   "历史全量载入，条数没成为限制。": "All history was loaded; the message count was not the limit.",
   "历史加载失败": "History loading failed",
+  "压缩线 {0} → 目标 {1} tokens，本次腾出 {2} tokens。": "Compaction line {0} → target {1} tokens; {2} tokens freed this time.",
   "参数": "Parameters",
   "发现附近": "Discover nearby",
   "发送失败": "Send failed",

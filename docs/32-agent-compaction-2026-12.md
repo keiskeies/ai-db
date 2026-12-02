@@ -213,7 +213,24 @@ Rules:
 3. 压缩切点只落在「assistant(全部 toolCalls) + 其全部 tool 结果」的整组边界上；
 4. 首条 user、末条 user、plan 往返、写操作往返、`memory_write` 必然存活于任何一层；
 5. `historyTokenBudget < midContextTokenBudget` 对全体阈值/窗口组合成立；
-6. 摘要调用失败 → 输出与第二层机械结果逐字节一致（即：摘要只是增强，不是必需）。
+6. 摘要调用失败 → 输出与第二层机械结果逐字节一致（即：摘要只是增强，不是必需）；
+7. **口径一致**：一条预算在同一个算式里只能扣提示词一次。`contextLinesOf` 的两条线是**历史**口径（`room` 已扣提示词），runtime 的比较值是**总占用**（提示词 + 历史），所以宿主给 runtime 的两条线必须走 `contextLinesForModel`（把那份提示词加回来），还原层与摘要预算直接用历史口径。见「附录 A」。
+
+## 附录 A：落地后的回归核查（2026-12-02）
+
+落地后按「有没有引入新 bug / 流程逻辑问题 / 前端展示与操作问题」复查，查出并修掉 6 处后端/流程问题（A1–A6）。前端功能一项没有（`compacted` 事件的样式、store 分支、桌面步骤节点归属、手机端 `turnModel` 分支都在），只有一处措辞不准（A7）。
+
+| # | 症状（用户看到的） | 根因 | 修法 |
+|---|---|---|---|
+| A1 | 聊到后半程「全忘了」，同一条 SQL 反复重跑 | runtime 把历史口径的目标线再减一次提示词 → 256K 窗口 + 10 万提示词时历史预算 = 1 token，一刀删光历史 | 宿主改喂 `contextLinesForModel`（总占用口径），runtime 只减一次 |
+| A2 | 重进会话后最早那段历史直接不在 | 还原层是 A1 的镜像：`historyLines.target − promptCost` 双扣 | 直接用历史口径的 `target`，删掉多扣的那次 |
+| A3 | 「窗口明明很空却条条结果都截断」 | `modelResultCharBudget` 把总占用的 `usedTokens` 减进已扣过提示词的 `room` | `room − (used − promptReserve)`，与 A1 同一个洞 |
+| A4 | 模型反复 `fetch_result` 取同一份半截内容 | 降级把取回指针挂在 `fetch_result` 自己的结果上（三条路径都有） | `fetch_result` 这条不给指针，退回「带 LIMIT 重查」；工具描述与结果文案如实说「结果存档」 |
+| A5 | 导入/写入做完后下一回合又导入一遍 | 还原层的写保护只认 `args.sql`，`import_csv` / `upsert_document` / `delete_documents` / `transfer_data` / `manage_pipeline` / `skill_write` 一律判「可丢」 | 用落库 `tool_call` block 上当时算好的 `risk`（`compactProviderHistory` 新增 `writeCallIds`） |
+| A6 | 取回结果可能拿错调用（假数据当真话） | `getToolRun` 的前缀退让查询是 `LIKE`，模型给的 id 里 `%` / `_` 退化成通配符 | `ESCAPE '\'` + 转义 `\%_` |
+| A7 | 压缩悬浮详情把两条线都写成「窗口」 | A1 之后 `trigger` 有两套口径：`layer:'history'` 是历史线、`layer:'mid'` 是总占用线，两者都不是「窗口」 | 文案改成「压缩线 {0} → 目标 {1}」 |
+
+核查中一度给触发线加「≤ 窗口 − 输出」的上限，方向是错的：小窗口上地板（`MIN_TRIGGER_TOKENS`）本就要顶过这条线才压得动，加上限反而让最该压的那一档不再触发。地板的取值只保证「两条线不打架且压缩仍会动手」，不是承诺发得出去。
 
 ## 业界对照（择要，用于校准而非照抄）
 

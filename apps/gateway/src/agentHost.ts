@@ -28,6 +28,7 @@ import {
   redactToolSecrets,
   maxOutputTokensOf,
   modelResultCharBudget,
+  contextLinesForModel,
   contextLinesOf,
   polishHandoffNote,
   promptTokensOf,
@@ -599,7 +600,8 @@ export async function providerHistory(
         name: block.tool ?? calls.find((call) => call.id === block.callId)?.name ?? '',
         // 落库那份是按界面预算存的（256KB），直接整块回灌等于按上一回合的窗口给这一
         // 回合的模型喂数据。这里按当前预算复裁一次，与 runtime 共用 serializeForModel。
-        content: capModelContent(block.result, opts.resultCharBudget, opts.pointer?.(block.callId)),
+        // fetch_result 那条不指向自己（取回套取回），退回「带 LIMIT 重查」。
+        content: capModelContent(block.result, opts.resultCharBudget, block.tool === FETCH_RESULT_TOOL ? undefined : opts.pointer?.(block.callId)),
       });
     }
   }
@@ -619,9 +621,10 @@ export function compactProviderHistory(
   maxTokens: number,
   pointer?: (callId: string) => string | undefined,
   onCut?: (cut: CompactionCut) => void,
+  writeCallIds?: ReadonlySet<string>,
 ): ProviderMessage[] {
   const cut = compactMessages(messages, maxTokens, {
-    protectedCall: (call) => isProtectedHistoryCall(call),
+    protectedCall: (call) => isProtectedHistoryCall(call, writeCallIds?.has(call.id) === true),
     pointer,
     // 还原历史不需要「前面步骤被归档」的说明：降级保留了结论与 SQL，整组删的那些
     // 本来就是更早会话里已交付给用户的内容，塞一句只会占预算。
@@ -682,9 +685,20 @@ export async function summarizeHandoffNote(
   }
 }
 
-/** 历史还原路径的硬保留判定：工具定义没有风险（run_sql 是 dynamic），只能按名字与 SQL 粗判。 */
-function isProtectedHistoryCall(call: ToolCall): boolean {
+/**
+ * 历史还原路径的硬保留判定。
+ *
+ * `persistedWrite` 是这条调用落库时记下的 risk（tool_call block 上的那个字段）——
+ * 当时由 `resolveRisk` 结合工具声明 + SQL 分类 + 连接只读档算出来的权威值。以前这里
+ * 只能按名字和 args.sql 粗判：`import_csv`、`upsert_document`、`delete_documents`、
+ * `import_documents`、`transfer_data`、`manage_pipeline`、`skill_write`、`skill_run`
+ * 这些**不带 sql 参数**的写工具一律判「可丢」，还原压缩把它们整组删掉，下一回合模型
+ * 看不见「已经导入过」，照原样再写一遍——正是不变量 4 要在还原层堵住的洞。
+ * 没有 risk 的老数据退回原来的名字 + SQL 粗判，聊胜于无。
+ */
+function isProtectedHistoryCall(call: ToolCall, persistedWrite = false): boolean {
   if (PROTECTED_TOOLS.has(call.name)) return true;
+  if (persistedWrite) return true;
   const sql = typeof call.args?.sql === 'string' ? call.args.sql : '';
   if (!sql) return false;
   return classifySql(sql).risk !== 'read';
@@ -1512,7 +1526,17 @@ export class AgentHost {
       loaded: historyWindow.count,
       limited_by: historyWindow.reason,
     });
-    const history = await providerHistory(historyMessages.slice(-historyWindow.count), this.opts.config.attachmentDir, historyOpts);
+    // 落库时记下的 risk：还原压缩要靠它认出「不带 sql 参数的写工具」（import_csv /
+    // upsert_document / skill_write…），否则那些组会被当成可丢的历史删掉，下一回合模型
+    // 看不见「已经导入过」就照着再写一遍。按载入的那一段收集，与 providerHistory 同范围。
+    const loadedHistory = historyMessages.slice(-historyWindow.count);
+    const persistedWriteCalls = new Set<string>();
+    for (const message of loadedHistory) {
+      for (const block of message.blocks) {
+        if (block.type === 'tool_call' && block.callId && block.risk && block.risk !== 'read') persistedWriteCalls.add(block.callId);
+      }
+    }
+    const history = await providerHistory(loadedHistory, this.opts.config.attachmentDir, historyOpts);
     this.throwIfExpired(turn);
     this.assertConnectionAccess(access, connectionId);
     if (!this.isCurrentTurn(sessionId, turn) || turn.signal.aborted) return;
@@ -1767,7 +1791,7 @@ export class AgentHost {
      * 输出上限、实测提示词占用四者共用一套算术（contextLinesOf）。以前这里各算各的，
      * 阈值调高时两条线会互换，压缩每轮都动但每轮都还超。
      */
-    const contextLines = (measured?: number) => contextLinesOf({
+    const lineOptions = (measured?: number) => ({
       contextWindow: profile?.contextWindow,
       maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
       percent: settings.agent.compactionThreshold,
@@ -1775,15 +1799,26 @@ export class AgentHost {
       // 开工前那次裁剪没有实测值，退回自己拼一遍。
       promptTokens: measured && measured > 0 ? measured : promptCost(),
     });
+    /** **历史**口径（线已扣过提示词）：还原层裁的就是历史，直接用它。 */
+    const contextLines = (measured?: number) => contextLinesOf(lineOptions(measured));
+    /**
+     * **总占用**口径（把 room 里扣掉的提示词加回来），给 runtime 的中途压缩：它每步比较的
+     * 是「提示词 + 历史」。把历史口径的线喂给它才是出事——它的目标预算还要再减一次提示词，
+     * 同一笔钱扣两遍，宽库 + 满工具目录时历史预算被压成 1 token，一刀删光历史。
+     */
+    const midLines = (measured?: number) => contextLinesForModel(lineOptions(measured));
     // 历史按**目标线**裁：还原的历史 + 本回合新增往返合计不该超过触发线，开局就要给
     // 本回合留出增长空间，否则第一次工具往返把提示词一叠加，中途压缩立刻被顶响。
+    // 注意这里**不再减提示词**：contextLinesOf 的两条线本来就建立在「窗口 − 输出 − 提示词」
+    // 上，减的正是 promptCost 那份；以前再减一次是把同一笔钱扣两遍，宽库 + 满工具目录
+    // 时还原预算被压成 1 token，开局就把整段历史裁光（与 runtime 中途那条是同一个洞）。
     const historyLines = contextLines();
-    const historyPromptCost = promptCost();
     /** 还原层这一刀压缩的账（无刀则缺席），下面与条数窗口合成一条 `compacted` 事件。 */
     let historyCut: CompactionCut | undefined;
-    const compacted = compactProviderHistory(history, Math.max(1, historyLines.target - historyPromptCost), historyPointer, (cut) => {
+    const historyBudget = Math.max(1, historyLines.target);
+    const compacted = compactProviderHistory(history, historyBudget, historyPointer, (cut) => {
       historyCut = cut;
-    });
+    }, persistedWriteCalls);
     // 还原层少了历史就发一条事件（docs/32 C10）：这一层发生在模型开工之前，界面上本来
     // 完全看不见——不落账的话，「这一回合为什么比上一回合短、最早那段还在不在」无人能答。
     // 两笔账分开报口径：条数窗口按**落库消息**计（连进预算计算的机会都没有），
@@ -1801,8 +1836,8 @@ export class AgentHost {
         // 条数窗口少的是最老的那些落库消息，下标空间和下发序列不同，留 0 表示不宣称。
         keptFrom: historyCut?.keptFrom ?? 0,
         recovered: historyCut?.recovered ?? true,
-        trigger: Math.max(0, historyLines.trigger - historyPromptCost),
-        target: Math.max(1, historyLines.target - historyPromptCost),
+        trigger: Math.max(0, historyLines.trigger),
+        target: historyBudget,
         // 条数窗口与预算窗口哪一手先起效（docs/32 C9）：阈值调大却毫无变化时原因在这。
         limitedBy: historyWindow.reason,
       });
@@ -1831,9 +1866,9 @@ export class AgentHost {
         }),
       // 中途压缩的**触发线**：占用越过它时折叠最早的工具往返，防止窗口顶穿。
       // 没填档案也开着（按默认档位算）——以前这条在最常见配置下是关的。
-      contextTokenBudget: (pressure) => contextLines(pressure.promptTokens).trigger,
+      contextTokenBudget: (pressure) => midLines(pressure.promptTokens).trigger,
       // 压到**目标线**才停手（滞回）；两条线随本步实测提示词占用每步重算。
-      contextTokenTarget: (pressure) => contextLines(pressure.promptTokens).target,
+      contextTokenTarget: (pressure) => midLines(pressure.promptTokens).target,
       // C3 第二层：被折叠的原文交给一次性的模型摘要，把机械说明换成模型写的正文。
       // 离线 provider / 失败 / 超时都返回 undefined，窗口保持机械版（不变量 6）。
       handoffNote: async (info) => {

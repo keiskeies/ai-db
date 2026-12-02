@@ -624,7 +624,7 @@ For a script that must run several statements in order, pass allowMulti: true. I
   },
   {
     name: 'fetch_result',
-    description: 'Re-read the full stored result of an earlier tool call by its resultRef/callId. Use it instead of re-running the query when a result was truncated or folded away.',
+    description: 'Re-read the stored result of an earlier tool call by its resultRef/callId. Use it instead of re-running the query when a result was truncated or folded away; a tight context window may still return a leading portion, in which case continue with LIMIT/OFFSET.',
     risk: 'read',
     inputSchema: {
       type: 'object',

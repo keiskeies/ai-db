@@ -10,7 +10,7 @@ import {
   getModelProfile,
   getTool,
   maxOutputTokensOf,
-  contextLinesOf,
+  contextLinesForModel,
   promptTokensOf,
   modelResultCharBudget,
   providerTools,
@@ -735,7 +735,9 @@ Rules:
     const block = formatPlanForPrompt(plan);
     return block ? [system, block].join('\n\n') : system;
   };
-  const reportLines = (measured?: number) => contextLinesOf({
+  // 中途压缩的比较值含提示词，所以线要走总占用口径（contextLinesForModel），
+  // 否则 runtime 目标预算再减一次提示词 = 同一笔钱扣两遍。
+  const reportLines = (measured?: number) => contextLinesForModel({
     contextWindow: profile?.contextWindow,
     maxOutputTokens: maxOutputTokensOf(settings.agent, profile),
     percent: settings.agent.compactionThreshold,

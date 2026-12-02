@@ -270,6 +270,18 @@ test('单条工具结果的字符预算随上下文窗口与已用量变化', as
   assert.ok(fresh > used, '上下文吃紧时要收窄');
   assert.equal(exhausted, 6_000, '窗口顶穿也不能给 0');
   assert.equal(modelResultCharBudget({ contextWindow: 200_000, maxOutputTokens: 8_192, usedTokens: Number.NaN }), fresh, 'NaN 已用量要当 0 处理');
+
+  // 口径回归（2026-12-02）：usedTokens 是 runtime 的总占用（提示词 + 历史），room 已扣过
+  // 提示词。双扣会把额度按提示词大小差出好几倍——同一档窗口、同样 10 万总占用，
+  // 「全是提示词」和「提示词 8 千 + 历史 9.2 万」必须得到同一个单条结果预算。
+  const wide = { contextWindow: 262_144, maxOutputTokens: 32_768 };
+  const promptHeavy = modelResultCharBudget({ ...wide, usedTokens: 100_000, promptTokens: 100_000 });
+  assert.ok(promptHeavy > 6_000, `提示词吃满时仍有可用额度（历史几乎为空），实际 ${promptHeavy}`);
+  assert.equal(
+    promptHeavy,
+    modelResultCharBudget({ ...wide, usedTokens: 100_000, promptTokens: 8_000 }),
+    '同样 10 万总占用，提示词占大头时不该被再扣一遍提示词（表现为条条截到地板）',
+  );
 });
 
 /**

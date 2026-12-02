@@ -1726,6 +1726,7 @@
   "历史序列与线性趋势相关性很弱，预测仅供参考": "The correlation between historical series and linear trends is very weak, and predictions are for reference only.",
   "历史查询": "Historical query",
   "历史运行": "Historical run",
+  "压缩线 {0} → 目标 {1} tokens，本次腾出 {2} tokens。": "Compaction line {0} → target {1} tokens; {2} tokens freed this time.",
   "原生 PPTX、品牌模板与质量门禁；AI PPT 依赖它。": "Native PPTX, branded templates and quality access control; AI PPT relies on it.",
   "原生图数据库，使用 Cypher 查询": "Native graph database, using Cypher query",
   "去年": "Last year",

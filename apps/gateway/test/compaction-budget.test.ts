@@ -4,6 +4,7 @@ import {
   DEFAULT_SETTINGS,
   classifySql,
   compactMessages,
+  contextLinesForModel,
   contextLinesOf,
   estimateMessagesTokens,
   fetchResultPointer,
@@ -157,6 +158,32 @@ test('不变量 2：还原层不留孤儿 tool，也不留半截 tool_calls', as
   }
 });
 
+test('不变量 4 的还原层补漏：不带 sql 的写工具靠落库 risk 保住，别让模型再导入一遍', async () => {
+  // 事故形状（2026-12-02 回归核查）：还原层只按名字 + args.sql 判保护，`import_csv`
+  // `upsert_document` `transfer_data` `manage_pipeline` `skill_write` 这类不带 sql 的写工具
+  // 一律判「可丢」。它们被整组删掉后，下一回合模型看不见「已经导入过」，照原样再写一遍。
+  // tool_call block 落库时带了当时 resolveRisk 算出的 risk，这里把它接回来用。
+  const steps: AgentMessage[] = [stored('user', '把这份 CSV 导进去并按渠道拆分')];
+  for (let i = 1; i <= 5; i++) steps.push(storedRound(`第${i}步`, [{ id: `r${i}`, sql: `select dt, sum(pay_cents) from orders_${i} group by dt` }]));
+  steps.push(stored('assistant', '导入完成', [
+    { type: 'tool_call', callId: 'imp1', tool: 'import_csv', args: { sourceId: 'src_7', targetTable: 't_import' }, risk: 'write' },
+    { type: 'tool_result', callId: 'imp1', tool: 'import_csv', status: 'ok', result: { ok: true, summary: '导入完成', data: { columns: ['a'], rows: [['已写入 t_import 一万行：' + big(1200)]] } } },
+  ]));
+  steps.push(stored('user', '再按渠道拆一下'));
+  const history = await restored(steps);
+  const budget = Math.floor(estimateMessagesTokens(history) * 0.12);
+
+  const unprotected = compactProviderHistory(history, budget);
+  const marked = (list: ProviderMessage[]): string => JSON.stringify(list.filter((m) => m.role === 'tool').map((m) => m.content));
+
+  const protectedOut = compactProviderHistory(history, budget, undefined, undefined, new Set(['imp1']));
+  const joined = JSON.stringify(protectedOut);
+  assert.ok(joined.includes('import_csv'), '标了 write 的写往返必须留在窗口里');
+  assert.ok(marked(protectedOut).includes('已写入 t_import'), '写操作那一条结果不能被降级掉——它是「已经导入过」的唯一凭证');
+  assert.ok(!marked(unprotected).includes('已写入 t_import'), '不传 writeCallIds 时这一组照样被降级：保护确实来自落库 risk，不是判定本身漏了');
+  assert.ok(!joined.includes('orders_1'), '被牺牲的仍应是最早那些只读结果');
+});
+
 test('C10：还原层的账交给调用方，且说明不进还原层', async () => {
   const history = await restored(longHistory());
   const budget = Math.floor(estimateMessagesTokens(history) * 0.18);
@@ -222,14 +249,38 @@ test('C9：条数窗口按目标预算反推，并把真实生效的那一手报
 test('不变量 5：宿主用的两条线在所有窗口/阈值/实测提示词组合下都不打架', () => {
   for (const window of [32768, 65536, 204800, 1048576]) {
     for (const percent of [10, 30, 70, 90, 100]) {
-      for (const promptTokens of [undefined, 0, 8000, 60000]) {
-        const lines = contextLinesOf({ contextWindow: window, maxOutputTokens: 32768, percent, promptTokens });
-        assert.ok(lines.target < lines.trigger, `${window} @${percent}% prompt=${promptTokens}：历史线必须严格低于中途触发线，实际 ${lines.target}/${lines.trigger}`);
-        // 宿主按「目标线 − 提示词」裁历史、按触发线判中途压缩：差值就是本回合的增长空间。
-        assert.ok(lines.trigger - lines.target >= 1);
+      for (const promptTokens of [undefined, 0, 8000, 60000, 200000]) {
+        const history = contextLinesOf({ contextWindow: window, maxOutputTokens: 32768, percent, promptTokens });
+        assert.ok(history.target < history.trigger, `${window} @${percent}% prompt=${promptTokens}：历史线必须严格低于中途触发线，实际 ${history.target}/${history.trigger}`);
+        assert.ok(history.trigger - history.target >= 1);
+        // 中途压缩用的是总占用口径（contextLinesForModel）：runtime 的比较值含提示词。
+        const mid = contextLinesForModel({ contextWindow: window, maxOutputTokens: 32768, percent, promptTokens });
+        assert.ok(mid.target < mid.trigger, `${window} @${percent}% prompt=${promptTokens}：总占用口径同样要有滞回`);
+        // 关键回归（2026-12-02）：宽提示词下，runtime 拿 target − promptTokens 裁历史，
+        // 那个差值必须等于历史口径的目标线——两边口径一致，提示词只扣一次。
+        assert.equal(mid.target - mid.promptTokens, history.target, `${window}：runtime 的历史预算必须就是历史口径目标线`);
+        assert.equal(mid.trigger - mid.promptTokens, history.trigger);
+        // 小窗口/大提示词时两条线可以越过「窗口 − 输出」，这是地板的本意：房间不够时
+        // 线只保证「压得动一轮」。真正要守住的是裁完还剩历史，而不是线本身有多大。
+        assert.ok(history.target >= 4000, `${window} @${percent}%：历史目标线兜到 MIN_HISTORY_TOKENS，实际 ${history.target}`);
+        assert.ok(history.trigger >= 8000, `${window} @${percent}%：历史触发线兜到 MIN_TRIGGER_TOKENS，实际 ${history.trigger}`);
       }
     }
   }
+});
+
+test('回归：提示词吃满窗口时，中途压缩的历史预算不再是 1 token', () => {
+  // 事故形状（2026-12-02 回归核查）：256K 窗口 + 10 万 token 提示词（宽库 schema + 满工具目录）。
+  // 改造前 runtime 把已在 room 里扣过提示词的线再减一次提示词，历史预算算成 1，
+  // compactMessages 一刀就把整段历史删光——用户看到的是「聊着聊着全忘了」。
+  const o = { contextWindow: 262144, maxOutputTokens: 32768, percent: 70, promptTokens: 100000 };
+  const mid = contextLinesForModel(o);
+  const historyBudget = Math.max(1, mid.target - mid.promptTokens);
+  assert.ok(historyBudget >= 4000, `历史预算至少保住 MIN_HISTORY_TOKENS，实际 ${historyBudget}`);
+  // 触发仍判得住，而且不早触发：提示词 10 万 + 历史 9.5 万 = 19.5 万要压（历史口径的
+  // 触发线是 90563），提示词 + 历史 15 万则不该压——按历史的 70% 房间算，还剩得下。
+  assert.ok(mid.trigger < 100000 + 95000, `触发线 ${mid.trigger} 应低于 19.5 万，让超载仍然可检`);
+  assert.ok(mid.trigger > 100000 + 50000, `触发线 ${mid.trigger} 应高于 15 万，否则提示词一到位就白压一刀`);
 });
 
 test('不变量 6：摘要拿不到正文时如实返回 undefined，窗口保持机械版', async () => {
