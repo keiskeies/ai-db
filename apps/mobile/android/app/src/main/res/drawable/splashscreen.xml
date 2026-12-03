@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 启动窗口背景：底色 + 居中的 logo。直接把 splashscreen_logo.png 当 windowBackground
-     会被系统按窗口尺寸拉伸（整屏铺满），必须包一层 layer-list 且 gravity=center。 -->
+<!-- 启动窗口背景：整屏品牌背景图（渐变 + 光晕 + logo/字标已合成在图里）。
+     用 bitmap gravity=fill 铺满窗口，避免把方形 logo 当背景拉伸的旧问题。 -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-  <item android:drawable="@color/splashscreen_background" />
   <item>
-    <bitmap android:gravity="center" android:src="@drawable/splashscreen_logo" />
+    <bitmap android:gravity="fill" android:src="@drawable/splash_bg" />
   </item>
 </layer-list>

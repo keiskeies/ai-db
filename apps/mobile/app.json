@@ -8,8 +8,8 @@
     "scheme": "aidb",
     "icon": "./assets/icon.png",
     "splash": {
-      "image": "./assets/splash-icon.png",
-      "resizeMode": "contain",
+      "image": "./assets/splash-bg.jpg",
+      "resizeMode": "cover",
       "backgroundColor": "#0B0E0D"
     },
     "platforms": [
