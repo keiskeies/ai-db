@@ -72,6 +72,14 @@ export interface ToolDefinition {
   inputSchema: JsonSchema;
   /** Short, human readable argument summary used in tool cards. */
   summarize?: (args: Record<string, unknown>) => string;
+  /**
+   * 可与同一步内的其它只读调用并发执行（docs/33 G3）。
+   *
+   * 判据不是「它是读操作」而是「并发不改变会话语义」：事务工具、会落盘的体检/核对、
+   * 生成图卡与改配置的工具都不标。真正的放行条件还要看当步裁决——只要有一条需要审批，
+   * 整步退回串行，审批顺序才可解释。
+   */
+  parallelSafe?: boolean;
 }
 
 /**
@@ -232,6 +240,27 @@ export interface ApprovalImpact {
   planStep?: { index: number; total: number; title: string };
 }
 
+/**
+ * 审批单的「预演」（docs/33 G4）：把「会发生什么」摊在批准按钮前面。
+ *
+ * 全部字段可选，且**没有把握就只写 note**：审批人会把这里的数字当影响面来签字，
+ * 假数字比「无法预估」危险。`diff` 是 unified 风格的行序列（前缀 ` `/`+`/`-`），
+ * 由 core 的纯函数算出（preview.ts），界面与审计共用同一份算式。
+ */
+export interface ApprovalPreview {
+  kind: 'ddl' | 'dml';
+  /** DDL：对象结构的逐行对比。 */
+  diff?: string[];
+  /** DDL：变更前该对象是否已存在（新建对象为 false）。 */
+  exists?: boolean;
+  /** DML：受影响行数。`affected` 是按同一谓词数出来的；`upperBound` 表示谓词不可信，只给了全表量。 */
+  rows?: { affected?: number; upperBound?: number; sampled?: number; truncated?: boolean };
+  /** DML：受影响行的样例（列名 + 前若干行，值已转字符串）。 */
+  sample?: { columns: string[]; rows: string[][] };
+  /** 预演的代价、放弃原因或风险提示。每条都是可独立本地化的短句（界面逐条翻译后拼接）。 */
+  notes?: string[];
+}
+
 export interface ApprovalPayload {
   id: string;
   call: ToolCall;
@@ -239,6 +268,8 @@ export interface ApprovalPayload {
   summary: string;
   sql?: string;
   impact?: ApprovalImpact;
+  /** 写操作预演（docs/33 G4）；只读与无需审阅的操作缺省。 */
+  preview?: ApprovalPreview;
   /** 为什么要问这一次（如注入可疑时的强制审批说明）；界面如实展示。 */
   reason?: string;
   expiresAt: number;
@@ -416,7 +447,7 @@ export type AgentEvent =
   | { type: 'step_thinking'; text: string; step: number }
   | { type: 'tool_call'; callId: string; tool: string; args: unknown; risk: Risk; summary: string }
   | { type: 'tool_result'; callId: string; tool: string; result: ToolResult }
-  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; reason?: string }; expiresIn: number; plan?: ApprovalPayload['plan']; fatigued?: boolean }
+  | { type: 'approval_required'; approvalId: string; call: { tool: string; args: unknown; risk: Risk; summary: string; sql?: string; impact?: ApprovalImpact; preview?: ApprovalPreview; reason?: string }; expiresIn: number; plan?: ApprovalPayload['plan']; fatigued?: boolean }
   | { type: 'approval_resolved'; approvalId: string; decision: 'allow' | 'deny'; scope: 'once' | 'session' | 'always'; planId?: string; timedOut?: boolean }
   /**
    * 口径不清，先问人再写 SQL。
@@ -522,6 +553,13 @@ export interface AgentRuntimeDeps {
    */
   estimateImpact?: (call: ToolCall, risk: Risk, input: AgentRunInput) => Promise<ApprovalImpact | undefined>;
   /**
+   * 写操作预演（docs/33 G4）：批准之前先看清「会改到什么」。
+   *
+   * 与 `estimateImpact` 同一时机调用（还没执行任何一步），差别是它要读结构/采样行，
+   * 所以宿主必须自带阈值与超时；返回 undefined 时审批单不带预演区，绝不阻塞审批。
+   */
+  previewApproval?: (call: ToolCall, risk: Risk, input: AgentRunInput) => Promise<ApprovalPreview | undefined>;
+  /**
    * 这一问该不该问出口（口径歧义检测）。
    *
    * 检测放在宿主而不是 runtime：只有宿主知道本回合真正锁定了哪张表、状态列有哪些取值、
@@ -595,6 +633,19 @@ export interface AgentRuntimeDeps {
   reasoning?: ProviderReasoning;
   /** 本轮下发给模型的工具；缺省使用全局 40+ 工具目录。 */
   tools?: ProviderTool[];
+  /**
+   * 每一步重取工具目录（docs/33 G2）。给了它就优先于 `tools`，并且 runtime 会
+   * 按当步下发的目录校验调用：模型凭空调一个被裁掉的工具时直接拒绝，
+   * 而不是偷偷执行一个「界面上看不见的写操作」。
+   */
+  toolsOf?: (input: AgentRunInput) => ProviderTool[];
+  /**
+   * 允许同一步内的只读调用并发（docs/33 G3）。默认关闭。
+   *
+   * 传函数时 runtime 每步询问：宿主才知道本回合是不是开了事务、是不是设备回合。
+   * 开了事务必须退回串行——同一条池内连接上的并发查询会跑到事务外面去。
+   */
+  parallelReads?: boolean | ((input: AgentRunInput) => boolean);
   /** 命令私有工具的定义解析；缺省只认全局工具目录。 */
   getTool?: (name: string) => ToolDefinition | undefined;
 }

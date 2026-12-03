@@ -258,6 +258,26 @@ idle
 - 不保留 `/compose`：评审确认它是笔误，统一使用 `/compare`。
 - UI 文案走 i18n 字典；命令标题、描述、槽位标签都由注册表提供中英文字段。
 
+### 2.8 用户自定义命令（docs/33 G6，已实现）
+
+内置命令之外，用户可以把常用问法与交付格式沉淀成自己的 `/name`：设置 → Agent → 自定义命令。它与内置命令共用同一套「任务契约」，但**只能收窄，不能放宽**——这条边界写在代码里（`packages/core/src/agent/userCommands.ts`），不是写在文档里。
+
+| 字段 | 约束 | 说明 |
+|---|---|---|
+| `id` | `^[a-z][a-z0-9-]{1,23}$`，且不得占用内置名 | 斜杠触发词 |
+| `name` | 非空，≤ 60 字符 | 显示名 |
+| `description` | 可选 | 斜杠菜单副标题 |
+| `instruction` | 非空，≤ 8000 字符 | 随回合进入 system 的意图段 |
+| `defaultTask` | 可选 | 裸 `/name`（不带参数）时的任务 |
+| `toolGroups` | 只能是既有分组；`plan` 组强制保留 | 本回合下发哪些工具组，空＝不额外限制 |
+| `mode` | 只接受比会话更严的 `ask` / `readonly` | `narrowPermissionMode()` 取更严者，写 `full`/`auto` 会被忽略 |
+| `enabled` | 布尔 | 关掉后不再解析 |
+
+- **解析顺序**：内置意图优先，其次用户模板；未注册、已禁用、名字撞内置的一律按普通提问处理（`/name 参数` 之后的内容全部当自然语言，包括 `|`、`;` 这类字符——斜杠不是 shell）。
+- **生效边界**：设备回合（`access.scope === 'device'`）与机器人 / 外部 WS / bench 等非交互入口不解析用户模板（`userCommandsForTurn()`）。模板正文由本机用户编写，若能被外来消息触发，等于绕过设备白名单。
+- **导入导出**：`serializeAgentCommands()` 产出 `{kind:"aidb-commands", version, exportedAt, commands}`；`parseAgentCommandsFile()` 兼容裸数组与 `{commands:[…]}`，逐条按保存的同一标准校验，坏条目跳过并给整句原因（不整包拒绝），单次上限 100 条、超出计入 `truncated`；`mergeAgentCommands()` 同 id 原位覆盖、新 id 追加，顺序不因导入而重排。
+- **落点与回归**：核心 `packages/core/src/agent/userCommands.ts`（`packages/core/test/user-commands.test.ts` 15 例）；网关 `apps/gateway/src/commandIntents.ts` 解析与 policy、`routes/system.ts` 入库清洗（`apps/gateway/test/user-command-routing.test.ts`、`user-command-settings.test.ts`）；桌面设置段 + 斜杠菜单 + 导出导入（`scripts/e2e.mjs` 的 `G6 …` 断言用 `setInputFiles` 喂真实文件）。
+
 ## 3. 命令注册表
 
 ### 3.1 位置与导出

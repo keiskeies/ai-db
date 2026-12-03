@@ -17,6 +17,9 @@
  *     --questions scripts/bench/questions.ziyou-mall.json \
  *     --context scripts/bench/context.ziyou-mall.json --validate-only
  * 省略 --database 时使用连接默认库；会话与每轮执行都会带上同一个库。
+ * 步数实验（docs/33 G7）：
+ *   npm run bench -- --connection local3306 --questions scripts/bench/questions.x.json --max-steps 24 --intent-max-steps 32
+ *   两个旋钮都会写入设置并在跑完后还原；门槛：成功率 +≥5pp 且平均 token 增幅 ≤20%，否则维持默认。
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { tablesFromSql } from '@aidb/core';
@@ -38,6 +41,10 @@ const FAIL_ON_REGRESSION = hasFlag('fail-on-regression');
 const ARMS = arg('arms', 'ab');
 const ONLY_B = ARMS === 'b';
 const OUT = arg('out', '');
+// 步数实验（docs/33 G7）：会话步数与意图步数都可以临时改掉，跑完必须还原，
+// 否则一次实验会永久改变用户后续的 Agent 行为。
+const MAX_STEPS = Number(arg('max-steps', '0')) || 0;
+const INTENT_STEPS = Number(arg('intent-max-steps', arg('report-max-steps', '0'))) || 0;
 const headers = { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` };
 
 if (!CONN || !QUESTIONS_FILE) {
@@ -255,13 +262,36 @@ if (VALIDATE_ONLY) {
 if (!VALIDATE_ONLY) {
 const ctxQuery = `connectionId=${encodeURIComponent(conn.id)}&database=${encodeURIComponent(database)}`;
 
-await api(`/agent/context?${ctxQuery}`, { method: 'DELETE' }).catch(() => {});
+// ---------- 步数实验旋钮（docs/33 G7）：临时改设置，跑完按原值还原 ----------
+let stepsBefore = null;
+if (MAX_STEPS > 0 || INTENT_STEPS > 0) {
+  const { settings } = await api('/settings');
+  stepsBefore = { maxSteps: settings.agent.maxSteps, reportMaxSteps: settings.agent.reportMaxSteps ?? null };
+  await api('/settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      agent: {
+        ...(MAX_STEPS > 0 ? { maxSteps: MAX_STEPS } : {}),
+        ...(INTENT_STEPS > 0 ? { reportMaxSteps: INTENT_STEPS } : {}),
+      },
+    }),
+  });
+  const { settings: after } = await api('/settings');
+  console.log(`\n步数实验：会话 maxSteps=${after.agent.maxSteps}，意图 reportMaxSteps=${after.agent.reportMaxSteps ?? '派生'}（跑完还原为 maxSteps=${stepsBefore.maxSteps}, reportMaxSteps=${stepsBefore.reportMaxSteps ?? '未设置'}）`);
+}
+
 let armA = [];
+let armB = null;
+let memoryIds = [];
+// 跑批与还原必须成对：中途抛错（模型不可用、A 组不干净、断言失败）也不能把实验步数或
+// 临时业务上下文留在用户机器上——PUT 是浅合并，留下的值会一直影响后续回合。
+try {
+await api(`/agent/context?${ctxQuery}`, { method: 'DELETE' }).catch(() => {});
 if (!ONLY_B) {
   const baseline = await api(`/agent/context?${ctxQuery}`);
   if (baseline.entries.length || baseline.active) {
     console.error('无法把业务上下文清空，A 组不干净，终止。');
-    process.exit(1);
+    throw new Error('A 组不干净：无法清空业务上下文（实验设置与上下文会在 finally 里还原）');
   }
   console.log(`\n=== A 组：无业务上下文（${questions.length} 题）===`);
   armA = await runArm('A', questions, conn.id, database);
@@ -270,8 +300,6 @@ if (!ONLY_B) {
 }
 
 // ---------- Arm B：配置业务上下文 ----------
-let armB = null;
-let memoryIds = [];
 if (context) {
   for (const [table, meta] of Object.entries(context.tables ?? {})) {
     await api('/agent/context/entry', { method: 'PUT', body: JSON.stringify({ connectionId: conn.id, database, kind: 'table', table, alias: meta.alias, description: meta.description, enabled: meta.enabled ?? true }) });
@@ -297,8 +325,14 @@ if (context) {
 } else {
   console.log('\n（未提供 --context，跳过 B 组）');
 }
-
+} finally {
 // ---------- 还原：不要让实验残留改变用户后续的 Agent 行为 ----------
+if (stepsBefore) {
+  // 逐字段还原：PUT 是浅合并，缺省的字段会保留实验值，所以 reportMaxSteps 要显式写回 null
+  await api('/settings', { method: 'PUT', body: JSON.stringify({ agent: { maxSteps: stepsBefore.maxSteps, reportMaxSteps: stepsBefore.reportMaxSteps } }) }).catch(() => {});
+  const { settings: restored } = await api('/settings');
+  console.log(`\n步数设置已还原：maxSteps=${restored.agent.maxSteps}，reportMaxSteps=${restored.agent.reportMaxSteps ?? '未设置'}`);
+}
 if (!KEEP) {
   await api(`/agent/context?${ctxQuery}`, { method: 'DELETE' }).catch(() => {});
   for (const id of memoryIds) await api(`/agent/memories/${id}`, { method: 'DELETE' }).catch(() => {});
@@ -306,6 +340,7 @@ if (!KEEP) {
   console.log(`\n已还原：业务上下文 ${after.entries.length} 条，实验用记忆已删除 ${memoryIds.length} 条。`);
 } else {
   console.log('\n--keep：保留本次配置的业务上下文与记忆。');
+}
 }
 
 // ---------- 报告 ----------

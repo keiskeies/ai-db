@@ -164,7 +164,7 @@ async function askAndReply(
     let answer = '';
     await host.startTurn(
       session.id,
-      { text, mode: 'readonly', connectionId: config.connectionId, database: config.database, disableMcp: true },
+      { text, mode: 'readonly', connectionId: config.connectionId, database: config.database, disableMcp: true, remote: true },
       (event: AgentEvent) => {
         if (event.type === 'text_delta') answer += event.text;
       },

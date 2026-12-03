@@ -211,6 +211,14 @@ for (step = 0; step < maxSteps; step++) {
 - `audit_database` 在入口过滤禁用表（实测 116 表库禁用 1 张后 `tablesChecked=115`），
   聚合结果再做一次递归脱敏，防止 findings/结果对象带出禁用表名。
 
+## 3.9 回合运行契约（docs/33，2026-12-04 新增）
+
+- **工具目录按作用域下发**：`scopeAgentTools()` 依据引擎 `languages` / `capabilities` 与权限姿态裁掉用不上的入口（实测 56 个 schema 共 11,195 tokens；SQL 引擎约省 23%，非关系型引擎约省一半）。作用域**每步重算**——回合内新建连接后对应方言入口立即可见。给了 `toolsOf` 后目录即权限：模型凭空写出被裁掉的工具名会得到 `TOOL_NOT_AVAILABLE`，不会被静默执行。
+- **只读并发（默认关闭）**：`settings.agent.parallelReads` 开启后，同一步内全部为「已下发 + 只读 + 标了并发安全 + 权限直接放行」的调用才并发，上限 4；同一连接永远串行，开了事务、含写、需审批的一律整步退回串行。回填顺序始终等于模型给出的调用顺序。
+- **写操作预演**：真正要问人时（审批前那一刻）生成 `ApprovalPreview.notes/diff/rows/sample`——DDL 用结构快照算 diff，DML 用同一谓词数行并采样（阈值内）。预演失败只留说明，绝不显示假数字，也绝不阻塞审批。
+- **Prompt cache**：Anthropic 官方端点自动下发 `cache_control` 断点（tools 末枚 + system 末块 + 消息尾部），兼容网关默认不发；断点被拒时关闭能力位并原样重发一次。
+- **自定义命令**：`/名字 参数` 由用户模板提供指令正文，只能**收窄**（工具分组白名单 + 更严的权限姿态），不能放宽；设备回合与机器人/外部 WS/bench 等非交互入口不认用户模板。可导出为 JSON 分享给同事，导入时同样只接受收窄后的条目。
+
 ## 4. 工具目录（56 个）
 
 > 命令化的任务入口（`/report`、`/compare`、`/diff`、`/recon`、`/fix`）见 [命令化 Agent 工作流设计与开发计划](./11-command-workflows.md)。命令私有工具（如 `compose_report`）只在该命令的 Agent 步骤内可用，不计入下表的 56 个全局工具。
@@ -376,6 +384,16 @@ type ToolResult = {
   - 历史依据：本机 2089 条真实 SQL 里有 22 段多语句脚本，旧规则（含写就拒）拦下 18 段，而这 18 段全部是正当工作，误报率 100%，每次误报还要模型重跑一整步。会话级语句（`SET`/`USE`/事务边界）另按 `session` 分类，不参与风险相加。
   - 注意：多语句的执行是**逐条串行**的（`manager.query` 循环 `driver.run`），池化驱动在串行调用下复用同一条空闲连接，因此 `SET SESSION … ; SELECT …` 这类脚本的设置对该批次后续语句生效。但会话变量不会跨 `run_sql` 调用保留，需要跨语句保持状态时请用 `begin_transaction` 固定连接。
 - 只读模式：仅允许读取类；带 `FOR UPDATE` 视为写；`SELECT … INTO` / `INSERT … SELECT`（有写目标）按写处理。
+
+### 5.4 审批预演（docs/33 G4）
+
+批准按钮前，宿主为写/DDL/破坏性调用生成一份 `ApprovalPreview`：DDL 给出对象结构的 unified diff（`+`/`-`/上下文行），DML 给出按**同一条谓词**数出的受影响行数与前 5 行样例。三条硬规则：
+
+- 拆不出谓词时只给 `upperBound`（整表量）并写明原因，**绝不把猜测当数字**；
+- 行数超过阈值（20 万）只报数量不做采样；预演查询各带 1.5s 超时；
+- 预演失败或被关闭（`settings.agent.approvalPreview=false`、只读连接、目标连接不存在）时审批照常出现，只是没有预演区——预演不能变成审批的新故障点。
+
+判定与算式在 `packages/core/src/agent/preview.ts`（纯函数，桌面/移动/审计共用），取数在 `apps/gateway/src/approvalPreview.ts`。
 
 ## 6. 计划（Todo）
 
@@ -559,6 +577,8 @@ pinned → +0.3 且不衰减
 `/quality` 与 `/chart` 的 prompt 是 `(tables: TableInfo[]) => string`，**在点击时**按当前连接的已加载 schema 现算，因此不会像早期实现那样把不存在的 `orders` 写死进模板。
 
 `/report`、`/compare`、`/diff`、`/recon`、`/fix` 都是 Agent 语义命令：斜杠只补全 token，执行时由 `apps/gateway/src/commandIntents.ts` 注入目标与交付约束，Agent 自己选工具、推断对象、问澄清问题；不打开参数表单。`/init` 是唯一有专用确定性管线的内联命令（写 `AI_DB.md`）。
+
+**自定义命令**（docs/33 G6）：设置 → Agent → 自定义命令，用 `/名字 参数` 触发本机保存的指令模板（`settings.commands`）。模板只能**收窄**——`toolGroups` 限定这次下发哪些工具组（计划/记忆/取回组强制保留），`mode` 只能选比会话更严的 `ask`/`readonly`；不能占用内置命令名，设备回合与机器人/外部 WS/bench 等非交互入口一律不认模板。保存时由 `normalizeAgentCommands()` 清洗，越界项直接丢掉。 命令段可**导出/导入** JSON（`aidb-commands.json`）：导入与保存走同一套核心校验，逐条判定——合法项合并（同 id 原位覆盖、新 id 追加），不合法项跳过并在界面上给中文原因，单次上限 100 条。模板是分发物，所以按最坏输入处理，不给任何信任。
 
 `@table`：输入框弹出库/表选择器；注入该表完整 schema 到本轮上下文，并在消息上显示可移除 chip。`@schema` 注入整库摘要。
 

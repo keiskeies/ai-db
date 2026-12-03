@@ -9,6 +9,75 @@ import type { SkillStore } from './skills';
 const MAX_OUTPUT = 200_000;
 const execFileAsync = promisify(execFile);
 
+/**
+ * 子进程运行必需的主机变量（docs/33 G5）。
+ *
+ * 只放「找不到就起不了进程 / 会走错编码与时区」的那些，不放任何凭据类变量。
+ * Windows 少了 SystemRoot/COMSPEC/PATHEXT 连 node.exe 都可能起不来，
+ * POSIX 少了 HOME 会让 pip/python 找不到缓存目录而报奇怪的错——
+ * 这些必须由宿主固定放行，不能等技能作者去猜。
+ */
+export const SKILL_ENV_BASE = [
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'SystemRoot',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'PATHEXT',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'PYTHONIOENCODING',
+  'PYTHONUTF8',
+];
+
+export interface SkillChildEnvInput {
+  hostEnv?: NodeJS.ProcessEnv;
+  manifest?: SkillManifest;
+  dirs: { skillDir: string; workspace: string; input: string; output: string };
+  secrets?: Record<string, string>;
+  entryEnv?: Record<string, string>;
+}
+
+/**
+ * 组装技能子进程的环境变量：白名单起步，再叠目录、密钥与 entrypoint 自带的字面量。
+ *
+ * 返回 `missing` 用于告警：作者声明了 `permissions.env` 但宿主没有这个变量时，
+ * 脚本会在别人的机器上静默拿到空值——那类 bug 极难查，必须在运行时就说明白。
+ */
+export function skillChildEnv(input: SkillChildEnvInput): { env: NodeJS.ProcessEnv; missing: string[] } {
+  const host = input.hostEnv ?? process.env;
+  const env: NodeJS.ProcessEnv = {};
+  const missing: string[] = [];
+  for (const key of SKILL_ENV_BASE) {
+    const value = host[key];
+    if (value !== undefined && value !== '') env[key] = value;
+  }
+  for (const key of input.manifest?.permissions?.env ?? []) {
+    const value = host[key];
+    if (value === undefined) missing.push(key);
+    else env[key] = value;
+  }
+  env.SKILL_DIR = input.dirs.skillDir;
+  env.SKILL_WORKSPACE = input.dirs.workspace;
+  env.SKILL_INPUT_DIR = input.dirs.input;
+  env.SKILL_OUTPUT_DIR = input.dirs.output;
+  // 密钥显式注入，值来自加密库，不经过 process.env
+  Object.assign(env, input.secrets ?? {});
+  Object.assign(env, input.entryEnv ?? {});
+  return { env, missing };
+}
+
+/** 只做运行时探测（`python --version` 等）时的最小环境。 */
+function probeEnv(): NodeJS.ProcessEnv {
+  return skillChildEnv({ dirs: { skillDir: '', workspace: '', input: '', output: '' } }).env;
+}
+
 function compareVersion(a: number[], b: number[]): number {
   for (let index = 0; index < 3; index++) {
     const delta = (a[index] ?? 0) - (b[index] ?? 0);
@@ -235,7 +304,7 @@ export class SkillRunner {
     const bin = process.env.AIDB_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
     let output = '';
     try {
-      const result = await execFileAsync(bin, ['--version'], { timeout: 10_000, windowsHide: true });
+      const result = await execFileAsync(bin, ['--version'], { timeout: 10_000, windowsHide: true, env: probeEnv() });
       output = `${result.stdout} ${result.stderr}`.trim();
     } catch (err: any) {
       throw new Error(`找不到可用的 Python（${bin}）：${err?.message ?? err}`);
@@ -258,7 +327,7 @@ export class SkillRunner {
     for (const pkg of runtime.pythonPackages ?? []) {
       const script = `import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(${JSON.stringify(pkg)}) else 1)`;
       try {
-        await execFileAsync(bin, ['-c', script], { timeout: 10_000, windowsHide: true });
+        await execFileAsync(bin, ['-c', script], { timeout: 10_000, windowsHide: true, env: probeEnv() });
       } catch {
         throw new Error(`缺少 Python 包 ${pkg}；请运行 ${bin} -m pip install ${pkg}`);
       }
@@ -394,6 +463,14 @@ export class SkillRunner {
       if (normalizeCase(realpathSync(path)) !== normalizeCase(path)) throw new Error(`Skill ${label} 在启动前发生变化，请重试`);
     }
     const started = Date.now();
+    const childEnv = skillChildEnv({
+      manifest,
+      dirs: { skillDir, workspace, input, output },
+      secrets: manifest.secrets?.length && this.getSecrets ? this.getSecrets(existing.skill, manifest.secrets) : undefined,
+      entryEnv: entry.env,
+    });
+    if (childEnv.missing.length) run.warnings = [...(run.warnings ?? []), `声明的环境变量在宿主上不存在：${childEnv.missing.join(', ')}`];
+    this.writeRun(run);
     return new Promise((resolvePromise) => {
       let stdout = '';
       let stderr = '';
@@ -401,15 +478,7 @@ export class SkillRunner {
       let canceled = false;
       const child = spawn(command, args, {
         cwd: workspace,
-        env: {
-          ...process.env,
-          SKILL_DIR: skillDir,
-          SKILL_WORKSPACE: workspace,
-          SKILL_INPUT_DIR: input,
-          SKILL_OUTPUT_DIR: output,
-          ...(manifest.secrets?.length && this.getSecrets ? this.getSecrets(existing.skill, manifest.secrets) : {}),
-          ...(entry.env ?? {}),
-        },
+        env: childEnv.env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,

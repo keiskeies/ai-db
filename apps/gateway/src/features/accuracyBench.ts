@@ -330,7 +330,7 @@ export async function runBenchQuestions(input: BenchRunInput): Promise<BenchRunO
     try {
       await input.host.startTurn(
         session.id,
-        { text: question.question, mode: 'readonly', connectionId: input.connectionId, database: input.database, disableMcp: true },
+        { text: question.question, mode: 'readonly', connectionId: input.connectionId, database: input.database, disableMcp: true, remote: true },
         (event) => consumeEvent(capture, event),
       );
     } catch (err: any) {

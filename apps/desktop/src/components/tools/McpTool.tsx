@@ -319,6 +319,9 @@ export function McpTool() {
                 {catalogGroups.reduce((sum, group) => sum + group.entries.length, 0)} / {catalog.length}
               </span>
             </div>
+            <div className="muted" style={{ fontSize: 11, margin: '2px 0 6px' }}>
+              {tr("这里是完整目录。每回合实际只下发当前连接用得上的一批：引擎不支持的方言与集合工具、只读姿态下的写工具都不会下发（SQL 引擎约省四分之一，非关系型引擎约省一半）。")}
+            </div>
             {!catalogGroups.length ? <div className="dash-empty">{tr("没有匹配的工具。")}</div> : null}
             {catalogGroups.map((group) => (
               <div key={group.id} className="agent-catalog-group">

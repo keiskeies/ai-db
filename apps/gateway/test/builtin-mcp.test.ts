@@ -8,7 +8,7 @@ import dnsPromises from 'node:dns/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { getTool, resolveRisk, toolSignature } from '@aidb/core';
+import { getTool, resolveRisk, scopeAgentTools, toolSignature } from '@aidb/core';
 import { createGateway } from '../src/server';
 import { visibleAgentTools } from '../src/agentHost';
 import { ToolExecutor } from '../src/executor';
@@ -692,4 +692,27 @@ test('远程回合看不到任何 MCP 工具', () => {
   const remote = visibleAgentTools(settings, false).map((tool) => tool.name);
   assert.ok(!remote.some((name) => name.startsWith('mcp_')));
   assert.ok(remote.includes('run_sql'));
+});
+
+test('设备回合叠加引擎作用域后只剩用得上的一批（docs/33 G2）', () => {
+  const settings = gateway.store.getSettings();
+  // 宿主对设备回合的组装就是这两步：先设备白名单，再按它被授权连接的引擎裁方言
+  const deviceBase = visibleAgentTools(settings, false, true).map((tool) => tool.name);
+  assert.ok(deviceBase.length > 0, '设备白名单非空');
+  assert.ok(!deviceBase.some((name) => name.startsWith('mcp_')), '设备看不到 MCP');
+  const scoped = scopeAgentTools(deviceBase.map((name) => ({ name })), { engines: ['mysql'], mode: 'readonly' });
+  const names = new Set(scoped.tools.map((tool) => tool.name));
+  assert.ok(names.has('run_sql'), 'MySQL 设备仍要拿到 SQL 读入口');
+  for (const dialect of ['run_mql', 'run_cypher', 'run_aql', 'run_cql', 'run_redis']) {
+    assert.ok(!names.has(dialect), `配了 MySQL 的设备不该拿到 ${dialect}`);
+  }
+  for (const kept of ['inspect_schema', 'search_objects', 'render_chart', 'analyze_chart']) {
+    if (deviceBase.includes(kept)) assert.ok(names.has(kept), `白名单里的常驻能力不被作用域误删：${kept}`);
+  }
+  // 没有授权连接（engines 为空）时**不按引擎裁剪**；只读姿态该去掉的写入口仍然要去掉
+  const deviceNames = deviceBase.map((name) => ({ name }));
+  assert.equal(scopeAgentTools(deviceNames, { engines: [] }).tools.length, deviceBase.length, '拿不到引擎信息就不裁');
+  const roNoEngine = scopeAgentTools(deviceNames, { engines: [], mode: 'readonly' }).tools.map((tool) => tool.name);
+  assert.ok(roNoEngine.includes('run_mql'), '空 engines 只按只读姿态裁，不因方言规则误删其它引擎入口');
+  assert.ok(!roNoEngine.some((name) => ['create_table', 'alter_table', 'drop_object'].includes(name)), '只读姿态的写入口照旧被摘掉');
 });

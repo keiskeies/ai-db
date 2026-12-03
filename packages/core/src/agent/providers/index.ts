@@ -17,7 +17,8 @@ export function ollamaChatBaseUrl(baseUrl?: string): string {
 export function createProvider(settings: AgentSettings): LlmProvider {
   const maxTokens = maxOutputTokensOf(settings);
   if (settings.provider === 'anthropic') {
-    return new AnthropicProvider({ apiKey: settings.apiKey, baseUrl: settings.baseUrl || 'https://api.anthropic.com', model: settings.model, maxTokens });
+    const baseUrl = settings.baseUrl || 'https://api.anthropic.com';
+    return new AnthropicProvider({ apiKey: settings.apiKey, baseUrl, model: settings.model, maxTokens, promptCache: settings.promptCache });
   }
   if (settings.provider === 'ollama') {
     const preset = presetById(settings.preset);

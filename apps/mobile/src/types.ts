@@ -1,4 +1,4 @@
-import type { AgentAbortCause, AgentCompactionStat, AgentPlanItem, AgentStopReason, Clarification, ClarificationAnswer, ProviderUsage, QueryBatchResult, QuestionSuggestion, Risk, ToolResult } from '@aidb/core';
+import type { AgentAbortCause, AgentCompactionStat, AgentPlanItem, AgentStopReason, ApprovalPreview, Clarification, ClarificationAnswer, ProviderUsage, QueryBatchResult, QuestionSuggestion, Risk, ToolResult } from '@aidb/core';
 
 export type TabKey = 'chat' | 'data' | 'tools' | 'me';
 
@@ -82,6 +82,8 @@ export interface ApprovalState {
   risk: Risk;
   summary: string;
   sql?: string;
+  /** 写操作预演（docs/33 G4）：手机上只显示行数/上限与说明，diff 交给桌面端细看。 */
+  preview?: ApprovalPreview;
 }
 
 export type SqlSet = QueryBatchResult['sets'][number];

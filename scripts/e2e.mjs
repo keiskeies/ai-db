@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -3188,12 +3188,46 @@ const ddlImpact = await page.waitForFunction(() => {
 }, { timeout: 15000 }).catch(() => false);
 const ddlImpactText = ddlImpact ? ((await page.locator('[data-testid="approval-impact"]').innerText()) ?? '').replace(/\s+/g, ' ') : '';
 check('DDL 审批单显示影响面（对象/备份/回滚）', ddlImpact && /涉及对象|备份|回滚/.test(ddlImpactText), ddlImpactText.slice(0, 60));
+// ---------------- G4 审批预演：DDL 审批单内联结构 diff（docs/33） ----------------
+const g4Preview = await page.waitForFunction(() => {
+  const el = document.querySelector('[data-testid="approval-preview-diff"]');
+  return Boolean(el && el.textContent?.includes('+ column'));
+}, { timeout: 15000 }).catch(() => false);
+check('G4 DDL 审批单内联结构 diff', Boolean(g4Preview), g4Preview ? 'ok' : '未出现 approval-preview-diff');
 await page.screenshot({ path: join(shots, 'desktop-approval.png') });
 await page.click('[data-testid="approval-allow-once"]');
 await page.waitForFunction(() => document.querySelector('.agent-transcript')?.textContent?.includes('已创建表'), { timeout: 25000 });
 const tablesAfter = await api(`/connections/${demo.id}/tables`);
 check('agent DDL executed after approval', tablesAfter.body.tables.some((t) => t.name === 'e2e_tasks'));
 await page.screenshot({ path: join(shots, 'desktop-agent-ddl.png') });
+
+// ---------------- G4 审批预演：DML 的行数与样例行（先造三行，再删两行） ----------------
+await page.fill('[data-testid="agent-input"]', "INSERT INTO e2e_tasks (title) VALUES ('甲'), ('乙'), ('丙')");
+await page.click('[data-testid="agent-send"]');
+await page.waitForSelector('[data-testid="approval-allow-once"]', { timeout: 25000 });
+const g4InsertPreview = await page.waitForFunction(() => {
+  const el = document.querySelector('[data-testid="approval-preview"]');
+  return Boolean(el && /影响/.test(el.textContent ?? ''));
+}, { timeout: 15000 }).catch(() => false);
+check('G4 INSERT 预演给出写入行数', Boolean(g4InsertPreview));
+await page.click('[data-testid="approval-allow-once"]');
+await page.waitForFunction(() => !document.querySelector('[data-testid="approval-allow-once"]') && !document.querySelector('[data-testid="agent-activity"]'), null, { timeout: 30000 });
+await page.fill('[data-testid="agent-input"]', 'DELETE FROM e2e_tasks WHERE id <= 2');
+await page.click('[data-testid="agent-send"]');
+await page.waitForSelector('[data-testid="approval-allow-once"]', { timeout: 25000 });
+const g4DeletePreview = await page.waitForFunction(() => {
+  const box = document.querySelector('[data-testid="approval-preview"]');
+  const sample = document.querySelector('[data-testid="approval-preview-sample"]');
+  return Boolean(box && sample && sample.querySelectorAll('tbody tr').length > 0);
+}, { timeout: 15000 }).catch(() => false);
+const g4DeleteText = ((await page.locator('[data-testid="approval-preview"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+check('G4 DELETE 预演给出行数并采样真实行', Boolean(g4DeletePreview), g4DeleteText.slice(0, 90));
+// 影响面块此时不能再出现行数：预演已按同一条谓词数出准数，同屏两个数字只会让人猜哪个作数
+const g4ImpactText = ((await page.locator('[data-testid="approval-impact"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+check('G4 预演有准数时影响面不再并列整表行数', !/行/.test(g4ImpactText) && g4ImpactText.includes('涉及对象'), g4ImpactText.slice(0, 80));
+await page.screenshot({ path: join(shots, 'desktop-approval-dml.png') });
+await page.click('[data-testid="approval-allow-once"]');
+await page.waitForFunction(() => !document.querySelector('[data-testid="approval-allow-once"]') && !document.querySelector('[data-testid="agent-activity"]'), null, { timeout: 30000 });
 
 await page.fill('[data-testid="agent-input"]', '按 status 统计 orders 并画柱状图');
 await page.click('[data-testid="agent-send"]');
@@ -4240,6 +4274,85 @@ await page.click('[data-testid="open-settings"]');
 await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
 check('settings modal opens', (await page.locator('.settings-modal').count()) === 1);
 await page.screenshot({ path: join(shots, 'desktop-settings.png') });
+
+// ---------------- G3/G4 开关 + G6 自定义命令（docs/33 落地验收） ----------------
+await page.click('[data-testid="settings-tab-agent"]');
+await page.waitForSelector('[data-testid="settings-parallel-reads"]', { timeout: 10000 });
+await page.waitForSelector('[data-testid="settings-approval-preview"]', { timeout: 10000 });
+check('G3/G4 设置项在位：只读并发默认关、写操作预演默认开',
+  (await page.locator('[data-testid="settings-parallel-reads"]').isChecked()) === false &&
+  (await page.locator('[data-testid="settings-approval-preview"]').isChecked()) === true);
+await page.waitForSelector('[data-testid="settings-commands"]', { timeout: 10000 });
+await page.click('[data-testid="settings-commands-add"]');
+await page.waitForSelector('[data-testid="command-row-mycommand"]', { timeout: 10000 });
+await page.fill('[data-testid="command-id-mycommand"]', 'e2eweekly');
+await page.fill('[data-testid="command-name-e2eweekly"]', 'E2E 周报');
+await page.fill('[data-testid="command-instruction-e2eweekly"]', '按周汇总订单金额，给出环比与一句结论。');
+await page.check('[data-testid="command-group-e2eweekly-sql"]');
+await page.click('[data-testid="settings-save"]');
+const g6Settings = (await api('/settings')).body.settings;
+const g6Command = (g6Settings.commands ?? []).find((item) => item.id === 'e2eweekly');
+check('G6 自定义命令落库并只带收窄策略',
+  Boolean(g6Command) && (g6Command.toolGroups ?? []).includes('sql') && !g6Command.mode,
+  JSON.stringify(g6Command ?? null).slice(0, 90));
+// 保存后设置弹窗通常已自动关闭；仍开着就点关闭按钮，别用固定选择器撞空
+if (await page.locator('.settings-modal').count()) {
+  await page.click('.settings-modal .icon-btn').catch(() => {});
+}
+await page.waitForFunction(() => !document.querySelector('.settings-modal'), null, { timeout: 10000 }).catch(() => {});
+await page.waitForTimeout(1200); // 等「设置已保存」toast 退场，否则会盖住输入框
+await page.fill('[data-testid="agent-input"]', '/e2e');
+const g6Slash = await page.waitForFunction(
+  () => Array.from(document.querySelectorAll('.popover-item')).some((el) => el.textContent?.includes('/e2eweekly')),
+  null, { timeout: 8000 },
+).catch(() => false);
+check('G6 斜杠菜单出现自定义命令', Boolean(g6Slash));
+await page.fill('[data-testid="agent-input"]', '');
+
+// G6 导出 / 导入回环：导出件必须能被同一份代码读回来，坏条目逐条给原因而不是整包拒绝。
+await page.click('[data-testid="open-settings"]');
+await page.waitForSelector('[data-testid="settings-tab-agent"]', { timeout: 10000 });
+await page.click('[data-testid="settings-tab-agent"]');
+await page.waitForSelector('[data-testid="settings-commands-export"]', { timeout: 10000 }).catch(() => {});
+check('G6 命令段渲染导出/导入按钮', (await page.locator('[data-testid="settings-commands-export"]').count()) > 0 && (await page.locator('[data-testid="settings-commands-import"]').count()) > 0);
+const [g6Download] = await Promise.all([
+  page.waitForEvent('download', { timeout: 8000 }).catch(() => null),
+  page.click('[data-testid="settings-commands-export"]'),
+]);
+let g6ExportText = '';
+if (g6Download) {
+  const g6ExportPath = join(home, 'aidb-commands-export.json');
+  await g6Download.saveAs(g6ExportPath);
+  g6ExportText = readFileSync(g6ExportPath, 'utf8');
+}
+check('G6 导出件带 kind 与既有命令', Boolean(g6Download) && g6Download.suggestedFilename() === 'aidb-commands.json' && g6ExportText.includes('"aidb-commands"') && g6ExportText.includes('e2eweekly'),
+  g6Download ? g6Download.suggestedFilename() : '没触发下载事件');
+
+const g6ImportPath = join(home, 'aidb-commands-import.json');
+writeFileSync(g6ImportPath, JSON.stringify({
+  kind: 'aidb-commands',
+  version: 1,
+  commands: [
+    { id: 'e2eimport', name: 'E2E 导入', instruction: '按客户汇总近 30 天订单，输出 Top10 与一句结论。', toolGroups: ['sql', 'nope'], mode: 'ask' },
+    { id: 'fix', name: '占用内置', instruction: 'x' },
+  ],
+}));
+await page.setInputFiles('[data-testid="settings-commands-file"]', g6ImportPath);
+await page.waitForSelector('[data-testid="command-io-report"]', { timeout: 8000 }).catch(() => {});
+const g6Report = (await page.locator('[data-testid="command-io-report"]').innerText()).replace(/\s+/g, ' ');
+check('G6 导入报告区分新增、覆盖与跳过', g6Report.includes('新增 1 条') && g6Report.includes('覆盖 0 条') && g6Report.includes('1 条被跳过') && g6Report.includes('/fix'), g6Report.slice(0, 90));
+await page.click('[data-testid="settings-save"]');
+await page.waitForFunction(() => !document.querySelector('.settings-modal'), null, { timeout: 10000 }).catch(() => {});
+await page.waitForTimeout(1000);
+const g6AfterImport = ((await api('/settings')).body.settings.commands ?? []);
+const g6Imported = g6AfterImport.find((item) => item.id === 'e2eimport');
+check('G6 导入落库且只带收窄策略', Boolean(g6Imported) && g6Imported.mode === 'ask' && (g6Imported.toolGroups ?? []).join(',') === 'sql' && !g6AfterImport.some((item) => item.id === 'fix'),
+  JSON.stringify(g6Imported ?? null).slice(0, 90));
+// 清理：不留实验命令给后面的用例
+await api('/settings', { method: 'PUT', body: JSON.stringify({ commands: (g6Settings.commands ?? []).filter((item) => item.id !== 'e2eweekly') }) });
+await page.click('[data-testid="open-settings"]');
+await page.waitForSelector('[data-testid="settings-save"]', { timeout: 10000 });
+
 // A5 验收：设置「数据」页可导入 DBeaver data-sources.json（不写明文密码）
 await page.click('[data-testid="settings-tab-data"]');
 await page.waitForSelector('[data-testid="connection-import"]', { timeout: 10000 });
@@ -5033,6 +5146,25 @@ await mobile.getByTestId('m-command-back').click();
 await mobile.waitForTimeout(400);
 check('mobile command workflow returns to chat', await mobile.getByTestId('m-chat-input').isVisible());
 
+// ---------------- G4 预演在移动端：审批 sheet 给一行摘要（手机屏幕放不下 diff） ----------------
+await mobile.getByTestId('m-mode-select').click();
+await mobile.getByTestId('m-mode-ask').click();
+await mobile.getByTestId('m-chat-input').fill('DELETE FROM e2e_tasks WHERE id = 3');
+await mobile.getByTestId('m-send').click();
+const mobilePreviewShown = await mobile.waitForFunction(() => {
+  const el = document.querySelector('[data-testid="mobile-approval-preview"]');
+  return Boolean(el && /预演/.test(el.textContent ?? ''));
+}, null, { timeout: 30000 }).catch(() => false);
+const mobilePreviewText = ((await mobile.locator('[data-testid="mobile-approval-preview"]').innerText().catch(() => '')) ?? '').replace(/\s+/g, ' ');
+check('移动端审批卡显示预演摘要与行数', Boolean(mobilePreviewShown) && mobilePreviewText.includes('1 行'), mobilePreviewText.slice(0, 70));
+await mobile.screenshot({ path: join(shots, 'mobile-approval-preview.png') });
+await mobile.getByText('仅此一次').click().catch(() => {});
+await mobile.waitForFunction(() => !document.querySelector('[data-testid="mobile-approval-preview"]'), null, { timeout: 30000 }).catch(() => {});
+// 切回只读：后面的移动用例不能因为这次写操作而改变数据前提
+await mobile.getByTestId('m-mode-select').click();
+await mobile.getByTestId('m-mode-readonly').click();
+await mobile.waitForTimeout(400);
+
 await mobile.getByTestId('m-tab-tools').click();
 await mobile.waitForTimeout(600);
 check(
@@ -5097,8 +5229,16 @@ await mobile.waitForTimeout(1000);
 await mobile.screenshot({ path: join(shots, 'mobile-memory.png') });
 await mobile.getByTestId('m-memory-back').click();
 await mobile.getByTestId('m-me-settings').click();
-await mobile.waitForTimeout(700);
-check('mobile settings shows Bridge and Agent', (await mobile.locator('body').innerText()).includes('BRIDGE'));
+// 移动端设置页在 12-03 的界面重做里把服务器区块标题从拉丁「BRIDGE」改成了中文「服务器」，
+// 大写样式只作用于拉丁标签（AGENT / LANGUAGE），所以这里断言当前真实的两块，而不是旧文案。
+const mobileSettingsShown = await mobile.waitForFunction(
+  () => {
+    const text = document.body?.innerText ?? '';
+    return text.includes('服务器') && text.includes('AGENT');
+  },
+  null, { timeout: 10000 },
+).catch(() => false);
+check('mobile settings shows the server card and Agent section', Boolean(mobileSettingsShown));
 await mobile.screenshot({ path: join(shots, 'mobile-settings.png') });
 
 // ---------------- Electron desktop shell ----------------

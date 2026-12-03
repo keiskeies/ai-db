@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { Router } from 'express';
 import {
   TOOLS,
+  AGENT_TOOL_GROUP_IDS,
+  normalizeAgentCommands,
   getCapability,
   listCapabilities,
   type AppSettings,
@@ -208,6 +210,9 @@ export function createSystemRouter(deps: ApiDeps): Router {
       const merged: AppSettings = {
         ...current,
         ...body,
+        // 自定义命令（docs/33 G6）在保存前统一清洗：越界的工具分组、比会话更宽的姿态、
+        // 与内置命令重名的条目都进不了库里，运行期读到的每条都能直接用。
+        commands: 'commands' in body ? normalizeAgentCommands(body.commands, AGENT_TOOL_GROUP_IDS) : current.commands,
         agent: {
           ...current.agent,
           ...agentBody,

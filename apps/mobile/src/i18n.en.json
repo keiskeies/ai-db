@@ -371,5 +371,11 @@
   "不选就按模型判断执行，但数字会顶着那个口径。": "Skipping means the model decides, but every number will carry that definition.",
   "口径未送达": "Definition not delivered",
   "这个口径还没生效，请重试。": "The definition is not active yet. Please retry.",
-  "等待确认口径…": "Waiting for the definition to be confirmed…"
+  "等待确认口径…": "Waiting for the definition to be confirmed…",
+  "预演": "Preview",
+  "预演：结构变更": "Preview: schema change",
+  "预演：影响约 {0} 行": "Preview: about {0} rows affected",
+  "预演：上限约 {0} 行": "Preview: at most about {0} rows",
+  "预演：已生成": "Preview available",
+  " · {0} 处变化": "· {0} changes"
 }

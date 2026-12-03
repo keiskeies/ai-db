@@ -726,7 +726,10 @@ Rules:
   const knownNumbers = new Set<number>();
   const toolNumbers = new Map<string, Set<number>>();
   const evidence = new Map<string, ReportEvidence>();
-  const maxReportSteps = Math.min(40, Math.max(20, (settings.agent.maxSteps || 12) * 2));
+  // 实验旋钮 reportMaxSteps（docs/33 G7）优先；未填沿用按会话步数派生的区间。
+  const maxReportSteps = settings.agent.reportMaxSteps && settings.agent.reportMaxSteps > 0
+    ? Math.max(1, Math.floor(settings.agent.reportMaxSteps))
+    : Math.min(40, Math.max(20, (settings.agent.maxSteps || 12) * 2));
   /**
    * 带当前计划的提示词（docs/32 C2）。计划条目挂在 runtime 每步递进来的
    * `context.plan` 上，渲染在提示词末尾，压缩折叠掉 update_plan 往返后模型仍看得见。

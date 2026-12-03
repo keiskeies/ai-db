@@ -1,6 +1,14 @@
-import type { LlmProvider, ProviderEvent, ProviderMessage, ProviderRequest, ToolCall } from '../types';
+import type { JsonSchema, LlmProvider, ProviderEvent, ProviderMessage, ProviderRequest, ToolCall } from '../types';
 import { joinUrl, mapHttpError, normalizeCacheUsage, parseToolArguments, ProviderError, providerStreamError, readResponseText, readSse, resolveStallMs, watchRequestStall } from './common';
 import { DEFAULT_MAX_OUTPUT_TOKENS } from './profile';
+
+/**
+ * Prompt cache 能力位。
+ * - `anthropic`：官方端点，主动下发 `cache_control` 断点（官方不会自动缓存前缀，不下发就永远 0 命中）。
+ * - `auto`：兼容网关/第三方中转，服务端可能自带隐式缓存，这里不猜、不发断点。
+ * - `none`：显式关闭。
+ */
+export type AnthropicCacheMode = 'anthropic' | 'auto' | 'none';
 
 export interface AnthropicConfig {
   apiKey?: string;
@@ -9,13 +17,48 @@ export interface AnthropicConfig {
   maxTokens?: number;
   /** 流式停摆阈值（毫秒）；0 关闭。 */
   stallMs?: number;
+  /** 显式覆盖缓存能力；不填按 baseUrl 域名判定。 */
+  promptCache?: AnthropicCacheMode;
+}
+
+/**
+ * 只有官方域才默认下发断点：兼容网关对未知字段可能直接 400，
+ * 而且不少中转会把 `cache_control` 静默丢掉——静默丢掉只是没收益，400 却是整条回合失败。
+ */
+export function resolveAnthropicCacheMode(baseUrl: string | undefined, override?: AnthropicCacheMode): AnthropicCacheMode {
+  if (override) return override;
+  try {
+    const host = new URL(baseUrl || 'https://api.anthropic.com').hostname.toLowerCase();
+    return host === 'api.anthropic.com' || host.endsWith('.anthropic.com') || host === 'anthropic.com' ? 'anthropic' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+/** 服务商明确拒绝 `cache_control` 字段：这是能力问题，不是请求问题，降级重发一次即可。 */
+export function isCacheControlRejection(err: unknown): boolean {
+  const status = (err as { status?: number } | undefined)?.status;
+  if (status !== 400 && status !== 422) return false;
+  return /cache_control|cache_control\.|prompt caching|invalid `?cache/i.test(String((err as Error | undefined)?.message ?? ''));
+}
+
+/** 官方只认 `{"type":"ephemeral"}`（5 分钟 TTL）；1 小时 TTL 需要额外权限位，这里不用。 */
+interface AnthropicCacheControl {
+  type: 'ephemeral';
 }
 
 type AnthropicBlock =
-  | { type: 'text'; text: string }
-  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
-  | { type: 'tool_use'; id: string; name: string; input: unknown }
-  | { type: 'tool_result'; tool_use_id: string; content: string };
+  | { type: 'text'; text: string; cache_control?: AnthropicCacheControl }
+  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string }; cache_control?: AnthropicCacheControl }
+  | { type: 'tool_use'; id: string; name: string; input: unknown; cache_control?: AnthropicCacheControl }
+  | { type: 'tool_result'; tool_use_id: string; content: string; cache_control?: AnthropicCacheControl };
+
+interface AnthropicTool {
+  name: string;
+  description: string;
+  input_schema: JsonSchema;
+  cache_control?: AnthropicCacheControl;
+}
 
 interface AnthropicMessage {
   role: 'user' | 'assistant';
@@ -63,9 +106,54 @@ export function toAnthropicMessages(messages: ProviderMessage[]): AnthropicMessa
   return out;
 }
 
+const EPHEMERAL = { type: 'ephemeral' } as const;
+
+/**
+ * 给消息序列的最后一个内容块打缓存断点。
+ *
+ * 只打一处、且打在尾部：回合内消息是追加式的，尾部断点让下一步能按 0.1x 读回上一步的
+ * 全部前缀。打在中间（例如每条 user 上）会让缓存写入跟着正文一起涨。
+ */
+export function markAnthropicCacheBreakpoint(messages: AnthropicMessage[]): void {
+  const last = messages[messages.length - 1];
+  if (!last) return;
+  if (typeof last.content === 'string') {
+    // 空正文不允许写成内容块（服务商 400），也无需缓存。
+    if (last.content) last.content = [{ type: 'text', text: last.content, cache_control: EPHEMERAL }];
+    return;
+  }
+  const at = last.content.length - 1;
+  if (at < 0) return;
+  last.content[at] = { ...last.content[at], cache_control: EPHEMERAL };
+}
+
+/** 请求体组装单独成函数：缓存断点的形状要能被单测钉死，不能只在联网时才被验证。 */
+export function buildAnthropicBody(
+  req: ProviderRequest,
+  opts: { model: string; maxTokens: number; temperature: number; thinking?: number; cache: boolean },
+): Record<string, unknown> {
+  const tools: AnthropicTool[] = req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema }));
+  // 工具目录的断点打在最后一枚：缓存前缀是 tools → system → messages 的顺序。
+  if (opts.cache && tools.length) tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: EPHEMERAL };
+  const messages = toAnthropicMessages(req.messages);
+  if (opts.cache) markAnthropicCacheBreakpoint(messages);
+  return {
+    model: opts.model,
+    max_tokens: opts.maxTokens,
+    temperature: opts.temperature,
+    ...(opts.thinking ? { thinking: { type: 'enabled', budget_tokens: opts.thinking } } : {}),
+    system: opts.cache && req.system ? [{ type: 'text', text: req.system, cache_control: EPHEMERAL }] : req.system,
+    messages,
+    ...(tools.length ? { tools } : {}),
+    stream: true,
+  };
+}
+
 export class AnthropicProvider implements LlmProvider {
   id = 'anthropic';
   label = 'Anthropic';
+  /** 断点被服务商拒绝后置位：本实例后续请求不再下发，避免每条消息都先撞一次 400。 */
+  private cacheBroken = false;
   constructor(private cfg: AnthropicConfig) {}
 
   async *stream(req: ProviderRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
@@ -75,40 +163,51 @@ export class AnthropicProvider implements LlmProvider {
     // 兜底值 = 设置页写着的那个默认档位，不再另有一个界面上看不见的 4096。
     const requested = req.maxTokens ?? this.cfg.maxTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
     const stallMs = resolveStallMs(this.cfg.stallMs);
+    const cacheCapable = resolveAnthropicCacheMode(this.cfg.baseUrl, this.cfg.promptCache) === 'anthropic' && !this.cacheBroken;
     // 只看响应头阶段的静默；拿到头之后交给 readSse 逐块判定
-    const requestWatch = watchRequestStall(signal, stallMs);
+    let requestWatch = watchRequestStall(signal, stallMs);
     try {
-      const res = await fetch(joinUrl(this.cfg.baseUrl, '/v1/messages'), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': this.cfg.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: this.cfg.model,
-          // 开启 thinking 时 max_tokens 必须大于 budget_tokens，且不接受 temperature 调整。
-          max_tokens: thinking ? Math.max(requested, thinking + 1024) : requested,
-          temperature: thinking ? 1 : (req.temperature ?? 0.2),
-          ...(thinking ? { thinking: { type: 'enabled', budget_tokens: thinking } } : {}),
-          system: req.system,
-          messages: toAnthropicMessages(req.messages),
-          ...(req.tools.length ? { tools: req.tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) } : {}),
-          stream: true,
-        }),
-        signal: requestWatch.signal,
-      }).catch((err) => {
-        // 停摆阈值是被 abort(reason) 触发的，err 可能只是 AbortError，真因在 signal.reason 上
-        const reason = requestWatch.signal?.reason;
-        if (reason instanceof ProviderError) throw reason;
-        if (err?.name === 'AbortError') throw err;
-        throw new ProviderError(`无法连接模型接口：${err.message}`, { code: 'PROVIDER_NETWORK', retryable: true });
-      });
-      requestWatch.clear();
-      if (!res.ok) {
-        const body = res.body ? await readResponseText(res.body, { signal: requestWatch.signal, stallMs }) : '';
-        throw mapHttpError(res.status, body, res.headers.get('retry-after'));
+      let res!: Response;
+      for (let attempt = 0; ; attempt++) {
+        const withCache = cacheCapable && attempt === 0;
+        const watch = requestWatch;
+        res = await fetch(joinUrl(this.cfg.baseUrl, '/v1/messages'), {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': this.cfg.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(buildAnthropicBody(req, {
+            model: this.cfg.model,
+            // 开启 thinking 时 max_tokens 必须大于 budget_tokens，且不接受 temperature 调整。
+            maxTokens: thinking ? Math.max(requested, thinking + 1024) : requested,
+            temperature: thinking ? 1 : (req.temperature ?? 0.2),
+            ...(thinking ? { thinking } : {}),
+            cache: withCache,
+          })),
+          signal: watch.signal,
+        }).catch((err) => {
+          // 停摆阈值是被 abort(reason) 触发的，err 可能只是 AbortError，真因在 signal.reason 上
+          const reason = watch.signal?.reason;
+          if (reason instanceof ProviderError) throw reason;
+          if (err?.name === 'AbortError') throw err;
+          throw new ProviderError(`无法连接模型接口：${err.message}`, { code: 'PROVIDER_NETWORK', retryable: true });
+        });
+        if (res.ok) break;
+        const body = res.body ? await readResponseText(res.body, { signal: watch.signal, stallMs }) : '';
+        const err = mapHttpError(res.status, body, res.headers.get('retry-after'));
+        // 断点被拒：关掉能力位，用同一条请求不带断点重发一次。400 不计费，重发不会双倍扣钱。
+        if (withCache && isCacheControlRejection(err)) {
+          this.cacheBroken = true;
+          watch.dispose();
+          if (signal?.aborted) throw err;
+          requestWatch = watchRequestStall(signal, stallMs);
+          continue;
+        }
+        throw err;
       }
+      requestWatch.clear();
       if (!res.body) throw providerStreamError('模型接口未返回流式响应');
 
       let inputTokens = 0;

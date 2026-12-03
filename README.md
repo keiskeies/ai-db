@@ -99,6 +99,7 @@ AiDB puts the Agent on the main path of the task, not in a sidebar. Here, the Ag
 
 - **56 Agent tools**: queries, schema changes, data writes, charts, health audits, comparison, migration, data flows, Skills, and MCP.
 - **6 command workflows**: `/report`, `/compare`, `/diff`, `/recon`, `/fix`, `/ask`, plus `/init` for a database handoff document.
+- **Your own commands**: save a recurring question and deliverable as `/name` in Settings, with a tool-group whitelist and a stricter permission ceiling; export and import them as JSON so a team shares one playbook.
 - **41 database engines**: relational, document, key-value, graph, vector, search, wide-column, and time-series.
 - **14 toolbox modules**: reports, data flow, search, query builder, schema sync, data comparison, transfer, generation, monitoring, automation, users, dictionary, advanced objects, and Agent context.
 - **7 chart types**: bar, stacked bar, line, pie, scatter, heatmap, and radar; line charts support forecast intervals and dual axes.
@@ -257,6 +258,9 @@ Model configuration is **provider-centric**, not model-centric:
 - The Bridge binds to `127.0.0.1` by default (LAN access can be enabled in Settings); mobile pairing issues revocable device tokens.
 - Static SQL risk classification, automatic LIMIT, multi-statement statements disabled by default, and read-only enforcement.
 - Automatic backup before destructive operations (configurable); every operation and approval is written to the audit log.
+- Every write asks with a preview attached: a schema diff for DDL, and for UPDATE/DELETE the affected row count plus sample rows read under the same predicate. If the predicate cannot be isolated, the card states that and shows a whole-table upper bound instead of an invented number; large tables skip sampling rather than scanning.
+- Skill scripts inherit only the variables they declare (`permissions.env`), plus what is needed to run — model API keys and connection secrets in the host environment never reach the child process; a declared-but-missing variable is reported as a warning instead of arriving empty.
+- Read-only tool calls can run in parallel across connections when enabled in Settings; the same connection stays serial, and anything that writes, needs approval, or runs inside an open transaction falls back to the serial path.
 - The Agent and manual operations share the same executor and policy layer; there is no bypass.
 - Skills run in a declarative permission sandbox; external MCP processes require explicit configuration; the built-in filesystem / Git / Web servers enforce directory allowlists, domain restrictions, and size limits.
 
@@ -277,6 +281,8 @@ A command is not a menu — it is a task contract that defines the risk ceiling,
 | `/init` | Scans the current database and generates an `AI_DB.md` handoff document | Engines and scale, business map, core table handbook, join paths, metric definitions, performance pitfalls, and a full inventory |
 
 ![Agent forecast with method, fit quality, and interval](docs/screenshots/showcase/13-agent-forecast.png)
+
+**Your own commands.** The same contract applies to commands defined in Settings → Agent: a name, an instruction written as a spec for the assistant, an optional default task for a bare `/name`, and two narrowing knobs — which tool groups may be used this turn, and a permission ceiling of `ask` or `read-only`. A user command can only tighten what the session already allows, never widen it, and it cannot take a built-in name. Machine-driven entries (paired devices, notification bots, scheduled benchmarks) do not resolve user templates at all: the template text is written by the local user, so an incoming message must not be able to schedule it. Definitions export and import as JSON for a team; an import validates every entry and skips invalid ones with a stated reason instead of rejecting the whole file.
 
 Reports and artifacts are persisted:
 

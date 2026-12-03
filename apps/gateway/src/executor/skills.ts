@@ -32,9 +32,11 @@ export const skillRunTool = defineTool('skill_run', async (call, ctx, s) => {
   const started = s.started;
   const runId = s.skillRunId(ctx, String(a.skill ?? ''), a.runId);
   const result = await s.skillRunner.run(runId, String(a.entrypoint ?? ''), Array.isArray(a.args) ? a.args.map(String) : [], ctx.signal);
+  // 隐患要出现在摘要里：结果正文可能被预算截断，而「换台机器就跑不出来的空变量」正是模型该转告用户的
+  const warnings = result.warnings?.length ? `；提醒：${result.warnings.join('；')}` : '';
   return {
     ok: result.status === 'succeeded',
-    summary: result.status === 'succeeded' ? `Skill ${result.skill} 运行完成` : result.error ?? `Skill 状态 ${result.status}`,
+    summary: (result.status === 'succeeded' ? `Skill ${result.skill} 运行完成` : result.error ?? `Skill 状态 ${result.status}`) + warnings,
     data: result,
     ...(result.status === 'succeeded' ? {} : { error: { code: result.status === 'timed_out' ? 'SKILL_TIMEOUT' : 'SKILL_RUN_FAILED', message: result.error ?? 'Skill 运行失败' } }),
     meta: { durationMs: result.durationMs ?? 0 },

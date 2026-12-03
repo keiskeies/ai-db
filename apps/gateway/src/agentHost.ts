@@ -25,6 +25,10 @@ import {
   handoffSkeletonPrompt,
   isBudgetStopReason,
   providerTools,
+  scopeAgentTools,
+  toolScopeNote,
+  narrowPermissionMode,
+  AGENT_TOOL_GROUP_IDS,
   redactToolSecrets,
   maxOutputTokensOf,
   modelResultCharBudget,
@@ -61,12 +65,14 @@ import {
   type ClarificationAnswer,
   type CompactionCut,
   type DatabaseSchema,
+  type DroppedTool,
   type Engine,
   type Memory,
   type MemoryCandidate,
   type PermissionMode,
   type ProviderImage,
   type ProviderMessage,
+  type ProviderTool,
   type QuestionSuggestion,
   type Risk,
   type ToolCall,
@@ -85,6 +91,7 @@ import { currentCorrelationId, logGateway, type AlertSender, type GatewayLogger,
 import type { SkillStore } from './skills';
 import { readAttachment } from './attachments';
 import { allTableScanNeedsScope, disabledTableTarget, disabledToolError, filterDisabledObjects, metadataBlockedError, scopeRequiredError, systemCatalogQuery } from './agentContextGuard';
+import { buildApprovalPreview } from './approvalPreview';
 import {
   briefPathFromRegistry,
   briefPromptBlock,
@@ -96,7 +103,7 @@ import {
   writeDatabaseBrief,
   type LoadedBrief,
 } from './features/databaseBrief';
-import { parseCommandIntent } from './commandIntents';
+import { resolveTurnCommand } from './commandIntents';
 import { caliberGlossaryCandidate, detectTurnClarification } from './features/clarifyDetect';
 
 /**
@@ -211,6 +218,8 @@ export interface TurnInput {
   idempotencyKey?: string;
   /** 机器人等远程入口不得触达本机 MCP（文件系统 / Git / 网页抓取）。 */
   disableMcp?: boolean;
+  /** 机器人 / 外部 WS / bench 等非交互入口：不接受本机自定义命令模板（docs/33 G6）。 */
+  remote?: boolean;
 }
 
 /** 已鉴权请求的 Agent 能力上下文；device 必须同时携带持久化 ACL 中的 deviceId。 */
@@ -802,12 +811,14 @@ export function visibleAgentTools(
   allowMcp: boolean,
   restrictedDevice = false,
 ) {
-  return providerTools().filter(
+  const base = providerTools().filter(
     (tool) =>
       (settings.features.skills || !tool.name.startsWith('skill_')) &&
       ((settings.features.mcp && allowMcp) || !tool.name.startsWith('mcp_')) &&
       (!restrictedDevice || DEVICE_AGENT_TOOLS.has(tool.name)),
   );
+  // 引擎/权限作用域不在这里叠：调用方还要拿到「被裁掉了什么」写进 system，所以留在回合侧组合。
+  return base;
 }
 
 export class AgentHost {
@@ -1360,6 +1371,38 @@ export class AgentHost {
     };
   }
 
+  /**
+   * 审批预演（docs/33 G4）：把调用解析到「哪个连接的哪张表」，再交给取数层算 diff 与行数。
+   *
+   * 两条硬约束：
+   * - 只读连接不问预演（写操作在此之前已经被 deny）；
+   * - 跨连接调用不能拿本回合的 schema 当目标连接的快照——结构不同源，diff 会指鹿为马，
+   *   此时传空快照，core 那边会退回「只列出计划变更」的说明。
+   */
+  private async previewForApproval(
+    call: ToolCall,
+    conn: { id?: string; engine?: string; readonly?: boolean; database?: string } | undefined,
+    schemas: DatabaseSchema[],
+    settings: AppSettings,
+  ): Promise<import('@aidb/core').ApprovalPreview | undefined> {
+    if (settings.agent.approvalPreview === false) return undefined;
+    if (conn?.readonly) return undefined;
+    const explicitId = typeof call.args.connectionId === 'string' ? call.args.connectionId.trim() : '';
+    const target = explicitId && explicitId !== conn?.id ? this.opts.store.getConnection(explicitId) : conn;
+    if (!target?.engine) return undefined;
+    const connectionId = target.id ?? conn?.id;
+    if (!connectionId) return undefined;
+    const database = typeof call.args.database === 'string' && call.args.database ? call.args.database : target.database;
+    return buildApprovalPreview({
+      call,
+      engine: target.engine as import('@aidb/core').Engine,
+      connectionId,
+      database,
+      schemas: !explicitId || explicitId === conn?.id ? schemas : [],
+      manager: this.opts.manager,
+    });
+  }
+
   private async loadImages(ids?: string[]): Promise<AttachedImage[]> {
     const out: AttachedImage[] = [];
     for (const id of (ids ?? []).slice(0, MAX_IMAGES_PER_TURN)) {
@@ -1452,12 +1495,26 @@ export class AgentHost {
     const rawText = input.text?.trim();
     if (!rawText) throw new DbError('消息不能为空', { code: 'EMPTY_MESSAGE', status: 400 });
     // 斜杠命令是目的信号：裸命令也有默认任务，不让用户补表单参数。
-    const parsedCommand = parseCommandIntent(rawText);
+    const settings = this.opts.store.getSettings();
+    /**
+     * 自定义命令（docs/33 G6）：设备回合与机器人/外部 WS/bench 等非交互入口不认用户模板——
+     * 模板正文由本机用户写，不受管理员的设备授权约束，让外部消息触发它等于绕过白名单。
+     */
+    const parsedCommand = resolveTurnCommand(rawText, {
+      device: access.scope === 'device',
+      remote: input.remote === true,
+      commands: settings.commands ?? [],
+    });
+    const commandPolicy = parsedCommand?.policy;
     const intent = parsedCommand?.intent;
     const text = parsedCommand?.task ?? rawText;
     const session = this.opts.store.getSession(sessionId);
     if (!session) throw new DbError('会话不存在', { code: 'SESSION_NOT_FOUND', status: 404 });
-    const mode = MODES.includes(input.mode as PermissionMode) ? (input.mode as PermissionMode) : session.permissionMode;
+    // 命令只能把权限压得更严（readonly > ask > auto > full 的严度序），放宽一律忽略。
+    const mode = narrowPermissionMode(
+      MODES.includes(input.mode as PermissionMode) ? (input.mode as PermissionMode) : session.permissionMode,
+      commandPolicy?.mode,
+    );
     const connectionId = input.connectionId ?? session.connectionId;
     this.assertPermissionMode(mode, access);
     this.assertConnectionAccess(access, connectionId);
@@ -1476,7 +1533,7 @@ export class AgentHost {
       await this.runInit(sessionId, input, rawText, initMatch[1]?.trim(), emit, turn);
       return;
     }
-    const settings = this.opts.store.getSettings();
+    // settings 已在命令解析处取过一次（同一回合内保持同一份快照，避免解析与执行看到不同配置）
     const profile = getModelProfile(settings.agent);
     if (input.images?.length && !supportsInput(profile, 'image')) {
       throw new DbError('当前模型没有开启图片输入，请在 设置 → 模型能力 里勾选「图片」。', { code: 'MODEL_NO_VISION', status: 400 });
@@ -1488,7 +1545,12 @@ export class AgentHost {
     const provider = createProvider(settings.agent);
     // 语义命令通常要「看结构 → 多次查数 → 出图」，给足步数；普通提问保持用户设置。
     // 0 表示不限步数；绝对时间预算由持久化 claim 的 deadline_at 单独约束。
-    const maxSteps = intent ? Math.min(40, Math.max(16, (settings.agent.maxSteps || 12) * 2)) : settings.agent.maxSteps;
+    // 0 表示不限步数（见 runtime）；意图回合有更高的上限，因为一次报告/对比天然要更多轮查数。
+    // `reportMaxSteps` 是实验旋钮（docs/33 G7）：填了就用它，未填沿用派生公式。
+    const intentSteps = settings.agent.reportMaxSteps && settings.agent.reportMaxSteps > 0
+      ? Math.max(1, Math.floor(settings.agent.reportMaxSteps))
+      : Math.min(40, Math.max(16, (settings.agent.maxSteps || 12) * 2));
+    const maxSteps = intent ? intentSteps : settings.agent.maxSteps;
     const startedAt = Date.now();
 
     const store = this.opts.store;
@@ -1699,7 +1761,43 @@ export class AgentHost {
     const restrictedDevice = access.scope === 'device';
     // device 的 disableMcp:false 不能重新打开宿主命令；自定义 MCP 仅 admin 可执行。
     const allowMcp = !restrictedDevice && input.disableMcp !== true;
-    const allowedTools = visibleAgentTools(settings, allowMcp, restrictedDevice);
+    /**
+     * 工具目录作用域（docs/33 G2）。
+     *
+     * 两条裁剪线都只去「这次确实用不上」的：引擎能力位不支持的方言入口（给 MongoDB
+     * 下发 run_cypher 只会白占 token 并诱导无效尝试），以及只读姿态下必然被策略 deny 的写工具。
+     * 作用域取**并集**——本机配了 MySQL + ES 时两个方言入口都保留，因为工具都带 connectionId，
+     * 跨连接查询是合法用法。device 回合不按引擎裁剪（白名单本就只有十来个工具）。
+     *
+     * 每步重算而不是开局定死：回合里 `create_connection` 新建了一种引擎的连接之后，
+     * 对应的方言入口必须马上可见，否则模型只能在剩下的步数里反复回答「不支持」。
+     */
+    let toolScopeCache: { key: string; tools: ProviderTool[]; dropped: DroppedTool[] } | undefined;
+    const resolveToolScope = () => {
+      // 作用域只该看到「这个回合计得上哪些连接」：设备回合看授权列表，管理端看本机全部——
+      // 之前设备回合直接不裁，等于配对到 MySQL 的手机也能拿到 6 个方言入口。
+      const engines = (restrictedDevice
+        ? access.connectionIds.map((id) => this.opts.store.getConnection(id)?.engine)
+        : this.opts.store.listConnections().map((item) => item.engine)
+      ).filter(Boolean) as Engine[];
+      const groups = commandPolicy?.toolGroups;
+      const key = `${[...new Set(engines)].sort().join(',')}|${mode}|${conn?.readonly ? 'ro' : 'rw'}|${groups?.join(',') ?? ''}`;
+      if (!toolScopeCache || toolScopeCache.key !== key) {
+        toolScopeCache = {
+          key,
+          ...scopeAgentTools(visibleAgentTools(settings, allowMcp, restrictedDevice), {
+            engines,
+            mode,
+            connectionReadonly: conn?.readonly,
+            ...(groups?.length ? { groups } : {}),
+          }),
+        };
+      }
+      return toolScopeCache;
+    };
+    const allowedTools = resolveToolScope().tools;
+    /** 本回合是否开着 agent 事务；开事务即禁用只读并发。 */
+    let turnTxOpen = false;
     // 管理员此前授予的会话/全局工具允许项不能继承给受限设备。
     const sessionAllowed = restrictedDevice
       ? new Set<string>()
@@ -1770,6 +1868,9 @@ export class AgentHost {
       if (sessionForAudit.summary) extra.push(`## Earlier session summary\n${sessionForAudit.summary}`);
       if (schemaError) extra.push(`## Schema loading warning\n${schemaError}`);
       if (settings.features.mcp && allowMcp) extra.push(mcpPromptBlock(this.opts.store));
+      // 被裁掉的工具要写明原因：模型不知道某个入口这次不可用，就会凭空写它的名字撞错误。
+      const scopeNote = toolScopeNote(resolveToolScope().dropped);
+      if (scopeNote) extra.push(scopeNote);
       // 能力目录是常量开销（12 条约 1.4k token），本地推理器用不到，跳过。
       if (!restrictedDevice && settings.agent.provider !== 'local') extra.push(capabilityPromptBlock());
       if (settings.agent.provider === 'local') {
@@ -1785,7 +1886,7 @@ export class AgentHost {
      * 多长，都是运行期才知道的。宽库上固定 8000 会被吃穿，历史预算于是被高估——
      * 压缩自认达标，请求仍被服务商以 context 超限拒掉。
      */
-    const promptCost = () => promptTokensOf(composeSystem({ mode, userText: text, caliberNotes: turnCalibers }), allowedTools);
+    const promptCost = () => promptTokensOf(composeSystem({ mode, userText: text, caliberNotes: turnCalibers }), resolveToolScope().tools);
     /**
      * 本回合的两条压缩线（触发 / 目标），与 historyTokenBudget 同源：阈值百分比、窗口、
      * 输出上限、实测提示词占用四者共用一套算术（contextLinesOf）。以前这里各算各的，
@@ -1890,8 +1991,13 @@ export class AgentHost {
       generateId: () => randomUUID(),
       buildSystem: (run: AgentRunInput) => composeSystem(systemView(run)),
       tools: allowedTools,
-      getTool: (name) => allowedTools.some((tool) => tool.name === name) ? getTool(name) : undefined,
+      // 每步按当前连接与姿态重取目录；runtime 同时用它校验调用，被裁掉的工具不会「看不见但仍能跑」。
+      toolsOf: () => resolveToolScope().tools,
+      // 只读并发（docs/33 G3）：默认关闭；设备回合与开着事务的回合永远退回串行。
+      parallelReads: () => settings.agent.parallelReads === true && !restrictedDevice && !turnTxOpen,
+      getTool: (name) => resolveToolScope().tools.some((tool) => tool.name === name) ? getTool(name) : undefined,
       estimateImpact: (call, risk, input) => this.estimateImpact(call, risk, input, conn),
+      previewApproval: (call) => this.previewForApproval(call, conn, schemas ?? [], settings),
       executeTool: (call, signal) => {
         if (restrictedDevice) {
           if (!DEVICE_AGENT_TOOLS.has(call.name)) {
@@ -1968,7 +2074,15 @@ export class AgentHost {
         }
         return this.opts.executor
           .execute(call, { sessionId, connectionId: conn?.id, database: conn?.database, disabledTables: disabled, signal })
-          .then((result) => filterDisabledObjects(call, result, disabled));
+          .then((result) => {
+            /**
+             * 事务状态决定本回合还能不能并发（docs/33 G3）：驱动的事务固定在池内一条连接上，
+             * 开了事务之后再并发，第二条查询就跑到事务外面去了——静默改变隔离性。
+             */
+            if (result.ok && call.name === 'begin_transaction') turnTxOpen = true;
+            else if (result.ok && (call.name === 'commit_transaction' || call.name === 'rollback_transaction')) turnTxOpen = false;
+            return filterDisabledObjects(call, result, disabled);
+          });
       },
       requestApproval: (payload) => this.waitApproval(payload, sessionId, turn),
       // 口径澄清（docs/28 C2）：判定要查库（状态列取值），所以数据由宿主凑齐、
@@ -2012,6 +2126,8 @@ export class AgentHost {
       status = result.status;
       turn.outcome = turn.deadlineExpired ? 'failed' : result.status === 'done' ? 'succeeded' : result.status === 'aborted' ? 'aborted' : 'failed';
       usage = result.usage;
+      // 只读并发的收益要能被量出来（docs/33 G3）：没有计数，「并行到底有没有用」只能靠感觉。
+      if (result.parallelCalls) this.opts.metrics?.inc('aidb_agent_parallel_tool_calls_total', {}, result.parallelCalls);
       if (!this.isCurrentTurn(sessionId, turn)) return;
       // 被中止（用户停止或断线触发 abort）的回合不再写「完成」终态：
       // abort 已经置过 status='aborted' 并清了审批，runtime 的收尾若照常写

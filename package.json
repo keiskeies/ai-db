@@ -39,7 +39,7 @@
     "sbom": "node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && cyclonedx-npm --package-lock-only --output-reproducible --spec-version 1.6 --output-file dist/sbom.cdx.json --validate",
     "i18n:extract": "node scripts/i18n/extract.mjs",
     "i18n:translate": "node scripts/i18n/translate.mjs --all",
-    "verify:i18n": "node scripts/i18n/extract.mjs && node scripts/i18n/scan-unwrapped.mjs --strict",
+    "verify:i18n": "node scripts/i18n/extract.mjs && node scripts/i18n/scan-unwrapped.mjs --strict && node scripts/i18n/fill-missing.mjs --check",
     "sync:package-managers": "node scripts/sync-package-managers.mjs",
     "test:package-managers": "node --test scripts/sync-package-managers.test.mjs"
   },

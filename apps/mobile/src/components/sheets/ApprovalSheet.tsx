@@ -41,6 +41,20 @@ export function ApprovalSheet({ approval, resolveApproval, insets }: { approval:
               {approval.risk === 'destructive' ? (
                 <Text style={[styles.hint, { color: colors.danger, marginBottom: 8 }]}>破坏性操作：可能永久删除数据，Agent 会按设置先尝试备份。</Text>
               ) : null}
+              {/* G4 预演：手机屏幕放不下 diff，如实给行数/上限与一句说明，细节留在桌面端看 */}
+              {isBudget || !approval.preview ? null : (
+                <Text style={styles.hint} testID="mobile-approval-preview">
+                  {approval.preview.kind === 'ddl'
+                    ? translate('预演：结构变更')
+                    : approval.preview.rows?.affected !== undefined
+                      ? translate('预演：影响约 {0} 行', [approval.preview.rows.affected.toLocaleString()])
+                      : approval.preview.rows?.upperBound !== undefined
+                        ? translate('预演：上限约 {0} 行', [approval.preview.rows.upperBound.toLocaleString()])
+                        : translate('预演：已生成')}
+                  {approval.preview.diff?.length ? translate(' · {0} 处变化', [approval.preview.diff.filter((line) => !line.startsWith('  ')).length]) : ''}
+                  {approval.preview.notes?.length ? ` · ${approval.preview.notes.map((note) => translate(note)).join(' · ')}` : ''}
+                </Text>
+              )}
               {isBudget ? (
                 <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
                   <Pressable style={[styles.secondaryButton, { flex: 1 }]} onPress={() => void resolveApproval('deny', 'once')}>

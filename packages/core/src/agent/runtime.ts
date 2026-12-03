@@ -1,4 +1,4 @@
-import type { AgentPlanItem, Risk } from '../types';
+import type { AgentPlanItem, Engine, Risk } from '../types';
 import { BUDGET_STOP_SUFFIX, budgetExceeded, budgetMessage } from './cost';
 import { caliberFromAnswer, caliberInstruction } from './clarify';
 import type { CaliberNote, Clarification, ClarificationAnswer } from './clarify';
@@ -10,6 +10,7 @@ import { HANDOFF_NOTE_PREFIX } from './handoff';
 import { estimateMessageTokens, estimateMessagesTokens } from './prompt';
 import { promptTokensOf } from './tokens';
 import { getTool, providerTools } from './tools';
+import { toolParallelSafe } from './toolScope';
 import { rescueXmlToolCalls } from './xmlTools';
 import { PROVIDER_STALL_CODE } from './providers/common';
 import type {
@@ -44,6 +45,8 @@ export interface AgentRunResult {
   /** 本回合模型调用总耗时，用于计算真实的 tok/s。 */
   modelDurationMs: number;
   toolCalls: number;
+  /** 本回合走并发通道执行的只读调用数（docs/33 G3）；0 表示全程串行。 */
+  parallelCalls?: number;
   plan: AgentPlanItem[];
   /**
    * 回合结束的原因。status 为 'done' 时尤其要看它：空响应不代表模型把事做完了；
@@ -90,6 +93,11 @@ const MAX_LLM_RETRIES = 2;
 const LLM_RETRY_BACKOFF_MS = [1000, 3000];
 /** Retry-After 可能给出小时级数值；尊重它但封顶，不能让一次限流把整个回合挂住。 */
 const MAX_RETRY_AFTER_MS = 30_000;
+/**
+ * 单步并发上限（docs/33 G3）。4 条并发已经够把「多连接各查一次」压成一次往返的耗时，
+ * 再高只是把用户的连接池当枪使，并且让审批与工具卡片的时间线更难读。
+ */
+const MAX_PARALLEL_TOOLS = 4;
 const NON_REPAIRABLE = new Set([
   'PERMISSION_DENIED',
   'APPROVAL_DENIED',
@@ -313,6 +321,8 @@ export class AgentRuntime {
     /** 本回合模型调用的总耗时；tok/s 要用它而不是墙钟时间，否则工具执行会被算进生成速度。 */
     let modelDurationMs = 0;
     let toolCount = 0;
+    /** 本回合走并发通道执行的只读调用数（docs/33 G3 的收益口径）。 */
+    let parallelCalls = 0;
     let sqlRepairs = 0;
     /**
      * 本回合是否读到过疑似提示注入的内容（docs/28 C5）。
@@ -501,7 +511,7 @@ export class AgentRuntime {
       if (status === 'done') {
         deps.emit({ type: 'done', turnId, durationMs: now() - started, summary: finalText.slice(0, 280), stop });
       }
-      return { text: finalText.trim(), status, stop, usage: usageSummary(), steps, modelCalls, contextTokens, modelDurationMs, toolCalls: toolCount, plan, error, compaction: compactionAccount() };
+      return { text: finalText.trim(), status, stop, usage: usageSummary(), steps, modelCalls, contextTokens, modelDurationMs, toolCalls: toolCount, parallelCalls, plan, error, compaction: compactionAccount() };
     };
 
     /**
@@ -532,7 +542,7 @@ export class AgentRuntime {
         modelCalls,
         contextTokens,
         modelDurationMs,
-        toolCalls: toolCount,
+        toolCalls: toolCount, parallelCalls,
         plan,
         abortCause: cause,
         // 「用户中止」这类事由界面本来就自己会说，不落库；只有预算这种带数字、
@@ -589,6 +599,193 @@ export class AgentRuntime {
      * 两者都是「资源真的不够了」才说话，不是「时间到了」。
      */
 
+    /**
+     * 工具目录每步重取（docs/33 G2）。
+     *
+     * 回合里新建连接、或从只读切到询问，都会改变「这台引擎支持什么」。开局定死
+     * 等于把刚出现的方言入口藏到回合结束，模型只能回答「不支持」；而能力位裁剪
+     * 的结果本来就以连接列表为准，重算一次只是读内存里的连接配置。
+     */
+    const toolsFor: (run: AgentRunInput) => NonNullable<typeof deps.tools> =
+      deps.toolsOf ?? (() => deps.tools ?? providerTools());
+
+    /**
+     * 只读并发（docs/33 G3）与串行路径共用的几条车道。
+     *
+     * 两条路径必须共用它们，否则同一批调用会在提示词里长得不一样：
+     * 方言判定决定风险分类，权限裁决决定要不要问人，结果序列化决定模型看到什么。
+     */
+
+    /** 本步这条调用连到哪个连接：并发按连接分组，同一连接上永远串行。 */
+    const connectionKeyOf = (call: ToolCall): string =>
+      (typeof call.args.connectionId === 'string' && call.args.connectionId.trim()) || input.context.connection?.id || 'default';
+
+    /**
+     * 只有目标就是会话连接时才能复用其方言。跨连接/无会话连接时传 undefined，
+     * 让分类器按保守方言拆句并取最高风险，避免用 PG 的注释规则审批一段实际发往
+     * MySQL 的 SQL。explain_sql 在这种作用域不明时拒绝。
+     */
+    const engineOf = (call: ToolCall) => {
+      const explicitConnectionId = typeof call.args.connectionId === 'string' ? call.args.connectionId.trim() : '';
+      const activeConnection = input.context.connection;
+      return activeConnection && (!explicitConnectionId || explicitConnectionId === activeConnection.id)
+        ? activeConnection.engine
+        : undefined;
+    };
+
+    const permissionScopeOf = (engine: Engine | undefined) => ({
+      mode: input.mode,
+      connectionReadonly: input.connectionReadonly,
+      environment: input.environment,
+      engine,
+      ...signatureScope,
+      sessionAllowed: input.sessionAllowed,
+      alwaysAllowed: input.alwaysAllowed,
+      policy: input.environmentPolicy,
+    });
+
+    /** 计划提醒只写一份文案，两条执行路径共用。 */
+    const planReminderText = '\n\n[plan reminder] The visible task plan is stale. Call update_plan now with the same items: mark finished steps done, mark the current step doing, then continue. Do not replace the plan with a shorter one.';
+
+    /**
+     * 标注来源 → 扫高危话术 → 发结果事件，返回处理后的结果。
+     *
+     * 不可信输入（docs/28 C5）：trust 说明「这段文本是外部世界写的」，
+     * injection 说明「它读起来像指令」。命中后（1）界面警告并落审计，
+     * （2）本回合后续写操作拉回人工审批。并发路径每条结果同样要过这里——
+     * 并发只改执行顺序，不改安全判定。
+     */
+    const deliverResult = (call: ToolCall, res: ToolResult): ToolResult => {
+      const trust = toolTrust(call.name);
+      let out = trust === 'untrusted' ? { ...res, meta: { ...res.meta, trust } } : res;
+      const injection = scanToolResultForInjection(out);
+      if (injection.suspicious) {
+        injectionSuspect = true;
+        out = { ...out, meta: { ...out.meta, injection: { labels: injection.matches.map((match) => match.label) } } };
+      }
+      deps.emit({ type: 'tool_result', callId: call.id, tool: call.name, result: out });
+      return out;
+    };
+
+    /**
+     * 工具结果 → 模型正文：单条预算、取回指针、SQL 修复提示、过期计划提醒都在这里。
+     *
+     * 副作用是刻意的：`sqlRepairs` 与 `toolsSincePlan` 按调用顺序推进，所以并发路径
+     * 也要在**回填阶段**按原顺序逐条调用它，而不是在执行线程里各算各的。
+     */
+    const modelContentFor = (call: ToolCall, res: ToolResult, planFresh: boolean): string => {
+      // repair / plan 提醒是往尾部追加的短句，这里先留出一点余量，
+      // 免得拼完恰好越过预算。
+      const budget = Math.max(1024, resultBudget() - 512);
+      // resultRef 让被截断的结果能按 id 取回；指针文案由宿主判定（结果是否落库、
+      // fetch_result 是否真下发），没落库的拦截类结果只能退回「带 LIMIT 重查」。
+      // fetch_result 自己的结果**不给指针**：它按 id 取回的就是这条 run，指针会让模型
+      // 再取一次同样的半截内容——取回套取回的死循环。截了就直说，让它带 LIMIT 重查源表。
+      const pointer = call.name === FETCH_RESULT_TOOL ? undefined : deps.resultPointer?.(call.id);
+      let modelContent = serializeForModel(res, { resultRef: call.id }, budget, pointer);
+      if (call.name === 'run_sql' && !res.ok && typeof call.args.sql === 'string' && !NON_REPAIRABLE.has(res.error?.code ?? '')) {
+        sqlRepairs += 1;
+        modelContent = serializeForModel(res, {
+          resultRef: call.id,
+          repair: buildRepairHint(String(call.args.sql), res, input.context.databases, sqlRepairs),
+        }, budget, pointer);
+      }
+      toolsSincePlan += 1;
+      // 模型常常只在开头建一次计划就忘了更新：连续两个工具后仍停在旧状态时，
+      // 在工具结果尾部追加一次提醒，让计划卡真的能走到 5/5。
+      if (!planFresh && plan.length && toolsSincePlan >= 2 && plan.some((item) => item.status !== 'done')) {
+        modelContent += planReminderText;
+        toolsSincePlan = 0;
+      }
+      return modelContent;
+    };
+
+    type ParallelEntry = { call: ToolCall; risk: Risk; key: string; res: ToolResult | undefined };
+
+    /**
+     * 本步能不能并发。判据全部来自既有裁决，不另起一套：
+     * - 工具必须在本步下发目录里（被裁掉的工具连读也不该跑）；
+     * - 解析后的风险必须是 read（dynamic 工具按真实语句判，UPDATE 的 run_sql 直接出局）；
+     * - 权限裁决必须是 allow（要问人的那步整步退回串行，审批顺序才可解释）；
+     * - `update_plan` 是回合状态写入，按顺序处理才有意义。
+     * 任何一条不满足 → 返回 undefined，本步走串行路径。
+     */
+    const planParallelStep = (stepCalls: ToolCall[], stepTools: { name: string }[]): ParallelEntry[] | undefined => {
+      if (stepCalls.length < 2) return undefined;
+      const enabled = typeof deps.parallelReads === 'function' ? deps.parallelReads(input) : deps.parallelReads;
+      if (!enabled) return undefined;
+      const entries: ParallelEntry[] = [];
+      for (const call of stepCalls) {
+        if (call.name === 'update_plan') return undefined;
+        const tool = (deps.getTool ?? getTool)(call.name);
+        if (!tool) return undefined;
+        if (deps.toolsOf && !stepTools.some((item) => item.name === call.name)) return undefined;
+        if (!toolParallelSafe(tool)) return undefined;
+        const engine = engineOf(call);
+        if (resolveRisk(call, tool, engine) !== 'read') return undefined;
+        if (evaluatePermission('read', permissionScopeOf(engine), call, injectionSuspect ? { injectionSuspect: true } : undefined) !== 'allow') return undefined;
+        entries.push({ call, risk: 'read', key: connectionKeyOf(call), res: undefined });
+      }
+      return entries;
+    };
+
+    /**
+     * 并发执行这批只读调用：同连接串行、跨连接并行，全局上限 4。
+     *
+     * 同连接必须串行的原因不是性能而是语义：MySQL 会话变量、临时表、`SET`、池内固定连接
+     * 上的事务都是按连接共享的，两条查询同时发就可能读到对方的会话状态。
+     * 返回 false 表示过程中被中止，调用方按中止出口收尾。
+     */
+    const runParallelStep = async (entries: ParallelEntry[]): Promise<boolean> => {
+      for (const entry of entries) {
+        toolCount += 1;
+        const described = describeCall(entry.call);
+        deps.emit({ type: 'tool_call', callId: entry.call.id, tool: entry.call.name, args: redactToolSecrets(entry.call.args) as Record<string, unknown>, risk: entry.risk, summary: described.summary });
+      }
+      let stopped = false;
+      let active = 0;
+      const waiters: Array<() => void> = [];
+      const acquire = async (): Promise<void> => {
+        if (active >= MAX_PARALLEL_TOOLS) await new Promise<void>((resolve) => waiters.push(resolve));
+        active += 1;
+      };
+      const release = (): void => {
+        active -= 1;
+        waiters.shift()?.();
+      };
+      const tail = new Map<string, Promise<void>>();
+      await Promise.all(entries.map((entry) => {
+        const prev = tail.get(entry.key) ?? Promise.resolve();
+        const task = prev.then(async () => {
+          if (input.signal?.aborted) { stopped = true; return; }
+          await acquire();
+          try {
+            if (input.signal?.aborted) { stopped = true; return; }
+            let res: ToolResult;
+            try {
+              res = await deps.executeTool(entry.call, input.signal ?? new AbortController().signal);
+            } catch (err: any) {
+              if (input.signal?.aborted || err?.name === 'AbortError') { stopped = true; return; }
+              res = toolFailed(err?.message ?? '工具执行失败');
+            }
+            if (input.signal?.aborted) { stopped = true; return; }
+            entry.res = deliverResult(entry.call, res);
+          } finally {
+            release();
+          }
+        });
+        tail.set(entry.key, task);
+        return task;
+      }));
+      if (stopped || input.signal?.aborted) return false;
+      // 回填严格按模型给出的顺序：provider 要求 tool 消息与本条 assistant 的 toolCalls 对齐。
+      for (const entry of entries) {
+        parallelCalls += 1;
+        messages.push({ role: 'tool', toolCallId: entry.call.id, name: entry.call.name, content: modelContentFor(entry.call, entry.res ?? toolFailed('并发执行未产出结果', 'TOOL_ABORTED'), false) });
+      }
+      return true;
+    };
+
     // 会话预算在开口之前就问：累计已超限时，本回合一次模型调用都还没花，此时问一句
     // 成本最低。「继续本回合」只放行这一次回合，下一回合还会再问，除非选「本会话不再询问」。
     if (budgetExceeded(deps.sessionTokensUsed ?? 0, deps.sessionTokenBudget)) {
@@ -612,7 +809,7 @@ export class AgentRuntime {
       const request = {
         system: deps.buildSystem(input),
         messages,
-        tools: deps.tools ?? providerTools(),
+        tools: toolsFor(input),
         temperature: deps.temperature,
         ...(deps.maxTokens ? { maxTokens: deps.maxTokens } : {}),
         ...(deps.reasoning ? { reasoning: deps.reasoning } : {}),
@@ -816,7 +1013,7 @@ export class AgentRuntime {
           modelCalls,
           contextTokens,
           modelDurationMs,
-          toolCalls: toolCount,
+          toolCalls: toolCount, parallelCalls,
           plan,
           error: providerError,
           compaction: compactionAccount(),
@@ -847,7 +1044,7 @@ export class AgentRuntime {
           modelCalls,
           contextTokens,
           modelDurationMs,
-          toolCalls: toolCount,
+          toolCalls: toolCount, parallelCalls,
           plan,
           error: { code: 'PROVIDER_INCOMPLETE', message },
         };
@@ -900,7 +1097,7 @@ export class AgentRuntime {
           modelCalls,
           contextTokens,
           modelDurationMs,
-          toolCalls: toolCount,
+          toolCalls: toolCount, parallelCalls,
           plan,
           error: { code: 'OUTPUT_TRUNCATED', message },
           compaction: compactionAccount(),
@@ -1020,6 +1217,16 @@ export class AgentRuntime {
       });
 
       let planUpdatedThisStep = false;
+      /**
+       * 只读并发通道（docs/33 G3）：整步都是「已下发 + 只读 + 并发安全 + 直接放行」时
+       * 并发跑，否则整步退回串行。并发只省等待时间，不改变任何一条调用的语义——
+       * 审批、写保护、注入扫描、结果预算走的还是同一条车道。
+       */
+      const parallelEntries = planParallelStep(calls, request.tools);
+      if (parallelEntries) {
+        if (!(await runParallelStep(parallelEntries))) return aborted();
+        continue;
+      }
       for (const call of calls) {
         if (input.signal?.aborted) return aborted();
         toolCount++;
@@ -1030,14 +1237,18 @@ export class AgentRuntime {
           messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: serializeForModel(res, undefined, resultBudget()) });
           continue;
         }
-        const explicitConnectionId = typeof call.args.connectionId === 'string' ? call.args.connectionId.trim() : '';
-        const activeConnection = input.context.connection;
-        // 只有目标就是会话连接时才能复用其方言。跨连接/无会话连接时传
-        // undefined，让分类器按保守方言拆句并取最高风险，避免用 PG 的注释
-        // 规则审批一段实际发往 MySQL 的 SQL。explain_sql 在这种作用域不明时拒绝。
-        const engine = activeConnection && (!explicitConnectionId || explicitConnectionId === activeConnection.id)
-          ? activeConnection.engine
-          : undefined;
+        /**
+         * 目录即权限（docs/33 G2）：宿主按步重取工具目录时，被裁掉的工具不能因为模型
+         * 凭空写出名字就执行。「看不见但能跑」等于把界面审计里不存在的一次写操作
+         * 塞进生产库；这里如实拒绝，并告诉模型不要重复尝试。
+         */
+        if (deps.toolsOf && !request.tools.some((t) => t.name === call.name)) {
+          const res = toolFailed(`工具 ${call.name} 不在本回合的工具目录里（当前连接引擎或权限模式不支持），不要重复调用。`, 'TOOL_NOT_AVAILABLE');
+          deps.emit({ type: 'tool_result', callId: call.id, tool: call.name, result: res });
+          messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: serializeForModel(res, undefined, resultBudget()) });
+          continue;
+        }
+        const engine = engineOf(call);
         const risk = resolveRisk(call, tool, engine);
         if (risk !== 'read') nonReadCalls.add(call.id);
         const described = describeCall(call);
@@ -1062,23 +1273,14 @@ export class AgentRuntime {
 
         const verdict = evaluatePermission(
           risk,
-          {
-            mode: input.mode,
-            connectionReadonly: input.connectionReadonly,
-            environment: input.environment,
-            engine,
-            ...signatureScope,
-            sessionAllowed: input.sessionAllowed,
-            alwaysAllowed: input.alwaysAllowed,
-            policy: input.environmentPolicy,
-          },
+          permissionScopeOf(engine),
           call,
           injectionSuspect ? { injectionSuspect: true } : undefined,
         );
         // 按环境策略收窄的动因（docs/28 C1 第 5 项）：exposed so the dialog can show
         // 「本次由 prod 策略要求确认」. 同步调用 applyEnvironmentPolicy 无需重复判断风险。
         const policyNarrowed = verdict === 'ask' && !injectionSuspect
-          ? applyEnvironmentPolicy(risk, { mode: input.mode, connectionReadonly: input.connectionReadonly, environment: input.environment, engine, ...signatureScope, policy: input.environmentPolicy }, call)
+          ? applyEnvironmentPolicy(risk, permissionScopeOf(engine), call)
           : { narrowed: false };
 
         if (verdict === 'deny') {
@@ -1094,6 +1296,14 @@ export class AgentRuntime {
           // 预估失败返回 undefined，审批单显示「无法预估」，绝不阻塞审批。
           const impact = deps.estimateImpact && !input.connectionReadonly
             ? await deps.estimateImpact(call, risk, input)
+            : undefined;
+          /**
+           * 写操作预演（docs/33 G4）：只在真要问人的那一刻算——此时一个写操作都还没执行，
+           * 而审批人马上要签字。读结构与采样行都由宿主带阈值和超时，算不出来就不带预演区，
+           * 绝不因为预演失败而卡住审批。
+           */
+          const preview = deps.previewApproval && risk !== 'read'
+            ? await deps.previewApproval(call, risk, input).catch(() => undefined)
             : undefined;
           const approvalReason = injectionSuspect
             ? '本回合读取到的内容疑似包含提示注入指令，写操作已取消免审并改为逐次确认。'
@@ -1130,7 +1340,7 @@ export class AgentRuntime {
             deps.emit({
               type: 'approval_required',
               approvalId,
-              call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}), ...(approvalReason ? { reason: approvalReason } : {}) },
+              call: { tool: call.name, args: redactToolSecrets(call.args) as Record<string, unknown>, risk, summary: described.summary, sql: described.sql, ...(impact ? { impact } : {}), ...(preview ? { preview } : {}), ...(approvalReason ? { reason: approvalReason } : {}) },
               expiresIn: 5 * 60 * 1000,
               ...(plan ? { plan } : {}),
               ...(fatigued ? { fatigued } : {}),
@@ -1144,6 +1354,7 @@ export class AgentRuntime {
                 summary: described.summary,
                 sql: described.sql,
                 ...(impact ? { impact } : {}),
+                ...(preview ? { preview } : {}),
                 ...(approvalReason ? { reason: approvalReason } : {}),
                 ...(plan ? { plan } : {}),
                 ...(fatigued ? { fatigued } : {}),
@@ -1178,42 +1389,7 @@ export class AgentRuntime {
           res = toolFailed(err?.message ?? '工具执行失败');
         }
         if (input.signal?.aborted) return aborted();
-        // 不可信输入（docs/28 C5）：先标来源，再扫高危话术。
-        // trust 说明「这段文本是外部世界写的」；injection 说明「它读起来像指令」。
-        // 命中后（1）界面警告并落审计，（2）本回合后续写操作拉回人工审批。
-        const trust = toolTrust(call.name);
-        if (trust === 'untrusted') res = { ...res, meta: { ...res.meta, trust } };
-        const injection = scanToolResultForInjection(res);
-        if (injection.suspicious) {
-          injectionSuspect = true;
-          const labels = injection.matches.map((match) => match.label);
-          res = { ...res, meta: { ...res.meta, injection: { labels } } };
-        }
-        deps.emit({ type: 'tool_result', callId: call.id, tool: call.name, result: res });
-        // repair / plan 提醒是往尾部追加的短句，这里先留出一点余量，
-        // 免得拼完恰好越过预算。
-        const budget = Math.max(1024, resultBudget() - 512);
-        // resultRef 让被截断的结果能按 id 取回；指针文案由宿主判定（结果是否落库、
-        // fetch_result 是否真下发），没落库的拦截类结果只能退回「带 LIMIT 重查」。
-        // fetch_result 自己的结果**不给指针**：它按 id 取回的就是这条 run，指针会让模型
-        // 再取一次同样的半截内容——取回套取回的死循环。截了就直说，让它带 LIMIT 重查源表。
-        const pointer = call.name === FETCH_RESULT_TOOL ? undefined : deps.resultPointer?.(call.id);
-        let modelContent = serializeForModel(res, { resultRef: call.id }, budget, pointer);
-        if (call.name === 'run_sql' && !res.ok && typeof call.args.sql === 'string' && !NON_REPAIRABLE.has(res.error?.code ?? '')) {
-          sqlRepairs += 1;
-          modelContent = serializeForModel(res, {
-            resultRef: call.id,
-            repair: buildRepairHint(String(call.args.sql), res, input.context.databases, sqlRepairs),
-          }, budget, pointer);
-        }
-        toolsSincePlan += 1;
-        // 模型常常只在开头建一次计划就忘了更新：连续两个工具后仍停在旧状态时，
-        // 在工具结果尾部追加一次提醒，让计划卡真的能走到 5/5。
-        if (!planUpdatedThisStep && plan.length && toolsSincePlan >= 2 && plan.some((item) => item.status !== 'done')) {
-          modelContent += '\n\n[plan reminder] The visible task plan is stale. Call update_plan now with the same items: mark finished steps done, mark the current step doing, then continue. Do not replace the plan with a shorter one.';
-          toolsSincePlan = 0;
-        }
-        messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: modelContent });
+        messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: modelContentFor(call, deliverResult(call, res), planUpdatedThisStep) });
       }
     }
 
@@ -1236,7 +1412,7 @@ export class AgentRuntime {
       modelCalls,
       contextTokens,
       modelDurationMs,
-      toolCalls: toolCount,
+      toolCalls: toolCount, parallelCalls,
       plan,
       error,
       compaction: compactionAccount(),

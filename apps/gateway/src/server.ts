@@ -579,6 +579,7 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
                 database: typeof msg.database === 'string' ? msg.database : undefined,
                 ...(typeof msg.idempotencyKey === 'string' && msg.idempotencyKey ? { idempotencyKey: msg.idempotencyKey } : {}),
                 disableMcp: true,
+                remote: true,
               },
               (event: AgentEvent) => send(event),
               currentAccess,

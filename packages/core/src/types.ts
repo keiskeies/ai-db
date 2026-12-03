@@ -79,6 +79,29 @@ export type DbObjectKind = 'table' | 'view' | 'collection' | 'key' | 'node_label
 
 export type Environment = 'dev' | 'staging' | 'prod';
 export type PermissionMode = 'readonly' | 'ask' | 'auto' | 'full';
+/**
+ * 用户自定义斜杠命令（docs/33 G6）。
+ *
+ * `toolGroups` 用的是工具目录的展示分组 id；`mode` 只能填更严的两档。
+ * 两者都只用于**收窄**：宿主在解析时会把越界的部分丢掉，命令因此永远不能放大权限。
+ */
+export interface AgentCommand {
+  /** 斜杠名（不含 `/`）：小写字母开头，允许数字与连字符，2–24 字符，且不能与内置命令重名。 */
+  id: string;
+  /** 界面显示名。 */
+  name: string;
+  description?: string;
+  /** 追加到系统提示词的指令正文。 */
+  instruction: string;
+  /** 裸命令（不带参数）时发给模型的任务描述。 */
+  defaultTask?: string;
+  /** 允许使用的工具分组；留空表示按当前连接的常规作用域。 */
+  toolGroups?: string[];
+  /** 期望的权限姿态；只会比会话姿态更严时生效。 */
+  mode?: Extract<PermissionMode, 'readonly' | 'ask'>;
+  enabled: boolean;
+  updatedAt?: string;
+}
 /** 设备 Agent 允许使用的最高权限模式；auto/full 仍保留给本机管理员。 */
 export type DevicePermissionMode = Extract<PermissionMode, 'readonly' | 'ask'>;
 export const DEVICE_PERMISSION_MODES: readonly DevicePermissionMode[] = ['readonly', 'ask'];
@@ -600,10 +623,30 @@ export interface AgentSettings {
   model: string;
   temperature: number;
   maxSteps: number;
+  /**
+   * 意图回合（`/report`、`/compare`、`/diff`、`/recon`、`/fix`）的步数上限（docs/33 G7）。
+   *
+   * 未填时用派生公式 `min(40, max(16, maxSteps × 2))`——默认 12 步的会话在意图回合本来就是 24 步。
+   * 这个开关只服务实验：调高会同时放大成本与啰嗦的空间，必须拿 bench 的成功率与平均 token 说话，
+   * 所以先做成可配置，而不是把默认值写死改掉。
+   */
+  reportMaxSteps?: number;
+  /**
+   * 允许同一步内的多个只读调用并发执行（docs/33 G3）。默认关闭。
+   *
+   * 开着事务的回合会自动退回串行；跨连接的多源对比本来就有专用工具
+   * （schema_diff / recon_data / transfer_data），这里的收益主要是多表探查。
+   */
+  parallelReads?: boolean;
   autoMemory: boolean;
   /** 每轮结束后基于本轮涉及的表给出可点击的追问建议。 */
   followUpSuggestions: boolean;
   snapshotBeforeWrite: boolean;
+  /**
+   * 写操作审批前生成预演（docs/33 G4）：DDL 结构 diff、DML 受影响行数与样例行。
+   * 未填按开启处理；关闭时审批单回到只显示 SQL 与影响面估算。
+   */
+  approvalPreview?: boolean;
   /** 上下文压缩阈值：占模型上下文窗口的百分比（0-100，默认 70）。超过即压缩历史。 */
   compactionThreshold: number;
   /**
@@ -615,6 +658,11 @@ export interface AgentSettings {
   sessionTokenBudget?: number;
   /** 是否在状态条显示成本估算。单价缺失时本来就不显示，这个开关管的是「有单价也不想看」。 */
   showCost?: boolean;
+  /**
+   * Prompt cache 能力位。缺省按端点判定：官方 Anthropic 域下发 `cache_control` 断点，
+   * 兼容网关交给服务端自己决定。仅在网关静默丢弃或拒绝该字段时才需要手工覆盖。
+   */
+  promptCache?: 'anthropic' | 'auto' | 'none';
   /** 按模型名保存的能力档案。 */
   modelProfiles?: Record<string, ModelProfile>;
   /** 按环境（连接分组）的写操作策略（docs/28 C1 第 5 项）。缺省时用 DEFAULT_ENVIRONMENT_POLICY。 */
@@ -760,6 +808,13 @@ export interface AppSettings {
   allowMultiStatement: boolean;
   autoLimit: boolean;
   agent: AgentSettings;
+  /**
+   * 用户自定义斜杠命令（docs/33 G6）。
+   *
+   * 命令只是「提示模板 + 收窄」：它能限制这次能用哪些工具组、能把权限压得更严，
+   * 但绝不能放宽权限或扩工具——否则一条模板就成了策略绕过口子。
+   */
+  commands?: AgentCommand[];
   embedding: EmbeddingSettings;
   features: FeatureSettings;
   search: SearchSettings;

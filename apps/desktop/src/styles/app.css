@@ -799,6 +799,25 @@ table.designer-grid { width: 100%; min-width: 700px; border-collapse: separate; 
 .evidence-actions { display: inline-flex; gap: 6px; }
 .approval-impact { margin-top: 9px; padding: 8px 10px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--warning) 10%, transparent); border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent); font-size: 11px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px; }
 .approval-impact strong { color: var(--warning); font-weight: 700; }
+/* G4 审批预演：默认收起，破坏性操作自动展开（见 AgentPanel PreviewBlock） */
+.approval-preview { margin-top: 8px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); background: var(--bg-elevated); font-size: 11px; }
+.approval-preview > summary { cursor: pointer; padding: 7px 10px; color: var(--text-secondary); list-style: none; }
+.approval-preview > summary::-webkit-details-marker { display: none; }
+.approval-preview[open] > summary { border-bottom: 1px solid var(--border-subtle); }
+.approval-preview-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.approval-preview-note { color: var(--text-muted); }
+.preview-diff { margin: 0; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--code-bg); max-height: 190px; overflow: auto; line-height: 1.55; white-space: pre; }
+.preview-diff .diff-add { color: var(--success); }
+.preview-diff .diff-del { color: var(--danger); }
+.preview-diff .diff-same { color: var(--text-muted); }
+.preview-sample { border-collapse: collapse; font-size: 10.5px; width: 100%; }
+.preview-sample th, .preview-sample td { border: 1px solid var(--border-subtle); padding: 2px 6px; text-align: left; white-space: nowrap; }
+.preview-sample th { color: var(--text-secondary); font-weight: 600; background: var(--bg-panel); }
+/* G6 自定义命令管理 */
+.command-list { display: flex; flex-direction: column; gap: 10px; }
+.command-row { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 10px; background: var(--bg-panel); display: flex; flex-direction: column; gap: 8px; }
+.check-stack-wrap { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.field-error { color: var(--danger); font-size: 11px; }
 /*
  * 口径澄清卡（docs/28 C2）：正文一样宽的一张卡，落在问它的那一步里。
  * 不用 .modal/遮罩——问的是「这句人话指哪一列」，答案要靠上下文里的分组和表名判断，

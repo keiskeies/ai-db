@@ -61,6 +61,14 @@ export interface SkillManifest {
     network?: boolean;
     /** 允许该 skill 调用的 MCP Server id / 名称；为空表示不允许。 */
     mcp?: string[];
+    /**
+     * 需要从宿主透传的环境变量名（白名单，docs/33 G5）。
+     *
+     * 未声明的一律不进子进程：技能脚本过去能读到整机环境变量，里面躺着模型 API key
+     * 与其它连接凭据。运行必需的变量（PATH/HOME/SystemRoot/TMP 等）由宿主固定放行，
+     * 不需要在这里声明；`secrets` 才是给脚本用的机密通道。
+     */
+    env?: string[];
   };
   entrypoints?: SkillEntrypoint[];
 }
@@ -77,6 +85,11 @@ export interface SkillRunInfo {
   stdout?: string;
   stderr?: string;
   error?: string;
+  /**
+   * 运行时发现的隐患（docs/33 G5）：目前用于「声明了 permissions.env 但宿主没有该变量」。
+   * 与 error 分开：脚本本身可能跑成功了，但换台机器就会因为空值而行为不同。
+   */
+  warnings?: string[];
   startedAt: string;
   finishedAt?: string;
   durationMs?: number;

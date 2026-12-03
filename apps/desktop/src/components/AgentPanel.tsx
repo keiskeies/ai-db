@@ -41,7 +41,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { AgentMessage, AgentMessageBlock, AgentCompactionStat, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait, Clarification, ClarificationAnswer } from '@aidb/core';
+import type { AgentMessage, AgentMessageBlock, AgentCompactionStat, AgentPlanItem, PermissionMode, QuestionSuggestion, Risk, TableInfo, ToolResult, QueryEvidence, ApprovalImpact, ApprovalPreview, AnswerFeedbackKind, FeedbackAttachment, ModelPricing, ModelTrait, Clarification, ClarificationAnswer } from '@aidb/core';
 import { COMMANDS, engineMeta, normalizeSuggestionPrompt, suggestionLabel, buildFeedbackAttachment } from '@aidb/core';
 import { getI18nLocale } from '../i18n';
 import { BUDGET_APPROVAL_TOOL, budgetSummaryPatterns, contextWindowOf, estimateTokenCost, formatTokenCost, formatTokensCompact, getModelProfile, isBudgetStopReason, isUnfinishedStop, modelTraits, supportsInput, buildQueryEvidence, hasUnverifiedWrite, hasVerificationFailed } from '@aidb/core';
@@ -1693,9 +1693,13 @@ function liveToBlocks(tools: LiveTool[]): AgentMessageBlock[] {
 }
 
 /** C1 审批影响面：影响行数 / 涉及对象 / 备份状态 / 可否回滚。无数据不渲染。 */
-function ImpactBlock({ impact, risk }: { impact?: ApprovalImpact; risk?: Risk }) {
+/**
+ * `rowsSuppressed`：预演已经按同一条谓词数出准确行数时，这里就不再并列一个「整表 COUNT」——
+ * 两个数字同屏只会让人猜哪个作数。
+ */
+function ImpactBlock({ impact, risk, rowsSuppressed }: { impact?: ApprovalImpact; risk?: Risk; rowsSuppressed?: boolean }) {
   if (!impact) return null;
-  const hasRows = impact.estimatedRows !== undefined;
+  const hasRows = impact.estimatedRows !== undefined && !rowsSuppressed;
   const objects = impact.objects?.length ? impact.objects.join(', ') : undefined;
   const backupLabel = impact.backup
     ? impact.backup.status === 'created'
@@ -1707,14 +1711,15 @@ function ImpactBlock({ impact, risk }: { impact?: ApprovalImpact; risk?: Risk })
   if (!hasRows && !objects && !backupLabel && impact.reversible === undefined) return null;
   const reversible = impact.reversible;
   // 写/破坏性操作若没估出行数，明确写「无法预估」——不显示假数字，也不算有对象/备份就当没这回事。
-  const showUnestimable = !hasRows && (risk === 'write' || risk === 'destructive');
+  // 但「预演已数出准数」不是无法预估：这时整表估算被收掉，准数在下面的预演行里，别再补一句丧气话。
+  const showUnestimable = !hasRows && !rowsSuppressed && (risk === 'write' || risk === 'destructive');
   return (
     <div className="approval-impact" data-testid="approval-impact">
       {showUnestimable ? (
         <div className="impact-line" data-testid="approval-impact-unestimable">{tr("预计影响行数无法预估")}</div>
       ) : hasRows ? (
         <div className="impact-line">
-          {tr("预计影响 ")}<strong>{impact.estimatedRows!.toLocaleString()}</strong>{tr(" 行")}
+          {tr("表内约 ")}<strong>{impact.estimatedRows!.toLocaleString()}</strong>{tr(" 行")}
         </div>
       ) : null}
       {objects ? (
@@ -1727,6 +1732,58 @@ function ImpactBlock({ impact, risk }: { impact?: ApprovalImpact; risk?: Risk })
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * G4 审批预演：DDL 结构 diff / DML 受影响行数与样例行。
+ *
+ * 默认收起，破坏性操作自动展开——预演是帮人多看一眼，不是把审批卡撑成一屏代码。
+ * 数字一律带出处：`affected` 是按同一条谓词数出来的，`upperBound` 是拆不出谓词时的
+ * 整表上限，两者不能混着写；预演失败只有 note，绝不显示 0 行。
+ */
+function PreviewBlock({ preview, risk }: { preview?: ApprovalPreview; risk?: Risk }) {
+  if (!preview) return null;
+  const rows = preview.rows ?? {};
+  const affected = rows.affected !== undefined ? rows.affected.toLocaleString() : undefined;
+  const upper = rows.upperBound !== undefined ? rows.upperBound.toLocaleString() : undefined;
+  const destructive = risk === 'destructive';
+  return (
+    <details className="approval-preview" data-testid="approval-preview" open={destructive}>
+      <summary data-testid="approval-preview-summary">
+        {tr("预演")}
+        {preview.kind === 'ddl' ? ` · ${tr("结构变更")}` : ''}
+        {affected !== undefined ? ` · ${tr("影响 ")}${affected} ${tr(" 行")}` : ''}
+        {upper !== undefined ? ` · ${tr("上限 ")}${upper} ${tr(" 行")}` : ''}
+      </summary>
+      <div className="approval-preview-body">
+        {preview.notes?.length ? (
+          <div className="approval-preview-note" data-testid="approval-preview-note">{preview.notes.map((note) => tr(note)).join(' · ')}</div>
+        ) : null}
+        {preview.diff?.length ? (
+          <div className="preview-diff mono" data-testid="approval-preview-diff">
+            {preview.diff.map((line, i) => (
+              <div key={i} className={line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : 'diff-same'}>{line}</div>
+            ))}
+          </div>
+        ) : null}
+        {preview.sample?.rows?.length ? (
+          <table className="preview-sample" data-testid="approval-preview-sample">
+            <thead>
+              <tr>{(preview.sample.columns ?? []).map((column, i) => <th key={i}>{column}</th>)}</tr>
+            </thead>
+            <tbody>
+              {preview.sample.rows.map((row, i) => (
+                <tr key={i}>{row.map((cell, j) => <td key={j}>{cell}</td>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        ) : null}
+        {preview.sample?.rows?.length && rows.truncated ? (
+          <div className="approval-preview-note">{tr("样例仅显示前 ")}{rows.sampled ?? preview.sample.rows.length}{tr(" 行")}</div>
+        ) : null}
+      </div>
+    </details>
   );
 }
 
@@ -2044,8 +2101,14 @@ export function AgentPanel() {
     const presets = SLASH
       .filter((item) => !query || item.key.replace(/^\//, '').toLowerCase().startsWith(query) || item.label.includes(query))
       .map((item) => ({ key: item.key, label: item.label, kind: 'preset' as const }));
-    return [...commands, ...presets];
-  }, [input]);
+    // 自定义命令（docs/33 G6）：选中后原样把 `/名字 参数` 发出去，
+    // 由服务端解析并套用它的工具分组与权限收窄——本地不做任何替换，避免「菜单里看到的」和「实际执行的」两套口径。
+    const userCommands = (settings.commands ?? [])
+      .filter((command) => command.enabled !== false)
+      .filter((command) => !query || command.id.toLowerCase().startsWith(query) || command.name.includes(query))
+      .map((command) => ({ key: `/${command.id}`, label: command.description ? `${command.name} · ${command.description}` : command.name, kind: 'preset' as const }));
+    return [...commands, ...presets, ...userCommands];
+  }, [input, settings.commands]);
   const agentStarting = useApp((s) => s.agentStarting);
   const resolveClarification = useApp((s) => s.resolveClarification);
   const agentStopUnconfirmed = useApp((s) => s.agentStopUnconfirmed);
@@ -2358,7 +2421,9 @@ export function AgentPanel() {
       setPopover('mention');
       return;
     }
-    if (/^\/[A-Za-z]*$/.test(value)) {
+    // 命令名可以含数字与连字符（`^[a-z][a-z0-9-]{1,23}$`），只认字母会让 `/e2e…` 这类
+    // 自定义命令在打到数字之后就再也召不出菜单。
+    if (/^\/[A-Za-z][A-Za-z0-9-]*$/.test(value) || value === '/') {
       setPopover('slash');
       return;
     }
@@ -3217,7 +3282,8 @@ export function AgentPanel() {
           <BudgetBlock args={(approval.args ?? {}) as Record<string, unknown>} />
         ) : (
           <>
-            <ImpactBlock impact={approval.impact} risk={approval.risk} />
+            <ImpactBlock impact={approval.impact} risk={approval.risk} rowsSuppressed={approval.preview?.rows?.affected !== undefined} />
+            <PreviewBlock preview={approval.preview} risk={approval.risk} />
             {approval.sql ? (
               <div className="sql-block approval-sql">
                 {approval.sql}

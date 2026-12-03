@@ -207,3 +207,22 @@ test('显式拒绝（非超时）不弹「已自动拒绝」提示', async () =>
   assert.equal(state().approval, undefined);
   assert.equal(state().toasts.length, 0, '用户主动拒绝是正常操作，不该弹超时文案');
 });
+
+test('审批预演跟着事件落进状态，排队项也带得上（docs/33 G4）', () => {
+  const preview = { kind: 'dml' as const, rows: { affected: 12 }, notes: ['没有 WHERE，将影响全表'] };
+  state().handleAgentEvent({
+    ...approvalEvent('A', 'e2e_a'),
+    call: { ...approvalEvent('A', 'e2e_a').call, preview },
+  });
+  state().handleAgentEvent({
+    ...approvalEvent('B', 'e2e_b'),
+    call: { ...approvalEvent('B', 'e2e_b').call, preview: { kind: 'ddl' as const, diff: ['- column a INT', '+ column b TEXT'] } },
+  });
+  assert.deepEqual(state().approval?.preview, preview, '当前弹窗的预演必须原样带到界面');
+  assert.deepEqual(state().approvalQueue[0]?.preview?.diff, ['- column a INT', '+ column b TEXT'], '排队项结算后也要能显示预演');
+});
+
+test('没有预演的审批保持 undefined，界面不显示预演区（docs/33 G4）', () => {
+  state().handleAgentEvent(approvalEvent('A', 'e2e_a'));
+  assert.equal(state().approval?.preview, undefined, '只读连接与关闭开关时后端不发预演，前端不能凭空造一个空壳');
+});

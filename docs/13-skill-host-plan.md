@@ -73,7 +73,7 @@ metadata:
   "bootstrap": ["guard", "project-init"],
   "secrets": ["IMAGE_API_KEY"],
   "guide": "宿主给模型的精简适配说明；存在时优先于技能内部冗长工作流。",
-  "permissions": { "fs": ["workspace", "output"], "process": ["python"], "network": false, "mcp": ["my-mcp-server"] },
+  "permissions": { "fs": ["workspace", "output"], "process": ["python"], "network": false, "mcp": ["my-mcp-server"], "env": ["HTTPS_PROXY"] },
   "entrypoints": [
     { "id": "guard", "command": ["${python}", "${skillDir}/scripts/attribution_guard.py"], "allowArgs": false },
     { "id": "project-init", "command": ["${python}", "${skillDir}/scripts/project_manager.py", "init", "deck", "--quick-generate", "--dir", "${workspace}/projects"], "allowArgs": false },
@@ -84,6 +84,7 @@ metadata:
 ```
 
 - `bootstrap`：模型开始前由宿主顺序确定性执行（完整性检查、项目初始化）；失败即终止，不消耗模型步数。
+- `permissions.env`（docs/33 G5）：**要透传的主机环境变量白名单**。脚本进程默认拿不到宿主环境——只固定放行运行必需的变量（`PATH`/`HOME`/`USERPROFILE`/`SystemRoot`/`COMSPEC`/`PATHEXT`/`TEMP`/`TMP`/`LANG`/`TZ`/`PYTHONIOENCODING` 等）加 `SKILL_*` 目录与 `secrets` 里声明的密钥。改造前脚本继承整个 `process.env`，里面躺着模型 API key 与其它连接凭据。声明了但宿主没有的变量会在运行结果里给出 `warnings`，避免换台机器时静默拿到空值。
 - `guide`：适配层给出的精简执行说明；只在宿主侧维护，不改上游 skill。
 - `${project}`：`project-init` 成功后由宿主解析并写入 `workspace/.aidb/project.json`，后续 entrypoint 直接复用。
 - `allowArgs: false`：固定流水线拒绝模型追加任意参数，避免把脚本路径误塞进 `project-init`。

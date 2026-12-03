@@ -10,6 +10,7 @@ import type {
   AppSettings,
   ApprovalImpact,
   ApprovalPayload,
+  ApprovalPreview,
   CaliberNote,
   Clarification,
   ClarificationAnswer,
@@ -128,6 +129,8 @@ export interface ApprovalState {
   summary: string;
   sql?: string;
   impact?: ApprovalImpact;
+  /** 写操作预演（docs/33 G4）：DDL diff / DML 行数与样例行。缺省表示未预演。 */
+  preview?: ApprovalPreview;
   /** 为什么要问这一次（如注入可疑时 runtime 会写明强制审批的原因）。 */
   reason?: string;
   /** 计划级审批：本回合已 ≥3 写时附带计划摘要（docs/28 C1 第 4 项）。 */
@@ -1723,6 +1726,7 @@ export const useApp = create<AppStore>((set, get) => ({
               summary: event.call.summary,
               sql: event.call.sql,
               impact: event.call.impact,
+              preview: event.call.preview,
               reason: event.call.reason,
               ...(event.plan ? { plan: event.plan } : {}),
               ...(event.fatigued ? { fatigued: event.fatigued } : {}),

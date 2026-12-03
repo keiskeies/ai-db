@@ -136,6 +136,9 @@ test('WebSocket turn 传递 database/images，close 按所属代次取消回合'
         connectionId: 'connection-ws',
         database: 'database-ws',
         disableMcp: true,
+        // 外部 WS 是「非交互入口」：必须带上 remote，宿主据此拒绝用户自定义命令模板
+        // （模板是本机用户写的，不该被外来消息触发）。见 docs/33 G6。
+        remote: true,
       },
     });
 

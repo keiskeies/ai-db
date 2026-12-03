@@ -3,6 +3,8 @@
  * 这些提示只约束目标、工具选择和交付形态，不要求用户补参数、写 SQL 或打开表单。
  */
 
+import { AGENT_TOOL_GROUP_IDS, normalizeAgentCommands, parseUserCommand, userCommandsForTurn } from '@aidb/core';
+
 export interface CommandIntent {
   id: string;
   defaultTask: string;
@@ -127,11 +129,64 @@ export interface ParsedCommand {
   intent: CommandIntent;
 }
 
-export function parseCommandIntent(text: string): ParsedCommand | null {
+export interface ParsedCommand {
+  id: string;
+  /** 命令后面的自然语言；裸命令为空。 */
+  argument?: string;
+  /** 真正发给模型的任务：用户话术，缺省用命令的默认任务。 */
+  task: string;
+  intent: CommandIntent;
+  /**
+   * 自定义命令的收窄策略（docs/33 G6）。内置命令没有这一项：
+   * 它们的工具与权限由产品定义，不由用户模板决定。
+   */
+  policy?: { toolGroups?: string[]; mode?: 'readonly' | 'ask' };
+}
+
+/**
+ * 一个回合的命令解析入口（docs/33 G6）。
+ *
+ * 把「清洗用户模板 → 判定本回合能不能用模板 → 解析」整条链放在一个纯函数里，
+ * 是为了让设备/远程不认模板这条边界可被测试钉住——它散在宿主里时只能靠读代码确认。
+ */
+export interface TurnCommandContext {
+  device?: boolean;
+  remote?: boolean;
+  commands?: import('@aidb/core').AgentCommand[];
+}
+
+export function resolveTurnCommand(rawText: string, ctx: TurnCommandContext): ParsedCommand | null {
+  const usable = userCommandsForTurn(normalizeAgentCommands(ctx.commands ?? [], AGENT_TOOL_GROUP_IDS), {
+    device: ctx.device === true,
+    remote: ctx.remote === true,
+  });
+  return parseCommandIntent(rawText, usable);
+}
+
+export function parseCommandIntent(text: string, userCommands: import('@aidb/core').AgentCommand[] = []): ParsedCommand | null {
   const match = /^\/(report|compare|diff|recon|fix)(?:\s+([\s\S]+))?$/i.exec(text.trim());
-  if (!match) return null;
-  const intent = commandIntent(match[1]);
-  if (!intent) return null;
-  const argument = match[2]?.trim() || undefined;
-  return { id: intent.id, ...(argument ? { argument } : {}), task: argument || intent.defaultTask, intent };
+  if (match) {
+    const intent = commandIntent(match[1]);
+    if (!intent) return null;
+    const argument = match[2]?.trim() || undefined;
+    return { id: intent.id, ...(argument ? { argument } : {}), task: argument || intent.defaultTask, intent };
+  }
+  // 内置没命中再看用户命令；两条路都只认「/名字 + 可选参数」这一种形状，不认 shell 管道。
+  const parsed = parseUserCommand(text, userCommands);
+  if (!parsed) return null;
+  const command = parsed.command;
+  return {
+    id: command.id,
+    ...(parsed.argument ? { argument: parsed.argument } : {}),
+    task: parsed.task,
+    intent: {
+      id: command.id,
+      defaultTask: command.defaultTask ?? parsed.task,
+      instruction: `## Command mode: /${command.id} — ${command.name}\n\n${COMMON}\n\n${command.instruction}`,
+    },
+    policy: {
+      ...(command.toolGroups?.length ? { toolGroups: command.toolGroups } : {}),
+      ...(command.mode ? { mode: command.mode } : {}),
+    },
+  };
 }

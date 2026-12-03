@@ -187,6 +187,7 @@ export function useAgentSocket(client: BridgeClient, options: AgentSocketOptions
             risk: event.call.risk,
             summary: event.call.summary,
             sql: event.call.sql,
+            preview: event.call.preview,
           }]);
     } else if (event.type === 'approval_resolved') {
       let wasQueued = false;

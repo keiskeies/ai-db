@@ -25,9 +25,12 @@ import {
   SlidersHorizontal,
   Terminal,
   Trash2,
+  Upload,
 } from 'lucide-react';
-import type { AgentModelConfig, AgentModelEntry, AppSettings, AuditEntry, BackupInfo, ModelInputModality, ModelPricing, ModelProfile, ModelReasoningTier, ModelTrait, ProviderKind, ProviderPreset } from '@aidb/core';
+import type { AgentCommand, AgentModelConfig, AgentModelEntry, AppSettings, AuditEntry, BackupInfo, ModelInputModality, ModelPricing, ModelProfile, ModelReasoningTier, ModelTrait, ProviderKind, ProviderPreset } from '@aidb/core';
 import {
+  AGENT_TOOL_GROUPS,
+  BUILTIN_COMMAND_IDS,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
   DEFAULT_REASONING_TIERS,
@@ -36,9 +39,14 @@ import {
   contextWindowOf,
   formatTokenSize,
   matchPreset,
+  MAX_INSTRUCTION_CHARS,
+  mergeAgentCommands,
+  parseAgentCommandsFile,
+  serializeAgentCommands,
   parseTokenSize,
   presetById,
   presetsByGroup,
+  validateAgentCommand,
   profileFromModelInfo,
   withModelProfile,
   withoutModelProfile,
@@ -1011,6 +1019,24 @@ export function SettingsModal() {
                     data-testid="settings-show-cost"
                   />
                   {tr("显示成本估算（按模型档案里的单价，仅当填了单价才显示；不上传任何内容，只统计 token 数量） ")}</label>
+                {/* docs/33 G3：只读并发默认关，多连接探查时才值得开 */}
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={form.agent.parallelReads === true}
+                    onChange={(e) => setAgent({ parallelReads: e.target.checked })}
+                    data-testid="settings-parallel-reads"
+                  />
+                  {tr("只读查询并发（同一步的多个只读调用跨连接并行；同一连接、含写操作或已开事务时自动退回串行） ")}</label>
+                {/* docs/33 G4：预演默认开启，关掉只影响审批单的详略，不影响执行 */}
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={form.agent.approvalPreview !== false}
+                    onChange={(e) => setAgent({ approvalPreview: e.target.checked })}
+                    data-testid="settings-approval-preview"
+                  />
+                  {tr("写操作预演（审批前显示结构 diff、受影响行数与样例行；超过 20 万行只给数量不采样） ")}</label>
                 <p className="desc">{tr("权限策略：只读 → 拒绝写；询问 → 写/DDL 需确认；自动 → 仅破坏性需确认；全自动 → 全部放行（生产环境破坏性操作仍需确认）。所有调用写入审计。")}</p>
                 <div className="settings-section" style={{ marginTop: 12 }}>
                   <h4>{tr("按环境审批策略")}</h4>
@@ -1088,6 +1114,11 @@ export function SettingsModal() {
                   </div>
                 </div>
               </div>
+                <div className="settings-section settings-section-wide">
+                  <h3>{tr("自定义命令")}</h3>
+                  <p className="desc">{tr("用 /命令名 触发一段你写好的指令。命令只能收窄：限定这次能用哪些工具分组、把权限压得更严，不能放宽权限、不能加工具。")}</p>
+                  <CommandsSection commands={form.commands ?? []} onChange={(commands) => setForm((prev) => ({ ...prev, commands }))} />
+                </div>
                 <div className="settings-section settings-section-wide">
                   <h3>{tr("向量检索（Embedding）")}</h3>
                   <p className="desc">{tr("pgvector / Qdrant / Milvus 的文本检索需要 Embedding 服务；也可以直接传入向量。")}</p>
@@ -1918,6 +1949,223 @@ function ModelProfileEditor({
         <div className="row" style={{ justifyContent: 'flex-end' }}>
           <button className="link-btn" onClick={onClear}>
             {tr(" 清除该模型的档案 ")}</button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 自定义命令的一行编辑（docs/33 G6）。
+ *
+ * 界面上不存在「放宽」这个选项：工具分组只能从既有分组里选，权限只能选更严的两档，
+ * 与内置命令重名会立刻在行内报错——校验用的是 core 里同一份 `validateAgentCommand`，
+ * 保存时的服务端清洗与这里必然一致。
+ */
+function CommandRow({
+  value,
+  others,
+  onChange,
+  onRemove,
+}: {
+  value: AgentCommand;
+  others: AgentCommand[];
+  onChange: (next: AgentCommand) => void;
+  onRemove: () => void;
+}) {
+  const check = validateAgentCommand(value, others, AGENT_TOOL_GROUPS.map((group) => group.id));
+  const toggleGroup = (id: string, on: boolean) => {
+    const current = value.toolGroups ?? [];
+    onChange({ ...value, toolGroups: on ? [...new Set([...current, id])] : current.filter((item) => item !== id) });
+  };
+  return (
+    <div className="command-row" data-testid={`command-row-${value.id || 'new'}`}>
+      <div className="form-grid">
+        <div className="field">
+          <label>{tr("命令名")}</label>
+          <input
+            className="input mono"
+            value={value.id}
+            placeholder="weekly"
+            spellCheck={false}
+            onChange={(e) => onChange({ ...value, id: e.target.value.trim().toLowerCase() })}
+            data-testid={`command-id-${value.id || 'new'}`}
+          />
+        </div>
+        <div className="field">
+          <label>{tr("显示名")}</label>
+          <input className="input" value={value.name} onChange={(e) => onChange({ ...value, name: e.target.value })} data-testid={`command-name-${value.id || 'new'}`} />
+        </div>
+        <div className="field full">
+          <label>{tr("说明")}</label>
+          <input className="input" value={value.description ?? ''} placeholder={tr("出现在斜杠菜单里的副标题")} onChange={(e) => onChange({ ...value, description: e.target.value })} />
+        </div>
+        <div className="field full">
+          <label>{tr("指令内容")}<span className="muted" style={{ fontWeight: 400 }}> {tr("（上限 {0} 字符）", [MAX_INSTRUCTION_CHARS])}</span></label>
+          <textarea
+            className="input"
+            rows={4}
+            value={value.instruction}
+            placeholder={tr("这次要达成什么、按什么顺序做、交付成什么样。写成给助手的说明书，不是给用户看的表单。")}
+            onChange={(e) => onChange({ ...value, instruction: e.target.value })}
+            data-testid={`command-instruction-${value.id || 'new'}`}
+          />
+        </div>
+        <div className="field">
+          <label>{tr("裸命令时的默认任务")}</label>
+          <input className="input" value={value.defaultTask ?? ''} onChange={(e) => onChange({ ...value, defaultTask: e.target.value })} />
+        </div>
+        <div className="field">
+          <label>{tr("权限上限")}</label>
+          <Select
+            className="select"
+            value={value.mode ?? ''}
+            onChange={(e) => onChange({ ...value, mode: (e.target.value || undefined) as AgentCommand['mode'] })}
+            data-testid={`command-mode-${value.id || 'new'}`}
+          >
+            <Option value="">{tr("跟随会话")}</Option>
+            <Option value="ask">{tr("最多到「询问」")}</Option>
+            <Option value="readonly">{tr("只读")}</Option>
+          </Select>
+        </div>
+        <div className="field full">
+          <label>{tr("可用工具分组")}</label>
+          <div className="check-stack check-stack-wrap">
+            {AGENT_TOOL_GROUPS.map((group) => (
+              <label className="checkbox" key={group.id}>
+                <input
+                  type="checkbox"
+                  checked={(value.toolGroups ?? []).includes(group.id)}
+                  onChange={(e) => toggleGroup(group.id, e.target.checked)}
+                  data-testid={`command-group-${value.id || 'new'}-${group.id}`}
+                />
+                {tr(group.label)}
+              </label>
+            ))}
+          </div>
+          <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>
+            {tr("全部不勾选＝不额外限制；勾选后只有这些分组的工具会下发。计划、记忆与结果取回始终保留。")}
+          </div>
+        </div>
+      </div>
+      {check.error ? (
+        <div className="field-error" data-testid={`command-error-${value.id || 'new'}`}>{tr(check.error)}</div>
+      ) : null}
+      <div className="row-actions">
+        <label className="checkbox">
+          <input type="checkbox" checked={value.enabled !== false} onChange={(e) => onChange({ ...value, enabled: e.target.checked })} />
+          {tr("启用")}
+        </label>
+        <button className="btn small danger" onClick={onRemove} data-testid={`command-remove-${value.id || 'new'}`}>
+          <Trash2 size={12} />
+          {tr(" 删除")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function CommandsSection({ commands, onChange }: { commands: AgentCommand[]; onChange: (next: AgentCommand[]) => void }) {
+  const update = (index: number, next: AgentCommand) => onChange(commands.map((item, i) => (i === index ? next : item)));
+  const remove = (index: number) => onChange(commands.filter((_, i) => i !== index));
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [report, setReport] = useState<{ kind: 'ok' | 'warn' | 'error'; text: string } | null>(null);
+
+  const exportCommands = () => {
+    if (!commands.length) {
+      setReport({ kind: 'error', text: tr('还没有可导出的命令，先新增一条。') });
+      return;
+    }
+    const blob = new Blob([serializeAgentCommands(commands)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'aidb-commands.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    setReport({ kind: 'ok', text: tr('已导出 {0} 条命令。', [commands.length]) });
+  };
+
+  /**
+   * 导入走与保存同一套校验（核心侧），坏条目逐条给原因而不是整包拒绝——
+   * 同事发来的文件里有一条超限，不该让另外九条也进不来。
+   */
+  const importCommands = async (file: File) => {
+    let text = '';
+    try {
+      text = await file.text();
+    } catch {
+      setReport({ kind: 'error', text: tr('读不到这个文件。') });
+      return;
+    }
+    const parsed = parseAgentCommandsFile(text, { knownGroups: AGENT_TOOL_GROUPS.map((group) => group.id) });
+    if (parsed.error) {
+      setReport({ kind: 'error', text: tr(parsed.error) });
+      return;
+    }
+    if (!parsed.commands.length) {
+      setReport({ kind: 'error', text: parsed.rejected.length ? tr('这个文件里的命令都不合法，没有可导入的条目。') : tr('文件里没有可导入的命令') });
+      return;
+    }
+    const merged = mergeAgentCommands(commands, parsed.commands);
+    onChange(merged.commands);
+    const bits = [tr('新增 {0} 条', [merged.added]), tr('覆盖 {0} 条', [merged.replaced])];
+    if (parsed.rejected.length) {
+      bits.push(tr('{0} 条被跳过', [parsed.rejected.length]) + ' · ' + parsed.rejected.slice(0, 3).map((item) => (item.id ? '/' + item.id : '#' + (item.index + 1)) + ' ' + tr(item.reason)).join('；'));
+    }
+    if (parsed.truncated) bits.push(tr('超出单次上限，丢弃 {0} 条', [parsed.truncated]));
+    setReport({ kind: parsed.rejected.length || parsed.truncated ? 'warn' : 'ok', text: tr('已导入：') + bits.join(' · ') });
+  };
+
+  const add = () => {
+    // 新行给一个不冲突的占位名，用户改成自己要的；占位名本身也能通过校验，避免一进编辑就报错
+    const taken = new Set(commands.map((item) => item.id));
+    let id = 'mycommand';
+    let n = 2;
+    while (taken.has(id) || (BUILTIN_COMMAND_IDS as readonly string[]).includes(id)) id = `mycommand-${n++}`;
+    onChange([...commands, { id, name: id, instruction: '', enabled: true }]);
+  };
+  return (
+    <div className="command-list" data-testid="settings-commands">
+      {commands.length === 0 ? <div className="muted" style={{ fontSize: 11 }}>{tr("还没有自定义命令。常用的问法与交付格式沉淀成命令，比每次重打一遍省事。")}</div> : null}
+      {commands.map((command, index) => (
+        <CommandRow
+          key={`${command.id}-${index}`}
+          value={command}
+          others={commands.filter((_, i) => i !== index)}
+          onChange={(next) => update(index, next)}
+          onRemove={() => remove(index)}
+        />
+      ))}
+      <div className="row-actions" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <button className="btn small primary" onClick={add} data-testid="settings-commands-add">
+          <Plus size={12} />
+          {tr(" 新增命令")}
+        </button>
+        <button className="btn small" onClick={exportCommands} data-testid="settings-commands-export">
+          <Download size={12} />
+          {tr(" 导出")}
+        </button>
+        <button className="btn small" onClick={() => fileRef.current?.click()} data-testid="settings-commands-import">
+          <Upload size={12} />
+          {tr(" 导入")}
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".json,application/json"
+          className="file-input"
+          data-testid="settings-commands-file"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void importCommands(file);
+            e.target.value = '';
+          }}
+        />
+      </div>
+      {report ? (
+        <div className={report.kind === 'error' ? 'field-error' : 'muted'} style={{ fontSize: 11 }} data-testid="command-io-report">
+          {report.text}
         </div>
       ) : null}
     </div>
