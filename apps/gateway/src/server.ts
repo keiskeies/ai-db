@@ -64,6 +64,23 @@ function gatewayOrigins(config: GatewayConfig): Set<string> {
   return origins;
 }
 
+/**
+ * WS 握手来源校验：没有 Origin（原生客户端/本机脚本）直接放行；其次看显式白名单；
+ * 最后放行「同源」——Origin 的 host 与请求 Host 一致。通配绑定（0.0.0.0）时手机
+ * 连的是本机局域网 IP，白名单里没有它，但同源请求本来就是 Gateway 自己的地址，
+ * 跨站页面伪造不了 Host，也控制不了 Origin，因此不会削弱 CSRF 防护。
+ */
+export function isWsOriginAllowed(origin: string | undefined, hostHeader: string | undefined, allowed: Set<string>): boolean {
+  if (!origin) return true;
+  if (allowed.has(origin)) return true;
+  try {
+    const expected = String(hostHeader ?? '').toLowerCase();
+    return Boolean(expected) && new URL(origin).host.toLowerCase() === expected;
+  } catch {
+    return false;
+  }
+}
+
 function safeErrorCode(value: unknown, fallback: string): string {
   return typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value) ? value : fallback;
 }
@@ -411,8 +428,8 @@ export async function createGateway(overrides: Partial<GatewayConfig> = {}): Pro
     server,
     path: '/ws',
     maxPayload: WS_MAX_PAYLOAD_BYTES,
-    verifyClient: ({ origin }, done) => {
-      if (origin && !origins.has(origin)) {
+    verifyClient: ({ origin, req }, done) => {
+      if (!isWsOriginAllowed(origin, req.headers.host, origins)) {
         done(false, 403, 'Forbidden');
         return;
       }
