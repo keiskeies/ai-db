@@ -1,12 +1,79 @@
-import { useRef, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, View, type ScrollViewInstance } from 'react-native';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, FlatList, Modal, Pressable, ScrollView, View } from 'react-native';
 import { ChevronLeft, ChevronRight, Pencil, Plus, RefreshCw, Trash2, Wrench, X } from 'lucide-react-native';
 import { type ConnectionConfig, type TableInfo } from '@aidb/core';
 import { BridgeClient, type DataPage } from '../bridge';
-import { colors } from '../theme';
+import { colors, getThemeMode } from '../theme';
 import { styles } from '../styles';
 import { notify, confirmAction } from '../lib/utils';
 import { Text, TextInput } from '../components/base';
+
+const GRID_ROW_HEIGHT = 34;
+const EMPTY_ROWS: unknown[][] = [];
+
+type GridRowProps = {
+  row: unknown[];
+  index: number;
+  displayIndex: number;
+  columns: Array<{ name: string }>;
+  widths: number[];
+  canWrite: boolean;
+  totalWidth: number;
+  theme: string;
+  onSelect: (row: unknown[], index: number) => void;
+  onEdit: (row: unknown[]) => void;
+  onDelete: (row: unknown[]) => void;
+};
+
+/**
+ * 表格行：memo + 固定高度，配合 FlatList 虚拟化只渲染可视区。
+ * 回调由父级以稳定引用传入（内部走 ref 调最新闭包），主题通过 theme 字段触发重绘。
+ */
+const GridRow = memo(function GridRow({
+  row,
+  index,
+  displayIndex,
+  columns,
+  widths,
+  canWrite,
+  totalWidth,
+  onSelect,
+  onEdit,
+  onDelete,
+}: GridRowProps) {
+  return (
+    <Pressable
+      testID={`m-row-${index}`}
+      style={[styles.gridRow, { width: totalWidth }, index % 2 === 1 && { backgroundColor: colors.elevated }]}
+      onPress={() => onSelect(row, index)}
+    >
+      <Text style={[styles.gridIndexCell, { width: 40 }]}>{displayIndex}</Text>
+      {canWrite ? (
+        <View style={[styles.gridActionCell, { width: 58 }]}>
+          <Pressable testID={`m-row-edit-${index}`} hitSlop={8} style={styles.gridActionButton} onPress={() => onEdit(row)}>
+            <Pencil size={12} color={colors.muted} />
+          </Pressable>
+          <Pressable testID={`m-row-delete-${index}`} hitSlop={8} style={styles.gridActionButton} onPress={() => onDelete(row)}>
+            <Trash2 size={12} color={colors.muted} />
+          </Pressable>
+        </View>
+      ) : null}
+      {columns.map((column, colIndex) => {
+        const value = row[colIndex];
+        const isNull = value === null || value === undefined;
+        return (
+          <Text
+            key={column.name}
+            style={[styles.gridCell, { width: widths[colIndex] }, isNull && { color: colors.muted, fontStyle: 'italic' }]}
+            numberOfLines={1}
+          >
+            {isNull ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value)}
+          </Text>
+        );
+      })}
+    </Pressable>
+  );
+});
 
 export function TableDataScreen({
   client,
@@ -45,16 +112,11 @@ export function TableDataScreen({
   const [saving, setSaving] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'cards'>('grid');
   const [inspect, setInspect] = useState<{ row: unknown[]; index: number } | null>(null);
-  const gridHeaderRef = useRef<ScrollViewInstance | null>(null);
-  const gridBodyRef = useRef<ScrollViewInstance | null>(null);
-  const lastGridXRef = useRef(0);
-
-  const syncGridScroll = (x: number) => {
-    if (Math.abs(x - lastGridXRef.current) < 1) return;
-    lastGridXRef.current = x;
-    gridHeaderRef.current?.scrollTo({ x, animated: false });
-    gridBodyRef.current?.scrollTo({ x, animated: false });
-  };
+  // 行组件用稳定回调（内部走 ref 拿最新闭包），memo 才不会被每次渲染打穿。
+  const actionsRef = useRef<{ edit: (row: unknown[]) => void; remove: (row: unknown[]) => void }>({
+    edit: () => undefined,
+    remove: () => undefined,
+  });
 
   const widthForColumn = (column: { name: string; type?: string; kind?: string }) => {
     const type = (column.type ?? table.columns?.find((item) => item.name === column.name)?.type ?? '').toLowerCase();
@@ -66,7 +128,9 @@ export function TableDataScreen({
     return 140;
   };
 
-  const gridWidth = 40 + (canWrite ? 58 : 0) + (result?.columns ?? []).reduce((sum, column) => sum + widthForColumn(column), 0);
+  const columns = useMemo(() => result?.columns ?? [], [result]);
+  const columnWidths = useMemo(() => columns.map((column) => widthForColumn(column)), [columns]);
+  const gridWidth = 40 + (canWrite ? 58 : 0) + columnWidths.reduce((sum, width) => sum + width, 0);
 
   const valueOf = (row: unknown[], name: string): unknown => {
     const index = (result?.columns ?? []).findIndex((column) => column.name === name);
@@ -124,6 +188,35 @@ export function TableDataScreen({
     }
   };
 
+  actionsRef.current = {
+    edit: startEdit,
+    remove: (row) => void remove(row),
+  };
+  const selectRow = useCallback((row: unknown[], index: number) => setInspect({ row, index }), []);
+  const handleEditRow = useCallback((row: unknown[]) => actionsRef.current.edit(row), []);
+  const handleDeleteRow = useCallback((row: unknown[]) => actionsRef.current.remove(row), []);
+  const theme = getThemeMode();
+  const renderRow = useCallback(
+    ({ item, index }: { item: unknown[]; index: number }) => (
+      <GridRow
+        row={item}
+        index={index}
+        displayIndex={offset + index + 1}
+        columns={columns}
+        widths={columnWidths}
+        canWrite={canWrite}
+        totalWidth={gridWidth}
+        theme={theme}
+        onSelect={selectRow}
+        onEdit={handleEditRow}
+        onDelete={handleDeleteRow}
+      />
+    ),
+    [columns, columnWidths, canWrite, gridWidth, offset, theme, selectRow, handleEditRow, handleDeleteRow],
+  );
+  const rowKey = useCallback((_row: unknown, index: number) => `${offset + index}`, [offset]);
+  const rowLayout = useCallback((_data: ArrayLike<unknown> | null | undefined, index: number) => ({ length: GRID_ROW_HEIGHT, offset: GRID_ROW_HEIGHT * index, index }), []);
+
   return (
     <View style={{ flex: 1 }}>
       <View style={styles.tableHead}>
@@ -164,69 +257,44 @@ export function TableDataScreen({
         {viewMode === 'grid' ? <Text style={styles.listMeta}>左右滑动查看全部列 · 点行看详情</Text> : null}
       </View>
       {viewMode === 'grid' ? (
-        <View style={{ flex: 1 }}>
-          <ScrollView
-            horizontal
-            ref={gridHeaderRef}
-            onScroll={(event) => syncGridScroll(event.nativeEvent.contentOffset.x)}
-            scrollEventThrottle={16}
-            showsHorizontalScrollIndicator={false}
-            style={{ flexGrow: 0, flexShrink: 0, height: 32 }}
-          >
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          bounces={false}
+          directionalLockEnabled
+          showsHorizontalScrollIndicator={false}
+          style={{ flex: 1 }}
+          contentContainerStyle={{ flexGrow: 1 }}
+        >
+          <View style={{ width: gridWidth, flex: 1 }}>
             <View style={[styles.gridHeaderRow, { width: gridWidth }]}>
               <Text style={[styles.gridHeadCell, { width: 40 }]}>#</Text>
               {canWrite ? <Text style={[styles.gridHeadCell, { width: 58 }]}>操作</Text> : null}
-              {(result?.columns ?? []).map((column) => (
-                <Text key={column.name} style={[styles.gridHeadCell, { width: widthForColumn(column) }]} numberOfLines={1}>{column.name}</Text>
+              {columns.map((column, index) => (
+                <Text key={column.name} style={[styles.gridHeadCell, { width: columnWidths[index] }]} numberOfLines={1}>
+                  {column.name}
+                </Text>
               ))}
             </View>
-          </ScrollView>
-          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 8 }}>
-            <ScrollView
-              horizontal
-              ref={gridBodyRef}
-              onScroll={(event) => syncGridScroll(event.nativeEvent.contentOffset.x)}
-              scrollEventThrottle={16}
-            >
-              <View>
-                {(result?.rows ?? []).map((row, rowIndex) => (
-                  <Pressable
-                    key={rowIndex}
-                    testID={`m-row-${rowIndex}`}
-                    style={[styles.gridRow, { width: gridWidth }, rowIndex % 2 === 1 && { backgroundColor: colors.elevated }]}
-                    onPress={() => setInspect({ row, index: rowIndex })}
-                  >
-                    <Text style={[styles.gridIndexCell, { width: 40 }]}>{offset + rowIndex + 1}</Text>
-                    {canWrite ? (
-                      <View style={[styles.gridActionCell, { width: 58 }]}>
-                        <Pressable testID={`m-row-edit-${rowIndex}`} hitSlop={8} style={styles.gridActionButton} onPress={() => startEdit(row)}>
-                          <Pencil size={12} color={colors.muted} />
-                        </Pressable>
-                        <Pressable testID={`m-row-delete-${rowIndex}`} hitSlop={8} style={styles.gridActionButton} onPress={() => void remove(row)}>
-                          <Trash2 size={12} color={colors.muted} />
-                        </Pressable>
-                      </View>
-                    ) : null}
-                    {(result?.columns ?? []).map((column, colIndex) => {
-                      const value = row[colIndex];
-                      const isNull = value === null || value === undefined;
-                      return (
-                        <Text
-                          key={column.name}
-                          style={[styles.gridCell, { width: widthForColumn(column) }, isNull && { color: colors.muted, fontStyle: 'italic' }]}
-                          numberOfLines={1}
-                        >
-                          {isNull ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value)}
-                        </Text>
-                      );
-                    })}
-                  </Pressable>
-                ))}
-              </View>
-            </ScrollView>
-            {!loading && !(result?.rows ?? []).length ? <Text style={styles.hint}>没有数据</Text> : null}
-          </ScrollView>
-        </View>
+            <FlatList
+              key={`${offset}:${limit}`}
+              data={result?.rows ?? EMPTY_ROWS}
+              keyExtractor={rowKey}
+              renderItem={renderRow}
+              getItemLayout={rowLayout}
+              extraData={`${offset}|${theme}|${canWrite}`}
+              nestedScrollEnabled
+              initialNumToRender={16}
+              maxToRenderPerBatch={16}
+              windowSize={11}
+              removeClippedSubviews
+              style={{ flex: 1 }}
+              contentContainerStyle={{ paddingBottom: 8 }}
+              keyboardShouldPersistTaps="handled"
+              ListEmptyComponent={!loading ? <Text style={styles.hint}>没有数据</Text> : undefined}
+            />
+          </View>
+        </ScrollView>
       ) : (
       <ScrollView contentContainerStyle={{ padding: 12, gap: 8, paddingBottom: 24 }}>
         {(result?.rows ?? []).map((row, rowIndex) => (
