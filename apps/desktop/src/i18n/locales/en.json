@@ -4499,5 +4499,18 @@
   "，用逗号或空格分隔。删除不可撤销，请先用查询确认范围。 ": ", separated by commas or spaces. Deletion is irrevocable, please confirm the scope with query first.",
   "，能力信息已自动预填": ", the capability information has been automatically prefilled",
   "；下方可逐个删除，删空后整键会消失。 ": "; You can delete them one by one below, and the whole key will disappear after deleting.",
-  "；设计见 docs/16-capability-contract.md。 ": ";See docs/16-capability-contract.md for design."
+  "；设计见 docs/16-capability-contract.md。 ": ";See docs/16-capability-contract.md for design.",
+  "自定义服务器地址": "Custom server address",
+  "已生效": "Active",
+  "给你自己搭建的反向代理 / 域名映射用：填了之后，配对二维码、aidb:// 深链与界面展示的地址都用它（推荐 https）；留空则自动使用本机局域网地址。手机端无需额外配置，扫到 https 地址会自动走 HTTPS + wss。": "For your own reverse proxy or domain mapping: once set, the pairing QR code, aidb:// deep link and displayed address all use it (https recommended). Leave it empty to use this machine's LAN address. The mobile app needs no extra setup — an https address automatically switches to HTTPS + wss.",
+  "地址不合法：请填写完整的 http(s) URL": "Invalid address: enter a complete http(s) URL",
+  "只支持 http/https 地址": "Only http/https addresses are supported",
+  "地址过长": "Address is too long",
+  "已保存自定义地址": "Custom address saved",
+  "已恢复自动地址": "Restored the automatic address",
+  "恢复自动": "Restore auto",
+  "当前由环境变量 AIDB_PUBLIC_URL 指定（优先级最高），此处只读。": "Set by the AIDB_PUBLIC_URL environment variable (highest priority); read-only here.",
+  "安全提示：对外只暴露 Bridge，不要把数据库端口直接映射到公网；默认令牌只读，写权限在「设备」里单独开启。": "Security: expose only the Bridge, never map database ports to the internet; tokens are read-only by default — enable writes per device.",
+  "只检测到虚拟网卡地址（WSL / Hyper-V / VPN 等），手机通常连不上；请接入真实局域网，或在「自定义服务器地址」里填写域名/反代地址。": "Only virtual adapter addresses were found (WSL / Hyper-V / VPN, etc.), which phones usually cannot reach. Connect to a real LAN or enter a domain/reverse-proxy address under 'Custom server address'.",
+  "已请求固定端口 {0}，但该端口被占用，本次改用 {1}；释放端口后重启应用即可回到固定端口。": "Requested fixed port {0}, but it is occupied; using {1} this run. Free the port and restart the app to return to the fixed port."
 }

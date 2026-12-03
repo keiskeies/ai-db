@@ -8,6 +8,7 @@ const { spawn } = require('node:child_process');
 const { backupBeforeUpgrade, markVersion } = require('./upgrade.cjs');
 const { installMenu, configureAboutPanel } = require('./menu.cjs');
 const bridgeLan = require('./bridge-lan.cjs');
+const gatewayPort = require('./gateway-port.cjs');
 const remoteAccessWizard = require('./remote-access-wizard.cjs');
 const updater = require('./updater.cjs');
 const sshKeyImport = require('./ssh-key-import.cjs');
@@ -18,6 +19,11 @@ let mainWindow = null;
 // 网关端口/token 由主进程持有；token 只经现有 preload 的 gateway:event 通道送入渲染层内存，
 // 不放进页面 URL、localStorage 或 sessionStorage。窗口重载时由 dom-ready 重新交付。
 let gatewayInfo = null;
+// 固定端口（AIDB_PORT）被占用时回退随机端口的记录，供 Bridge 状态卡展示；
+// null = 未发生回退。不改配置文件、不改协议，只影响本次进程的提示。
+let gatewayPortFallback = null;
+// 启动互斥：崩溃自动重启与手动重启并发时只跑一轮，避免固定端口冲突时双 spawn。
+let gatewayStartup = null;
 // 主动退出（before-quit）置位：exit 回调据此区分「用户 quitting」与「意外崩溃」。
 let quitting = false;
 let restartTimer = null;
@@ -314,6 +320,7 @@ ipcMain.handle('bridge:get-lan', async (event) => {
   // 的几百毫秒）不报地址，否则界面会把一个还连不上的 0.0.0.0 当成已开放，用户照扫码必然失败。
   const port = gatewayInfo?.port ?? null;
   const up = lan.managed ? await bridgeListening(port) : true;
+  const addressReport = up ? bridgeLan.hostAddressReport() : { addresses: [], fallback: false };
   return {
     ok: true,
     up,
@@ -321,7 +328,11 @@ ipcMain.handle('bridge:get-lan', async (event) => {
     managed: lan.managed,
     host: up ? lan.host : null,
     port,
-    addresses: up ? bridgeLan.hostAddresses() : [],
+    addresses: addressReport.addresses,
+    // true = 只找到虚拟网卡地址（WSL/Hyper-V 等），界面要提示手机可能连不上。
+    addressFallback: addressReport.fallback,
+    // 固定端口被占回退随机的记录（{requested, port}），状态卡据此提示。
+    portFallback: gatewayPortFallback,
   };
 });
 
@@ -334,7 +345,18 @@ ipcMain.handle('bridge:set-lan', async (event, payload) => {
   const current = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
   if (!current.managed) return { ok: false, code: 'BRIDGE_LAN_MANAGED_BY_ENV' };
   if (current.mode === mode) {
-    return { ok: true, mode, managed: current.managed, host: current.host, up: true, port: gatewayInfo?.port ?? null, addresses: bridgeLan.hostAddresses() };
+    const sameReport = bridgeLan.hostAddressReport();
+    return {
+      ok: true,
+      mode,
+      managed: current.managed,
+      host: current.host,
+      up: true,
+      port: gatewayInfo?.port ?? null,
+      addresses: sameReport.addresses,
+      addressFallback: sameReport.fallback,
+      portFallback: gatewayPortFallback,
+    };
   }
   const previous = gatewayInfo;
   try {
@@ -358,6 +380,7 @@ ipcMain.handle('bridge:set-lan', async (event, payload) => {
   // host/port 一起回给界面：监听地址只能由主进程定，界面自己猜会出现「说开着、地址还是回环」。
   // up 恒为 true：能走到这里说明 restart 已探活通过，不带上它界面会一直停在「重启中」。
   const next = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
+  const nextReport = bridgeLan.hostAddressReport();
   return {
     ok: true,
     mode: next.mode,
@@ -365,26 +388,21 @@ ipcMain.handle('bridge:set-lan', async (event, payload) => {
     host: next.host,
     up: true,
     port: gatewayInfo?.port ?? null,
-    addresses: bridgeLan.hostAddresses(),
+    addresses: nextReport.addresses,
+    addressFallback: nextReport.fallback,
+    portFallback: gatewayPortFallback,
   };
 });
 
-// 外网访问向导（docs/28 D5）：读当前配置（env 优先）、测连通、写配置、清空撤销。
-// 写入/重启必须由主窗口发起——改公网地址等于改变配对二维码指向的地址，不能让任意子窗口改。
+// 自定义服务器地址（反代/域名映射）：读当前配置（env 优先）、写配置、清空撤销。
+// 只做格式/策略校验，不试连——用户的反代链路可能从本机测不通，试连失败不应阻断保存。
+// 写入/重启必须由主窗口发起——改地址等于改变配对二维码指向的地址，不能让任意子窗口改。
 ipcMain.handle('remote-access:get', async (event) => {
   if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
     return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
   }
   const { publicUrl, persisted, env } = remoteAccessWizard.readWizardConfig(app.getPath('userData'), process.env.AIDB_PUBLIC_URL);
   return { ok: true, publicUrl, persisted, env };
-});
-
-// 只测不写：UI 先「试连」，用户确认重启后再保存。探测只请求免鉴权 /api/health。
-ipcMain.handle('remote-access:test', async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
-    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
-  }
-  return remoteAccessWizard.testPublicReachability(String(payload?.publicUrl ?? ''));
 });
 
 ipcMain.handle('remote-access:set', async (event, payload) => {
@@ -396,7 +414,7 @@ ipcMain.handle('remote-access:set', async (event, payload) => {
     return { ok: false, code: 'REMOTE_ACCESS_URL_TOO_LONG' };
   }
   if (value) {
-    // 保存前复刻网关 publicUrlOf 的非 TLS 公网拒绝：写盘会让网关下次启动失败。
+    // 复刻网关 publicUrlOf 的校验（含非 TLS 公网拒绝）：写盘会让网关下次启动失败。
     const pattern = remoteAccessWizard.validatePublicUrlPattern(value);
     if (!pattern.ok) {
       return { ok: false, code: pattern.code, message: pattern.message };
@@ -420,16 +438,7 @@ ipcMain.handle('remote-access:clear', async (event) => {
   return { ok: true };
 });
 
-// Tailscale 地址探测（docs/28 D5 Tailscale 路径）：有则拿来填公网地址，没有也无妨。
-ipcMain.handle('remote-access:tailscale', async (event) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
-    return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
-  }
-  const ip = await remoteAccessWizard.detectTailscaleIp();
-  return { ok: true, ip };
-});
-
-// 重启 Bridge（向导保存/撤销公网地址后让新 env 生效）：端口与令牌沿用，代价是正在跑的 Agent 回合中断。
+// 重启 Bridge（自定义地址保存/撤销后让新 env 生效）：端口与令牌沿用，代价是正在跑的 Agent 回合中断。
 ipcMain.handle('bridge:restart', async (event) => {
   if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
     return { ok: false, code: 'BRIDGE_RESTART_UNAVAILABLE' };
@@ -669,10 +678,27 @@ function waitForBridgeReady(port, token, timeoutMs = 25000) {
         }, (res) => {
           res.on('error', retry);
           res.on('aborted', retry);
-          res.resume();
-          // /api/health 是公开 liveness；只有带本地凭据的 readiness 2xx 才可放行。
-          if (res.statusCode === 200) finish();
-          else retry();
+          // /api/health 是公开 liveness；只有带本地凭据的 readiness 2xx 才算就绪。
+          // 还必须校验响应体：端口被别的服务占用时，任意 200 不能冒充我们的 Bridge，
+          // 否则固定端口冲突会被误判为启动成功（回退逻辑也就永远不触发）。
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (body.length < 4096) body += chunk;
+          });
+          res.on('end', () => {
+            if (res.statusCode !== 200) {
+              retry();
+              return;
+            }
+            try {
+              const payload = JSON.parse(body);
+              if (payload && payload.ok === true) finish();
+              else retry();
+            } catch {
+              retry();
+            }
+          });
         });
       } catch {
         finish(new Error('Bridge did not become authenticated ready'));
@@ -872,6 +898,14 @@ async function restartGatewayForBinding(previous) {
 }
 
 async function startEmbeddedGateway(keep = {}) {
+  if (gatewayStartup) return gatewayStartup;
+  gatewayStartup = startEmbeddedGatewayInner(keep).finally(() => {
+    gatewayStartup = null;
+  });
+  return gatewayStartup;
+}
+
+async function startEmbeddedGatewayInner(keep = {}) {
   // macOS 关窗不退出应用，再激活时旧网关往往还活着：复用当前进程（端口/token 不变），
   // 杜绝重复 spawn 造成的孤儿进程。健康检查不过才杀掉重建。
   if (gatewayAlive() && gatewayInfo) {
@@ -885,9 +919,10 @@ async function startEmbeddedGateway(keep = {}) {
       stale.kill();
     }
   }
-  // keep：切换局域网绑定这类「同一个我要用」的重启，沿用上次的端口与令牌。
-  // 端口不变，渲染层的同源请求与窗口 origin 守卫都不受影响；令牌不变，正在跑的会话不用重新握手。
-  const port = Number.isInteger(keep.port) && keep.port > 0 ? keep.port : await getFreePort();
+  // 端口优先级：进程内重启沿用 keep（绑定切换/网关重启）→ 外部固定端口 AIDB_PORT
+  // （1..65535，反向代理要稳定上游）→ 内核随机分配。不设 AIDB_PORT 时与旧行为完全一致。
+  const resolved = gatewayPort.resolveGatewayPort(keep.port, process.env.AIDB_PORT);
+  let port = resolved.port ?? (await getFreePort());
   const token = typeof keep.token === 'string' && keep.token ? keep.token : crypto.randomBytes(24).toString('hex');
   const gatewayEntry = app.isPackaged
     ? path.join(process.resourcesPath, 'gateway', 'index.js')
@@ -908,12 +943,12 @@ async function startEmbeddedGateway(keep = {}) {
   const privateKeyDir = await ensurePrivateKeyDirectory(userData);
   await hardenExistingPrivateKeys(privateKeyDir);
   const defaultKnownHosts = path.join(app.getPath('home'), '.ssh', 'known_hosts');
-  const env = addPrivateKeyDirectory({
+  // AIDB_PORT 按每次尝试的端口注入（固定端口被占回退时要换值），其余环境变量固定。
+  const baseEnv = addPrivateKeyDirectory({
     ...process.env,
     NODE_ENV: 'production',
     AIDB_HOME: userData,
     AIDB_HOST: lan.host,
-    AIDB_PORT: String(port),
     AIDB_TOKEN: token,
     AIDB_STATIC_DIR: staticDir,
     AIDB_ALLOW_LOCAL_KEY: '1',
@@ -922,41 +957,91 @@ async function startEmbeddedGateway(keep = {}) {
     AIDB_PUBLIC_URL: remoteAccessWizard.resolvePublicUrl(userData, process.env.AIDB_PUBLIC_URL),
   }, userData);
   // 复用用户已有的 OpenSSH 信任库；文件不存在时保持未知主机拒绝，绝不自动信任。
-  if (!env.AIDB_SSH_KNOWN_HOSTS_FILE && fs.existsSync(defaultKnownHosts)) {
-    env.AIDB_SSH_KNOWN_HOSTS_FILE = defaultKnownHosts;
+  if (!baseEnv.AIDB_SSH_KNOWN_HOSTS_FILE && fs.existsSync(defaultKnownHosts)) {
+    baseEnv.AIDB_SSH_KNOWN_HOSTS_FILE = defaultKnownHosts;
   }
-  if (nodeBin) {
-    delete env.ELECTRON_RUN_AS_NODE;
-  } else {
-    env.ELECTRON_RUN_AS_NODE = '1';
-  }
-  gatewayProcess = spawn(nodeBin ?? process.execPath, nodeBin ? ['--openssl-legacy-provider', gatewayEntry] : [gatewayEntry], {
-    env,
-    stdio: 'ignore',
-    windowsHide: true,
-  });
-  const child = gatewayProcess;
-  gatewayInfo = { port, token };
-  const onGone = (reason) => {
-    // 只处理当前引用进程的退出：被替换的旧进程迟到的 exit 不能再触发一轮重启。
-    if (quitting || gatewayProcess !== child) return;
-    console.error('[desktop] gateway gone:', reason);
-    gatewayProcess = null;
-    scheduleGatewayRestart();
+
+  const spawnBridge = (bindPort) => {
+    const env = { ...baseEnv, AIDB_PORT: String(bindPort) };
+    if (nodeBin) {
+      delete env.ELECTRON_RUN_AS_NODE;
+    } else {
+      env.ELECTRON_RUN_AS_NODE = '1';
+    }
+    gatewayProcess = spawn(nodeBin ?? process.execPath, nodeBin ? ['--openssl-legacy-provider', gatewayEntry] : [gatewayEntry], {
+      env,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    const child = gatewayProcess;
+    gatewayInfo = { port: bindPort, token };
+    const onGone = (reason) => {
+      // 只处理当前引用进程的退出：被替换的旧进程迟到的 exit 不能再触发一轮重启。
+      if (quitting || gatewayProcess !== child) return;
+      console.error('[desktop] gateway gone:', reason);
+      gatewayProcess = null;
+      scheduleGatewayRestart();
+    };
+    child.on('exit', (code, signal) => onGone(`exit code=${code} signal=${signal}`));
+    child.on('error', (err) => onGone(`error ${err?.message ?? err}`));
+    return child;
   };
-  child.on('exit', (code, signal) => onGone(`exit code=${code} signal=${signal}`));
-  child.on('error', (err) => onGone(`error ${err?.message ?? err}`));
+
+  // 端口被占时网关会很快退出（EADDRINUSE）：进程一退立刻失败，而不是等满 25s 探活超时。
+  const waitReadyOrExit = (child, bindPort) => new Promise((resolve, reject) => {
+    let settled = false;
+    const onExit = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      reject(Object.assign(new Error(`gateway exited before ready (code=${code} signal=${signal})`), { code: 'GATEWAY_EXITED' }));
+    };
+    child.once('exit', onExit);
+    waitForBridgeReady(bindPort, token).then((info) => {
+      if (settled) return;
+      settled = true;
+      child.removeListener('exit', onExit);
+      resolve(info);
+    }, (err) => {
+      if (settled) return;
+      settled = true;
+      child.removeListener('exit', onExit);
+      reject(err);
+    });
+  });
+
+  const discardChild = (child) => {
+    if (gatewayProcess !== child) return;
+    gatewayProcess = null;
+    gatewayInfo = null;
+    child.kill();
+  };
+
+  let child = spawnBridge(port);
   try {
-    await waitForBridgeReady(port, token);
+    await waitReadyOrExit(child, port);
   } catch (err) {
     // 半启动进程不能继续占用端口或携带未交付的 token 进入下一轮复用。
-    if (gatewayProcess === child) {
-      gatewayProcess = null;
-      gatewayInfo = null;
-      child.kill();
+    discardChild(child);
+    // 固定端口被占不能拖垮启动：回退一次随机端口，并在 Bridge 状态卡上明示。
+    if (resolved.source === 'env') {
+      const requested = port;
+      const fallbackPort = await getFreePort();
+      console.error(`[desktop] fixed gateway port ${requested} unavailable, falling back to ${fallbackPort}:`, err?.message ?? err);
+      gatewayPortFallback = { requested, port: fallbackPort };
+      port = fallbackPort;
+      child = spawnBridge(port);
+      try {
+        await waitReadyOrExit(child, port);
+      } catch (fallbackErr) {
+        discardChild(child);
+        throw fallbackErr;
+      }
+    } else {
+      throw err;
     }
-    throw err;
   }
+  // 固定端口这次真正可用时清掉历史回退提示；keep 重启沿用现状。
+  if (resolved.source === 'env' && !gatewayPortFallback) gatewayPortFallback = null;
   // 恢复健康后退避复位：下一次意外崩溃从 1s 重新开始。
   restartDelay = 1000;
   if (app.isPackaged) markVersion(app.getPath('userData'), app.getVersion());

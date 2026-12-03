@@ -1186,7 +1186,7 @@ export function SettingsModal() {
                     {tr(" Bridge 承载数据库驱动、Agent 运行时与元数据。桌面端内置；移动端通过配对访问，会话与记忆跨端同步。 ")}</p>
                 </div>
                 <BridgeAccessCard />
-                <RemoteAccessGuide />
+                <CustomServerAddressCard />
                 <div className="setting-card">
                   <div className="row">
                     <KeyRound size={14} />
@@ -1531,6 +1531,12 @@ function BridgeAccessCard() {
             <p className="hint" style={{ color: 'var(--warning)' }}>{tr("本机没有检测到局域网 IPv4 地址：Bridge 已在所有网卡监听，但界面无法给出可分享地址。")}</p>
           )}
           <p className="hint" style={{ marginTop: 6 }}>{tr("手机与本机连同一个网络，在「扫码配对」里填上面任意一个地址；移动端「发现附近」现在也能自动找到本机（局域网发现只在非回环绑定时广播）。")}</p>
+          {info?.addressFallback ? (
+            <p className="hint" style={{ color: 'var(--warning)' }}>{tr("只检测到虚拟网卡地址（WSL / Hyper-V / VPN 等），手机通常连不上；请接入真实局域网，或在「自定义服务器地址」里填写域名/反代地址。")}</p>
+          ) : null}
+          {info?.portFallback ? (
+            <p className="hint" style={{ color: 'var(--warning)' }}>{tr("已请求固定端口 {0}，但该端口被占用，本次改用 {1}；释放端口后重启应用即可回到固定端口。", { 0: String(info.portFallback.requested), 1: String(info.portFallback.port) })}</p>
+          ) : null}
         </>
       ) : (
         <p className="hint" style={{ marginTop: 8 }}>{tr("当前只监听 127.0.0.1，手机与同网段设备都连不上。开放局域网后 Bridge 会监听 0.0.0.0 并给出可用地址；切换需要重启 Bridge。")}</p>
@@ -1545,32 +1551,30 @@ function BridgeAccessCard() {
 /** 外网访问向导（docs/28 D5）：Tailscale / Cloudflare Tunnel / 手动三条路径，
  * 每条都先连通性测试（只查免鉴权 /api/health），再保存为 AIDB_PUBLIC_URL，最后重启 Bridge 生效。
  */
-function RemoteAccessGuide() {
+/**
+ * 自定义服务器地址（反代 / 域名映射）：填了就替换配对二维码、aidb:// 深链与界面展示的地址；
+ * 留空则自动使用过滤后的局域网地址。AIDB_PUBLIC_URL 环境变量优先级最高（此时只读）。
+ * 只做格式校验，不试连：反代链路可能从本机测不通，试连失败不应阻断保存。
+ */
+function CustomServerAddressCard() {
   const notify = useApp((s) => s.notify);
   const pairing = useApp((s) => s.pairing);
   const startPairing = useApp((s) => s.startPairing);
-  const bridgeLan = desktopBridge?.bridgeLan;
   const remoteAccess = desktopBridge?.remoteAccess;
   const bridgeRestart = desktopBridge?.bridgeRestart;
   const [info, setInfo] = useState<RemoteAccessInfo | null>(null);
   const [draft, setDraft] = useState('');
-  const [tailscaleIp, setTailscaleIp] = useState<string | null>(null);
-  const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [probeOk, setProbeOk] = useState<string | null>(null);
 
   useEffect(() => {
     if (!remoteAccess) return;
     let alive = true;
-    void remoteAccess.get().then((info) => {
-      if (!alive || !info.ok) return;
-      setInfo(info);
-      setDraft(info.publicUrl ?? '');
+    void remoteAccess.get().then((next) => {
+      if (!alive || !next.ok) return;
+      setInfo(next);
+      setDraft(next.publicUrl ?? '');
     });
-    void remoteAccess.tailscale().then((result) => {
-      if (alive && result.ok && result.ip) setTailscaleIp(result.ip);
-    }).catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -1580,90 +1584,38 @@ function RemoteAccessGuide() {
 
   // env 指定（部署方）时不可修改、不可撤销，只展示。
   const envManaged = Boolean(info?.env);
-  const gatewayPort = window.location.port || '8787';
-  const tailscaleUrl = tailscaleIp ? `http://${tailscaleIp}:${gatewayPort}` : null;
-  const TUNNEL_CMD = `cloudflared tunnel --url http://127.0.0.1:${gatewayPort}`;
+  const saved = info?.publicUrl ?? '';
 
-  const test = async (value: string) => {
-    const url = value.trim();
-    setTesting(true);
-    setError('');
-    setProbeOk(null);
-    if (!url) {
-      setTesting(false);
-      return;
-    }
-    try {
-      const result = await remoteAccess.test(url);
-      if (result.ok) setProbeOk(url);
-      else setError(tr("连接失败：{0}", { 0: result.code ?? result.message ?? '' }));
-    } catch {
-      setError(tr("连接失败"));
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  const save = async () => {
+  const apply = async (value: string) => {
     if (saving) return;
-    const value = draft.trim();
-    // 手动路径要求 TLS（除非局域网/回环）；非 TLS 公网由网关 publicUrlOf 拒绝，这里提前提示。
-    if (value && /^https?:\/\//i.test(value)) {
-      const u = new URL(value);
-      if (u.protocol === 'http:' && !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/i.test(u.hostname)) {
-        setError(tr("公网访问必须使用 HTTPS；http 前缀只能用于局域网地址。"));
+    const trimmed = value.trim();
+    if (trimmed) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        setError(tr("地址不合法：请填写完整的 http(s) URL"));
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        setError(tr("只支持 http/https 地址"));
+        return;
+      }
+      if (trimmed.length > 2048) {
+        setError(tr("地址过长"));
         return;
       }
     }
     setSaving(true);
     setError('');
     try {
-      // D5：保存前先做一次连通性测试（只查免鉴权 /api/health），连不上就不写盘。
-      if (value) {
-        const probe = await remoteAccess.test(value);
-        if (!probe.ok) {
-          setError(tr("连接失败：{0}", { 0: probe.code ?? probe.message ?? '' }));
-          setSaving(false);
-          return;
-        }
-      }
-      const result = await remoteAccess.set(value);
+      const result = await remoteAccess.set(trimmed);
       if (!result.ok) {
-        setError(result.code ?? '');
-        setSaving(false);
+        setError(result.message ?? result.code ?? '');
         return;
       }
-      notify('success', value ? tr("已保存公网地址") : tr("已撤销公网地址"));
-      // 让新 env 生效：重启 Bridge（打断正在跑的 Agent 回合，与切换局域网一致）。
-      const restart = await bridgeRestart?.();
-      if (restart && !restart.ok) {
-        setError(tr("重启 Bridge 失败：{0}", { 0: restart.code ?? '' }));
-      }
-      const updated = await remoteAccess.get();
-      if (updated.ok) {
-        setInfo(updated);
-        setDraft(updated.publicUrl ?? '');
-      }
-      // 公网地址变了，配对二维码要重新生成。
-      if (pairing) void startPairing();
-    } catch {
-      setError(tr("保存失败"));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const clearPublic = async () => {
-    if (saving) return;
-    setSaving(true);
-    setError('');
-    try {
-      const result = await remoteAccess.set('');
-      if (!result.ok) {
-        setError(result.code ?? '');
-        return;
-      }
-      notify('success', tr("已撤销公网地址"));
+      notify('success', trimmed ? tr("已保存自定义地址") : tr("已恢复自动地址"));
+      // 让新 env 生效：重启 Bridge（端口与令牌沿用，正在跑的 Agent 回合会中断）。
       const restart = await bridgeRestart?.();
       if (restart && !restart.ok) setError(tr("重启 Bridge 失败：{0}", { 0: restart.code ?? '' }));
       const updated = await remoteAccess.get();
@@ -1671,6 +1623,7 @@ function RemoteAccessGuide() {
         setInfo(updated);
         setDraft(updated.publicUrl ?? '');
       }
+      // 地址变了，已展示的配对二维码要重新生成。
       if (pairing) void startPairing();
     } catch {
       setError(tr("保存失败"));
@@ -1679,100 +1632,43 @@ function RemoteAccessGuide() {
     }
   };
 
-  const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      notify('success', tr("已复制"));
-    } catch {
-      /* 剪贴板不可用时静默 */
-    }
-  };
-
   return (
-    <div className="setting-card" data-testid="remote-access-guide">
+    <div className="setting-card" data-testid="custom-server-card">
       <div className="row">
         <Globe size={14} style={{ color: 'var(--accent)' }} />
-        <strong style={{ fontSize: 12 }}>{tr("外网访问")}</strong>
+        <strong style={{ fontSize: 12 }}>{tr("自定义服务器地址")}</strong>
         <div className="spacer" />
-        {info?.publicUrl ? <span className="badge write">{tr("已配置")}</span> : <span className="badge read">{tr("未配置")}</span>}
+        {saved ? <span className="badge write">{tr("已生效")}</span> : <span className="badge read">{tr("自动")}</span>}
       </div>
       <p className="hint" style={{ marginTop: 8 }}>
-        {tr("让手机在外网也能连上 Bridge。向导会生成 AIDB_PUBLIC_URL 并固定配对二维码；不要把数据库端口直接暴露到公网。")}
+        {tr("给你自己搭建的反向代理 / 域名映射用：填了之后，配对二维码、aidb:// 深链与界面展示的地址都用它（推荐 https）；留空则自动使用本机局域网地址。手机端无需额外配置，扫到 https 地址会自动走 HTTPS + wss。")}
       </p>
-
-      {/* Tailscale（推荐） */}
-      <div style={{ marginTop: 10, padding: '8px 10px', border: '1px solid var(--border-subtle)', borderRadius: 8 }} data-testid="remote-path-tailscale">
-        <div className="row">
-          <span className="badge agent">{tr("推荐")}</span>
-          <strong style={{ fontSize: 12 }}>Tailscale</strong>
-          <div className="spacer" />
-          {tailscaleUrl ? (
-            <button className="btn small" disabled={envManaged} onClick={() => { setDraft(tailscaleUrl); setError(''); setProbeOk(null); void test(tailscaleUrl); }}>
-              {tr("填入我的 Tailscale 地址")}
-            </button>
-          ) : (
-            <span className="badge read">{tr("未检测到")}</span>
-          )}
-        </div>
-        <ol style={{ margin: '6px 0 0 18px', padding: 0, fontSize: 12, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 3 }}>
-          <li>{tr("电脑与手机都安装 Tailscale，并登录同一个账号。")}</li>
-          <li>{tr("打开上方「局域网访问」：Bridge 需要监听所有网卡（含 Tailscale 虚拟网卡）。")}</li>
-          <li>{tr("点击「填入我的 Tailscale 地址」并保存，手机在同一个 tailnet 内无需公网端口。")}</li>
-        </ol>
-        {tailscaleUrl ? <p className="hint" style={{ marginTop: 4, color: 'var(--agent)' }}><span className="mono">{tailscaleUrl}</span></p> : null}
-      </div>
-
-      {/* Cloudflare Tunnel */}
-      <div style={{ marginTop: 10, padding: '8px 10px', border: '1px solid var(--border-subtle)', borderRadius: 8 }} data-testid="remote-path-tunnel">
-        <div className="row">
-          <strong style={{ fontSize: 12 }}>Cloudflare Tunnel</strong>
-          <div className="spacer" />
-          <button className="icon-btn" title={tr("复制命令")} onClick={() => void copy(TUNNEL_CMD)}>
-            <ShieldCheck size={13} />
+      <div className="row" style={{ gap: 6, marginTop: 8 }}>
+        <input
+          className="mono"
+          style={{ flex: 1, fontSize: 11.5, padding: '5px 8px', background: 'var(--bg-app)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: 'inherit' }}
+          placeholder="https://www.demo.com"
+          value={draft}
+          onChange={(e) => { setDraft(e.target.value); setError(''); }}
+          disabled={envManaged}
+          spellCheck={false}
+          data-testid="custom-server-url-input"
+        />
+        <button className="btn small primary" onClick={() => void apply(draft)} disabled={saving || envManaged} data-testid="custom-server-save-btn">
+          {saving ? <Loader2 size={11} className="spin" /> : null} {tr("保存")}
+        </button>
+        {saved ? (
+          <button className="btn small" onClick={() => void apply('')} disabled={saving || envManaged} data-testid="custom-server-clear-btn">
+            {tr("恢复自动")}
           </button>
-        </div>
-        <p className="hint" style={{ marginTop: 6 }}>{tr("安装 cloudflared 后，在机器上运行（它会得到一个 https:// 公网地址，且已在 Cloudflare Access 后面要求登录）：")}</p>
-        <code className="mono" style={{ display: 'block', fontSize: 11, padding: '6px 8px', background: 'var(--bg-app)', borderRadius: 6, marginTop: 4 }}>{TUNNEL_CMD}</code>
-        <p className="hint" style={{ marginTop: 6 }}>{tr("把 cloudflared 输出的 https 地址填到下面的「公网地址」并保存；手机经由 Cloudflare 访问，不暴露数据库端口。")}</p>
+        ) : null}
       </div>
-
-      {/* 手动 */}
-      <div style={{ marginTop: 10 }} data-testid="remote-path-manual">
-        <div className="row" style={{ alignItems: 'center', gap: 8, marginBottom: 4 }}>
-          <strong style={{ fontSize: 12 }}>{tr("手动配置")}</strong>
-          <div className="spacer" />
-          {info?.publicUrl ? (
-            <button className="btn small danger" onClick={() => void clearPublic()} disabled={envManaged || saving}>
-              {tr("撤销")}
-            </button>
-          ) : null}
-        </div>
-        <p className="hint">{tr("填写公网地址（https://db.example.com）。保存后重启 Bridge 生效；非 TLS 的公网地址会被网关拒绝。")}</p>
-        <div className="row" style={{ gap: 6, marginTop: 6 }}>
-          <input
-            className="mono"
-            style={{ flex: 1, fontSize: 11.5, padding: '5px 8px', background: 'var(--bg-app)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: 'inherit' }}
-            placeholder="https://db.example.com"
-            value={draft}
-            onChange={(e) => { setDraft(e.target.value); setError(''); setProbeOk(null); }}
-            disabled={envManaged}
-            spellCheck={false}
-            data-testid="remote-url-input"
-          />
-          <button className="btn small" onClick={() => void test(draft)} disabled={testing || !draft.trim()} data-testid="remote-test-btn">
-            {testing ? <Loader2 size={11} className="spin" /> : null} {tr("试连")}
-          </button>
-          <button className="btn small primary" onClick={() => void save()} disabled={saving || envManaged} data-testid="remote-save-btn">
-            {saving ? <Loader2 size={11} className="spin" /> : null} {tr("保存")}
-          </button>
-        </div>
-        {error ? <p className="hint" style={{ marginTop: 6, color: 'var(--warning)' }} data-testid="remote-error">{error}</p> : null}
-        {probeOk ? <p className="hint" style={{ marginTop: 6, color: 'var(--accent)' }} data-testid="remote-probe-ok">{tr("能连上 {0}", { 0: probeOk })}</p> : null}
-      </div>
-
-      {/* 安全清单 */}
-      <p className="hint" style={{ marginTop: 10, color: 'var(--text-muted)' }}>
-        {tr("安全清单：默认只读令牌，写权限需在「设备」里单独开启；对外永远只暴露 Bridge（8787），不要把数据库端口直接暴露到公网；外网访问务必置于 TLS 反代（Tailscale / Cloudflare / nginx）之后。")}
+      {envManaged ? (
+        <p className="hint" style={{ marginTop: 6 }}>{tr("当前由环境变量 AIDB_PUBLIC_URL 指定（优先级最高），此处只读。")}</p>
+      ) : null}
+      {error ? <p className="hint" style={{ marginTop: 6, color: 'var(--warning)' }} data-testid="custom-server-error">{error}</p> : null}
+      <p className="hint" style={{ marginTop: 6, color: 'var(--text-muted)' }}>
+        {tr("安全提示：对外只暴露 Bridge，不要把数据库端口直接映射到公网；默认令牌只读，写权限在「设备」里单独开启。")}
       </p>
     </div>
   );

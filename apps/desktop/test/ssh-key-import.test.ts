@@ -348,11 +348,11 @@ test('ConnectionModal 保留手动路径/密码认证，导入取消与旧异步
 test('主进程启动时先创建受保护目录再追加网关允许根目录，known_hosts 逻辑保持独立', () => {
   const main = sourceText('../electron/main.cjs');
   const ensureAt = main.indexOf('await ensurePrivateKeyDirectory(userData)');
-  const envAt = main.indexOf('const env = addPrivateKeyDirectory(', ensureAt);
+  const envAt = main.indexOf('const baseEnv = addPrivateKeyDirectory(', ensureAt);
   const spawnAt = main.indexOf('gatewayProcess = spawn', envAt);
   assert.ok(ensureAt >= 0 && envAt > ensureAt && spawnAt > envAt);
-  assert.match(main, /!env\.AIDB_SSH_KNOWN_HOSTS_FILE && fs\.existsSync\(defaultKnownHosts\)/);
-  assert.match(main, /env\.AIDB_SSH_KNOWN_HOSTS_FILE = defaultKnownHosts/);
+  assert.match(main, /!baseEnv\.AIDB_SSH_KNOWN_HOSTS_FILE && fs\.existsSync\(defaultKnownHosts\)/);
+  assert.match(main, /baseEnv\.AIDB_SSH_KNOWN_HOSTS_FILE = defaultKnownHosts/);
 });
 
 test('新增私钥导入文案具有英文目录且中文源码可提取', () => {

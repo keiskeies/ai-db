@@ -135,8 +135,12 @@ export interface BridgeLanInfo {
   host?: string | null;
   /** 当前 Bridge 监听端口（重启前后不变）；尚未启动时为 null。 */
   port?: number | null;
-  /** 本机局域网 IPv4，供界面展示与复制。 */
+  /** 本机局域网 IPv4，供界面展示与复制；已过滤虚拟网卡/链路本地地址。 */
   addresses?: string[];
+  /** true = 只找到虚拟网卡地址（WSL/Hyper-V 等），手机很可能连不上，界面要标注。 */
+  addressFallback?: boolean;
+  /** 固定端口（AIDB_PORT）被占用后回退随机的记录，界面据此提示实际端口。 */
+  portFallback?: { requested: number; port: number } | null;
   code?: string;
 }
 
@@ -152,14 +156,11 @@ export interface DesktopBridge {
     get: () => Promise<BridgeLanInfo>;
     set: (mode: BridgeBindMode) => Promise<BridgeLanInfo>;
   };
-  /** 外网访问向导（docs/28 D5）：读写持久化 publicUrl + 连通性测试，全部由主进程执行。 */
+  /** 自定义服务器地址（反代/域名映射）：读写持久化 publicUrl，由主进程注入 AIDB_PUBLIC_URL。 */
   remoteAccess?: {
     get: () => Promise<RemoteAccessInfo>;
-    test: (publicUrl: string) => Promise<RemoteAccessProbeResult>;
     set: (publicUrl: string) => Promise<RemoteAccessSetResult>;
     clear: () => Promise<{ ok: boolean }>;
-    /** Tailscale 地址探测：取本机 tailnet IPv4，装/未登录时为 null。 */
-    tailscale: () => Promise<{ ok: boolean; ip?: string | null; code?: string }>;
   };
   /** 重启 Bridge：公网地址保存/撤销后让新 env 生效；正在跑的 Agent 回合会中断。 */
   bridgeRestart?: () => Promise<{ ok: boolean; port?: number | null; code?: string; message?: string }>;
@@ -174,11 +175,11 @@ export interface DesktopBridge {
 /** 外网访问向导当前状态：env 与向导持久化都读出来，界面据此决定可否修改。 */
 export interface RemoteAccessInfo {
   ok: boolean;
-  /** 生效中的公网地址：env 优先于向导持久化。 */
+  /** 生效中的自定义服务器地址：env 优先于本地持久化。 */
   publicUrl: string | null;
-  /** 向导自己持久化的地址；env 给出时以 env 为准。 */
+  /** 本地持久化的地址（旧版「外网访问」向导文件同名，继续兼容读取）；env 给出时以 env 为准。 */
   persisted?: string | null;
-  /** 来自进程环境变量的地址（部署方指定，界面只读）。 */
+  /** 来自进程环境变量 AIDB_PUBLIC_URL 的地址（部署方指定，界面只读）。 */
   env?: string | null;
   code?: string;
 }
@@ -186,10 +187,6 @@ export interface RemoteAccessInfo {
 export type RemoteAccessSetResult =
   | { ok: true; publicUrl: string | null }
   | { ok: false; code: string; message?: string };
-
-export type RemoteAccessProbeResult =
-  | { ok: true; status: number }
-  | { ok: false; code: string; message?: string; status?: number };
 
 export const desktopBridge: DesktopBridge | undefined = (window as unknown as { aidbDesktop?: DesktopBridge }).aidbDesktop;
 

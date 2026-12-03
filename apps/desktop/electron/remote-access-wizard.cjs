@@ -1,13 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const http = require('node:http');
-const https = require('node:https');
-const { execFile } = require('node:child_process');
 
 /**
- * 外网访问向导（docs/28 D5）：AIDB_PUBLIC_URL 由桌面端持久化为 userData 下的小文件，
- * 下次拉起 Bridge 时翻译成网关环境变量。只有本文件能写它；界面只能读写，永不直接改环境。
- * 写法与 bridge-lan.cjs 保持一致：先写临时文件再原子 rename，避免升级/崩溃留下半截配置。
+ * 自定义服务器地址（自行反向代理 / 域名映射）持久化。
+ *
+ * 历史兼容：旧版「外网访问向导」把地址也存在这个文件里，文件名和格式保持不变，
+ * 升级后已保存的地址继续被读取并注入 AIDB_PUBLIC_URL——不会静默丢配置。
+ * 只有本文件能写它；界面只能读写，永不直接改环境。先写临时文件再原子 rename。
  */
 
 const CONFIG_FILE = 'remote-access-wizard.json';
@@ -17,7 +16,7 @@ function configPath(userData) {
   return path.join(userData, CONFIG_FILE);
 }
 
-/** 读取向导配置；文件缺失/损坏都按「未配置」处理，绝不抛错污染主进程启动。 */
+/** 读取配置；文件缺失/损坏都按「未配置」处理，绝不抛错污染主进程启动。 */
 function readWizardConfig(userData, envPublicUrl) {
   const raw = typeof envPublicUrl === 'string' ? envPublicUrl.trim() : '';
   let persisted = null;
@@ -35,7 +34,7 @@ function readWizardConfig(userData, envPublicUrl) {
 function writeWizardConfig(userData, publicUrl) {
   const normalized = typeof publicUrl === 'string' ? publicUrl.trim() : '';
   if (normalized.length > MAX_URL_LENGTH) {
-    throw Object.assign(new Error('公网地址过长'), { code: 'REMOTE_ACCESS_URL_TOO_LONG' });
+    throw Object.assign(new Error('地址过长'), { code: 'REMOTE_ACCESS_URL_TOO_LONG' });
   }
   const target = configPath(userData);
   const tmp = `${target}.${process.pid}.tmp`;
@@ -44,52 +43,15 @@ function writeWizardConfig(userData, publicUrl) {
 }
 
 /**
- * 主线程（main.cjs spawn 网关前）把「向导配置 → AIDB_PUBLIC_URL」翻译成网关环境变量。
- * 只有配置存在才导出；不写空串（网关用空串会得到 undefined 之外的空值）。
+ * 主线程（main.cjs spawn 网关前）把配置翻译成网关环境变量 AIDB_PUBLIC_URL。
+ * 环境变量本身优先级最高；只有配置存在才导出，不写空串。
  */
 function resolvePublicUrl(userData, envPublicUrl) {
   const { publicUrl } = readWizardConfig(userData, envPublicUrl);
   return publicUrl ?? undefined;
 }
 
-/**
- * 连通性测试：拿「用户填的公网地址 + 配对码生成的二维码」是否可达。
- * 只请求免鉴权的 /api/health，不携带任何令牌/配对码到公网。
- */
-function testPublicReachability(publicUrl, { timeoutMs = 8000 } = {}) {
-  return new Promise((resolve) => {
-    let url;
-    try {
-      url = new URL(publicUrl);
-    } catch {
-      resolve({ ok: false, code: 'INVALID_URL', message: '地址不合法' });
-      return;
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      resolve({ ok: false, code: 'INVALID_PROTOCOL', message: '只支持 http/https' });
-      return;
-    }
-    if (url.username || url.password || url.search || url.hash) {
-      resolve({ ok: false, code: 'INVALID_URL', message: '地址不能携带凭据、查询或片段' });
-      return;
-    }
-    const healthUrl = new URL('/api/health', url);
-    const transport = healthUrl.protocol === 'https:' ? https : http;
-    const req = transport.get(healthUrl, { timeout: timeoutMs }, (res) => {
-      // 网关 /api/health 在路由白名单里无须鉴权；任何 2xx 都算连通。
-      res.resume();
-      resolve(res.statusCode >= 200 && res.statusCode < 300 ? { ok: true, status: res.statusCode } : { ok: false, code: `HTTP_${res.statusCode}`, status: res.statusCode });
-    });
-    req.on('timeout', () => {
-      req.destroy(Object.assign(new Error('timeout'), { code: 'REMOTE_ACCESS_TIMEOUT' }));
-    });
-    req.on('error', (err) => {
-      resolve({ ok: false, code: err?.code ?? 'REMOTE_ACCESS_FAILED', message: err?.message ?? String(err) });
-    });
-  });
-}
-
-/** 清空向导配置；下次启动 Bridge 不再注入 AIDB_PUBLIC_URL。未配置时返回 false。 */
+/** 清空配置；下次启动 Bridge 不再注入 AIDB_PUBLIC_URL。未配置时返回 false。 */
 function clearWizardConfig(userData) {
   try {
     fs.unlinkSync(configPath(userData));
@@ -100,45 +62,20 @@ function clearWizardConfig(userData) {
 }
 
 /**
- * Tailscale 路径（docs/28 D5）：调 `tailscale ip -4` 拿 MagicDNS 地址。不阻塞主进程；
- * Tailscale 没装/未登录/异常都返回 null，界面照常给出手动步骤。
- */
-function detectTailscaleIp() {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-    let child;
-    try {
-      child = execFile('tailscale', ['ip', '-4'], { timeout: 5000, windowsHide: true }, (err, stdout) => {
-        if (err) return finish(null);
-        const ip = String(stdout ?? '').trim().split(/\s+/)[0];
-        finish(ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) ? ip : null);
-      });
-    } catch {
-      finish(null);
-    }
-    setTimeout(() => finish(null), 5200);
-  });
-}
-
-/**
- * 保存前复刻网关 publicUrlOf 的「非 TLS 公网拒绝」判定（apps/gateway/src/config.ts 是权威，
- * 向导只是提前拦截，避免把会让网关启动失败的地址写盘）。私网/回环/CGNAT(Tailscale) 的
- * http 允许——那是配对二维码与局域网访问的合法场景。
+ * 保存前复刻网关 publicUrlOf 的校验（apps/gateway/src/config.ts 是权威）：
+ * 只接受合法的 http(s) URL，不允许凭据/查询/片段；非 TLS 的公网地址会被网关拒绝启动，
+ * 这里提前拦截。私网/回环/CGNAT(Tailscale) 的 http 允许——那是局域网与反代的合法场景。
+ * 注意：这里不做连通性探测——用户的反代链路可能从本机测不通，试连失败不应阻断保存。
  */
 function validatePublicUrlPattern(value) {
   let url;
   try {
     url = new URL(value);
   } catch {
-    return { ok: false, code: 'INVALID_URL', message: '地址不合法' };
+    return { ok: false, code: 'INVALID_URL', message: '地址不合法：请填写完整的 http(s) URL' };
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    return { ok: false, code: 'INVALID_PROTOCOL', message: '只支持 http/https' };
+    return { ok: false, code: 'INVALID_PROTOCOL', message: '只支持 http/https 地址' };
   }
   if (url.username || url.password || url.search || url.hash) {
     return { ok: false, code: 'INVALID_URL', message: '地址不能携带凭据、查询或片段' };
@@ -154,7 +91,7 @@ function validatePublicUrlPattern(value) {
   ) {
     return { ok: true };
   }
-  return { ok: false, code: 'REMOTE_ACCESS_HTTP_PUBLIC_DENIED', message: '公网访问必须使用 HTTPS（http 只允许局域网/Tailscale 私网地址）' };
+  return { ok: false, code: 'REMOTE_ACCESS_HTTP_PUBLIC_DENIED', message: '公网地址必须使用 HTTPS（http 只允许局域网/Tailscale 私网地址）' };
 }
 
 module.exports = {
@@ -163,8 +100,6 @@ module.exports = {
   readWizardConfig,
   writeWizardConfig,
   resolvePublicUrl,
-  testPublicReachability,
   clearWizardConfig,
-  detectTailscaleIp,
   validatePublicUrlPattern,
 };

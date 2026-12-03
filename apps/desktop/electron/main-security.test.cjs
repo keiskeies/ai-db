@@ -88,12 +88,25 @@ test('Bridge readiness retries a failed readiness check but never falls back to 
   const paths = [];
   await withServer((req, res) => {
     paths.push(req.url);
-    res.writeHead(paths.filter((value) => value === '/api/health/ready').length === 1 ? 503 : 200);
-    res.end('{}');
+    const first = paths.filter((value) => value === '/api/health/ready').length === 1;
+    res.writeHead(first ? 503 : 200, { 'content-type': 'application/json' });
+    res.end(first ? '{}' : '{"ok":true,"status":"alive"}');
   }, async (port) => {
     await wait(port, 'retry-token', 1500);
   });
   assert.deepEqual(paths, ['/api/health/ready', '/api/health/ready']);
+});
+
+test('Bridge readiness rejects a foreign 200 server that is not our gateway', async () => {
+  // 端口被别的服务占用时，对方对任意路径都回 200 也不能算就绪，
+  // 否则固定端口冲突会被误判成功，回退随机端口的逻辑永远不触发。
+  const wait = loadReadiness();
+  await withServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('x');
+  }, async (port) => {
+    await assert.rejects(wait(port, 'some-token', 400), /authenticated ready/);
+  });
 });
 
 test('Bridge readiness has a bounded timeout when the socket accepts but never responds', async () => {
@@ -128,7 +141,9 @@ test('Bridge startup and reuse both pass local credentials and discard a half-st
   const block = sourceBetween('async function startEmbeddedGateway', 'async function createWindow');
   assert.equal((block.match(/waitForBridgeReady\(/g) || []).length, 2);
   assert.match(block, /waitForBridgeReady\(gatewayInfo\.port, gatewayInfo\.token\)/);
-  assert.match(block, /waitForBridgeReady\(port, token\)/);
+  // 每次尝试的端口可能是 keep / 固定 AIDB_PORT / 回退随机，凭据始终配平。
+  assert.match(block, /waitForBridgeReady\(bindPort, token\)/);
+  assert.match(block, /gatewayPort\.resolveGatewayPort\(keep\.port, process\.env\.AIDB_PORT\)/);
   assert.doesNotMatch(block, /waitForHealth\(|\/api\/health[`'"]/);
   assert.match(block, /gatewayProcess = null;\s*gatewayInfo = null;\s*child\.kill\(\)/);
   assert.doesNotMatch(sourceBetween('function waitForBridgeReady', '// spawnSync'), /console\.(?:log|error|warn)/);
