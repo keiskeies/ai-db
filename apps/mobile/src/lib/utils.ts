@@ -61,8 +61,8 @@ ${message}`) : false);
       translate(title),
       translate(message),
       [
-        { text: '取消', style: 'cancel', onPress: () => resolve(false) },
-        { text: confirmLabel, style: 'destructive', onPress: () => resolve(true) },
+        { text: translate('取消'), style: 'cancel', onPress: () => resolve(false) },
+        { text: translate(confirmLabel), style: 'destructive', onPress: () => resolve(true) },
       ],
       { cancelable: true, onDismiss: () => resolve(false) },
     );
@@ -75,5 +75,5 @@ export function timeAgo(iso?: string): string {
   if (diff < 60_000) return translate('刚刚');
   if (diff < 3_600_000) return translate('{0} 分钟前', [Math.round(diff / 60_000)]);
   if (diff < 86_400_000) return translate('{0} 小时前', [Math.round(diff / 3_600_000)]);
-  return `${Math.round(diff / 86_400_000)} 天前`;
+  return translate('{0} 天前', [Math.round(diff / 86_400_000)]);
 }

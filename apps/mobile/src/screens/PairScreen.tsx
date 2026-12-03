@@ -5,16 +5,18 @@ import * as Linking from 'expo-linking';
 import type ZeroconfClass from 'react-native-zeroconf';
 import type { Service } from 'react-native-zeroconf';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { Lock, ScanLine, Search, Sparkles, X } from 'lucide-react-native';
+import { ChevronLeft, Lock, ScanLine, Search, Sparkles, X } from 'lucide-react-native';
 import { parsePairingPayload } from '@aidb/core';
-import { BridgeClient, claimPairing, normalizeBaseUrl, saveBridgeConfig, type BridgeConfig } from '../bridge';
+import { BridgeClient, claimPairing, normalizeBaseUrl, requestWithTimeout, saveBridgeConfig, type BridgeConfig } from '../bridge';
+import { isBridgeHealth } from '../lib/bridgePayload';
 import { colors } from '../theme';
+import { translate } from '../i18n';
 import { styles } from '../styles';
 import { Text, TextInput, BrandMark } from '../components/base';
 
-export function PairScreen({ onConnected }: { onConnected: (config: BridgeConfig) => void }) {
+export function PairScreen({ onConnected, initialUrl, onCancel }: { onConnected: (config: BridgeConfig) => void; initialUrl?: string; onCancel?: () => void }) {
   const insets = useSafeAreaInsets();
-  const [url, setUrl] = useState('http://192.168.1.10:8787');
+  const [url, setUrl] = useState(initialUrl ?? 'http://192.168.1.10:8787');
   const [method, setMethod] = useState<'pair' | 'token'>('pair');
   const [code, setCode] = useState('');
   const [token, setToken] = useState('');
@@ -170,16 +172,18 @@ export function PairScreen({ onConnected }: { onConnected: (config: BridgeConfig
     setError(null);
     try {
       const baseUrl = normalizeBaseUrl(url);
+      // 地址不可达时请求可能永不返回：配对/健康检查都带超时，按钮不能一直转圈。
       if (method === 'pair') {
         if (!/^\d{6}$/.test(code.trim())) throw new Error('请输入 6 位配对码');
-        const result = await claimPairing(baseUrl, code.trim(), Platform.OS);
+        const result = await requestWithTimeout(() => claimPairing(baseUrl, code.trim(), Platform.OS), 12000, '连接超时，请检查地址与网络后重试。');
         const cfg = { baseUrl, token: result.token, deviceId: result.device?.id };
         await saveBridgeConfig(cfg);
         onConnected(cfg);
       } else {
         if (!token.trim()) throw new Error('请输入访问令牌');
         const cfg = { baseUrl, token: token.trim() };
-        await new BridgeClient(cfg).health();
+        const health = await requestWithTimeout(() => new BridgeClient(cfg).health(), 12000, '连接超时，请检查地址与网络后重试。');
+        if (!isBridgeHealth(health)) throw new Error('该地址不是 AiDB Bridge');
         await saveBridgeConfig(cfg);
         onConnected(cfg);
       }
@@ -192,8 +196,21 @@ export function PairScreen({ onConnected }: { onConnected: (config: BridgeConfig
 
   return (
     <KeyboardAvoidingView style={{ flex: 1, backgroundColor: colors.bg }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      {onCancel ? (
+        <Pressable
+          testID="m-pair-back"
+          onPress={onCancel}
+          hitSlop={12}
+          accessibilityLabel={translate('返回')}
+          style={{ position: 'absolute', top: insets.top + 10, left: 12, zIndex: 10, padding: 6 }}
+        >
+          <ChevronLeft size={22} color={colors.text} />
+        </Pressable>
+      ) : null}
       <ScrollView contentContainerStyle={[styles.pairWrap, { paddingTop: insets.top + 40, paddingBottom: insets.bottom + 30 }]} keyboardShouldPersistTaps="handled">
-        <BrandMark size={64} />
+        <View style={{ alignSelf: 'center' }}>
+          <BrandMark size={64} />
+        </View>
         <Text style={styles.pairTitle}>AiDB Studio</Text>
         <Text style={styles.pairSubtitle}>移动端通过 Bridge 安全访问数据库。会话、记忆与桌面端同步。</Text>
 
@@ -252,7 +269,7 @@ export function PairScreen({ onConnected }: { onConnected: (config: BridgeConfig
                 placeholder="000000"
                 placeholderTextColor={colors.muted}
               />
-              <Text style={styles.hint}>在桌面端打开「设置 → Bridge → 为移动端配对」生成，5 分钟内有效。</Text>
+              <Text style={styles.hint}>在桌面端「设置 → Bridge」点「开始配对」生成，1 分钟内有效。</Text>
             </>
           ) : (
             <>

@@ -7,7 +7,10 @@ import { StatusBar } from 'expo-status-bar';
 import * as ImagePicker from 'expo-image-picker';
 
 import type { PermissionMode, TableInfo } from '@aidb/core';
-import { BridgeClient, clearBridgeConfig, type BridgeConfig, type DataPage } from './src/bridge';
+import { BridgeClient, clearBridgeConfig, requestWithTimeout, saveBridgeConfig, type BridgeConfig, type DataPage } from './src/bridge';
+import { nextConfigForServer } from './src/lib/serverChange';
+import { isBridgeHealth } from './src/lib/bridgePayload';
+import type { LocalePreference } from './src/lib/localePreference';
 import { colors, type ThemeResolved } from './src/theme';
 import type { Locale } from './src/i18n';
 import { styles } from './src/styles';
@@ -17,7 +20,8 @@ import { BrandMark } from './src/components/base';
 
 import { BottomTabs } from './src/components/BottomTabs';
 import { TopBar } from './src/components/TopBar';
-import { LoadingSplash, ErrorSplash } from './src/components/Splash';
+import { ConnectionSplash } from './src/components/Splash';
+import { ErrorBoundary } from './src/components/ErrorBoundary';
 import { ToolsRouter } from './src/components/ToolsRouter';
 
 import { ChartInsightContext } from './src/components/chart/ChartInsightContext';
@@ -53,17 +57,42 @@ import { useChatScroll } from './src/hooks/useChatScroll';
 import { useMemories } from './src/hooks/useMemories';
 
 export default function App() {
-  const { themeMode, setThemeMode, resolvedTheme, locale, setLocale: setLocaleState } = useThemeLocale();
+  const { themeMode, setThemeMode, resolvedTheme, locale, localePreference, setLocalePreference } = useThemeLocale();
   return (
     <SafeAreaProvider>
       <StatusBar style={resolvedTheme === 'light' ? 'dark' : 'light'} />
-      <Root themeMode={themeMode} resolvedTheme={resolvedTheme} onThemeMode={setThemeMode} locale={locale} onLocale={setLocaleState} />
+      <ErrorBoundary>
+        <Root
+          themeMode={themeMode}
+          resolvedTheme={resolvedTheme}
+          onThemeMode={setThemeMode}
+          locale={locale}
+          localePreference={localePreference}
+          onLocalePreference={setLocalePreference}
+        />
+      </ErrorBoundary>
     </SafeAreaProvider>
   );
 }
 
-function Root({ themeMode, resolvedTheme, onThemeMode, locale, onLocale }: { themeMode: 'dark' | 'light' | 'system'; resolvedTheme: ThemeResolved; onThemeMode: (mode: 'dark' | 'light' | 'system') => void; locale: Locale; onLocale: (locale: Locale) => void }) {
+function Root({
+  themeMode,
+  resolvedTheme,
+  onThemeMode,
+  locale,
+  localePreference,
+  onLocalePreference,
+}: {
+  themeMode: 'dark' | 'light' | 'system';
+  resolvedTheme: ThemeResolved;
+  onThemeMode: (mode: 'dark' | 'light' | 'system') => void;
+  locale: Locale;
+  localePreference: LocalePreference;
+  onLocalePreference: (preference: LocalePreference) => void;
+}) {
   const { config, setConfig, ready } = useBridgeConfig();
+  // 重新配对入口（来自设置页「重新扫码配对」或改变地址后旧令牌不通）：预填地址覆盖在配对页。
+  const [rePair, setRePair] = useState<{ url?: string } | null>(null);
 
   if (!ready) {
     return (
@@ -74,7 +103,38 @@ function Root({ themeMode, resolvedTheme, onThemeMode, locale, onLocale }: { the
     );
   }
 
+  if (rePair) {
+    return (
+      <PairScreen
+        initialUrl={rePair.url}
+        onCancel={config ? () => setRePair(null) : undefined}
+        onConnected={async (cfg) => {
+          setRePair(null);
+          setConfig(cfg);
+        }}
+      />
+    );
+  }
+
   if (!config) return <PairScreen onConnected={(cfg) => setConfig(cfg)} />;
+
+  // 改服务器地址：同一网关换域名/反代地址时旧令牌仍有效，探活通过即重连；
+  // 连不上说明是另一个网关，切到配对页预填该地址重新 claim。
+  const changeServer = async (rawUrl: string) => {
+    const next = nextConfigForServer(config, rawUrl);
+    try {
+      // 健康检查必须带超时；还要确认对端确实是 AiDB Bridge（任意 200 的站点不算）。
+      const health = await requestWithTimeout(() => new BridgeClient(next).health(), 8000, '连接超时');
+      if (!isBridgeHealth(health)) throw new Error('该地址不是 AiDB Bridge');
+      await saveBridgeConfig(next);
+      setConfig(next);
+      return { ok: true };
+    } catch {
+      setRePair({ url: next.baseUrl });
+      return { ok: false };
+    }
+  };
+
   return (
     <Main
       config={config}
@@ -82,7 +142,10 @@ function Root({ themeMode, resolvedTheme, onThemeMode, locale, onLocale }: { the
       resolvedTheme={resolvedTheme}
       onThemeMode={onThemeMode}
       locale={locale}
-      onLocale={onLocale}
+      localePreference={localePreference}
+      onLocalePreference={onLocalePreference}
+      onChangeServer={changeServer}
+      onRepair={(url) => setRePair({ url })}
       onDisconnect={async () => {
         await clearBridgeConfig();
         setConfig(null);
@@ -91,7 +154,29 @@ function Root({ themeMode, resolvedTheme, onThemeMode, locale, onLocale }: { the
   );
 }
 
-function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, locale, onLocale }: { config: BridgeConfig; onDisconnect: () => void; themeMode: 'dark' | 'light' | 'system'; resolvedTheme: ThemeResolved; onThemeMode: (mode: 'dark' | 'light' | 'system') => void; locale: Locale; onLocale: (locale: Locale) => void }) {
+function Main({
+  config,
+  onDisconnect,
+  themeMode,
+  resolvedTheme,
+  onThemeMode,
+  locale,
+  localePreference,
+  onLocalePreference,
+  onChangeServer,
+  onRepair,
+}: {
+  config: BridgeConfig;
+  onDisconnect: () => void;
+  themeMode: 'dark' | 'light' | 'system';
+  resolvedTheme: ThemeResolved;
+  onThemeMode: (mode: 'dark' | 'light' | 'system') => void;
+  locale: Locale;
+  localePreference: LocalePreference;
+  onLocalePreference: (preference: LocalePreference) => void;
+  onChangeServer: (url: string) => Promise<{ ok: boolean }>;
+  onRepair: (url?: string) => void;
+}) {
   const insets = useSafeAreaInsets();
   const client = useMemo(() => new BridgeClient(config), [config]);
   const [tab, setTab] = useState<TabKey>('chat');
@@ -149,7 +234,7 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
   // 口径澄清（docs/28 C2）：待答的那张卡由底部弹层提出来问。审批优先——审批拦的是「要不要执行」，
   // 两层弹层叠在一起会分不清先答哪个。「收起」只针对这一张卡，卡还留在对话流里能重新叫起。
   const [clarifyDismissedId, setClarifyDismissedId] = useState<string | null>(null);
-  const pendingClarify = busy && !approval ? live?.clarifications.find((item) => !item.answer) : undefined;
+  const pendingClarify = busy && !approval ? live?.clarifications?.find((item) => !item.answer) : undefined;
   const askClarify = () => setClarifyDismissedId(null);
 
   const scopeLockedRef = useRef(false);
@@ -247,9 +332,19 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
     setRefreshing(false);
   };
 
-  if (loading) return <LoadingSplash />;
-
-  if (error) return <ErrorSplash error={error} bootstrap={bootstrap} onDisconnect={onDisconnect} />;
+  if (loading || error) {
+    return (
+      <ConnectionSplash
+        loading={loading}
+        error={error}
+        bootstrap={bootstrap}
+        onDisconnect={onDisconnect}
+        baseUrl={config.baseUrl}
+        onChangeServer={onChangeServer}
+        onRepair={() => onRepair(config.baseUrl)}
+      />
+    );
+  }
 
   const connName = activeConnection?.name ?? '未选择连接';
   const provider = boot?.settings.agent.provider === 'local' ? 'Local' : boot?.settings.agent.provider;
@@ -402,7 +497,7 @@ function Main({ config, onDisconnect, themeMode, resolvedTheme, onThemeMode, loc
         ) : null}
 
         {tab === 'me' && mePage === 'settings' ? (
-          <SettingsScreen client={client} boot={boot} config={config} mode={mode} connected={connected} onDisconnect={onDisconnect} onMode={setMode} themeMode={themeMode} resolvedTheme={resolvedTheme} onThemeMode={onThemeMode} locale={locale} onLocale={onLocale} onBack={() => setMePage(null)} canManageHost={canManageHost} />
+          <SettingsScreen client={client} boot={boot} config={config} mode={mode} connected={connected} onDisconnect={onDisconnect} onMode={setMode} themeMode={themeMode} resolvedTheme={resolvedTheme} onThemeMode={onThemeMode} locale={locale} localePreference={localePreference} onLocalePreference={onLocalePreference} onChangeServer={onChangeServer} onRepair={onRepair} onBack={() => setMePage(null)} canManageHost={canManageHost} />
         ) : null}
 
         {tab === 'me' && !mePage ? (
