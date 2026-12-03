@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import type { NextFunction, Request, Response } from 'express';
 import { classifySql, engineMeta, engineUsesSchema, isSqlEngine, type ConnectionConfig } from '@aidb/core';
@@ -149,17 +150,100 @@ export function localIp(): string {
   return lanAddresses()[0] ?? '127.0.0.1';
 }
 
-/** 本机所有非回环 IPv4，按稳定顺序返回；多网卡（有线 + 无线）时手机自己挑能连通的那一个。 */
+/**
+ * 虚拟网卡按「接口名特征」识别，绝不按 IP 段判断——172.16/12 等私有网段
+ * 完全可能是企业真实局域网。各平台命名差异大，这里合并常见特征：
+ * - Windows: vEthernet (Hyper-V/WSL)、Tailscale、TAP、Npcap…
+ * - macOS: utun/awdl/llw/bridge/vmnet/vmenet/anpi/gif/stf…
+ * - Linux: docker0/veth/br-/virbr/cni/vnet/wg0/tun0/tap0/tailscale0…
+ */
+const VIRTUAL_INTERFACE_HINTS = [
+  'vethernet', 'hyper-v', 'wsl',
+  'docker', 'veth', 'br-', 'bridge', 'virbr', 'cni', 'flannel', 'kube', 'vnet',
+  'vmware', 'virtualbox', 'vbox', 'vmnet', 'vmenet',
+  'tun', 'tap', 'wintun', 'npcap',
+  'tailscale', 'wireguard', 'zerotier', 'openvpn', 'clash', 'vpn',
+  'utun', 'awdl', 'llw', 'anpi', 'gif', 'stf',
+  'loopback', 'virtual',
+];
+
+function isVirtualInterface(name: string): boolean {
+  const n = name.toLowerCase();
+  // Linux WireGuard 接口按 wg0/wg1 命名，单独用前缀判定，避免宽泛子串误伤。
+  if (/^wg\d*$/.test(n)) return true;
+  return VIRTUAL_INTERFACE_HINTS.some((hint) => n.includes(hint));
+}
+
+/**
+ * 链路本地（169.254/16，RFC 3927 APIPA）不是私有网段，而是「没有 DHCP 时自动生成、
+ * 不能跨网段路由」的地址，任何平台都不可能被手机访问。协议级判定，不按段猜网卡。
+ */
+function isUnreachableLinkLocal(address: string): boolean {
+  return address.startsWith('169.254.');
+}
+
+/** 无线优先只做排序提示（各平台命名不同，识别不到就当有线，稳定排序兜底）。 */
+function isWirelessInterface(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.includes('wlan') || n.includes('wi-fi') || n.includes('wifi') || n.includes('无线') || n.includes('airport');
+}
+
+/** 默认路由出口地址：UDP connect 不发包，只让内核选出口网卡（三平台一致）。 */
+function defaultRouteAddress(): string | undefined {
+  try {
+    const socket = createSocket('udp4');
+    try {
+      socket.connect(53, '8.8.8.8');
+      return socket.address().address;
+    } finally {
+      socket.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 候选过滤：先排除虚拟网卡与链路本地地址；若一个物理网卡都不剩，
+ * 退回非链路本地的全部地址（含虚拟网卡），保证二维码永远能生成、不阻塞配对。
+ */
+export function usableLanEntries(entries: Array<{ address: string; iface: string }>): Array<{ address: string; iface: string }> {
+  const physical = entries.filter((entry) => !isVirtualInterface(entry.iface) && !isUnreachableLinkLocal(entry.address));
+  if (physical.length) return physical;
+  return entries.filter((entry) => !isUnreachableLinkLocal(entry.address));
+}
+
+/** 纯排序：无线优先、默认路由加权；同分按地址稳定排序（不按网段判断）。 */
+function addressScore(address: string, iface: string, defaultAddress?: string): number {
+  const rank = isWirelessInterface(iface) ? 0 : 100;
+  return rank + (defaultAddress && address === defaultAddress ? -20 : 0);
+}
+
+/** 纯排序便于测试：按“手机最可能连通”的顺序返回去重后的地址（入参应已过滤）。 */
+export function rankLanAddresses(entries: Array<{ address: string; iface: string }>, defaultAddress?: string): string[] {
+  return entries
+    .slice()
+    .sort((x, y) => addressScore(x.address, x.iface, defaultAddress) - addressScore(y.address, y.iface, defaultAddress) || x.address.localeCompare(y.address))
+    .map((entry) => entry.address)
+    .filter((address, index, all) => all.indexOf(address) === index);
+}
+
+/** 本机所有非回环 IPv4，按“手机最可能连通”的顺序返回；多网卡（有线 + 无线）时二维码与提示拿第一个。 */
 export function lanAddresses(): string[] {
   const nets = networkInterfaces() as Record<string, Array<{ family: string; internal: boolean; address: string }> | undefined>;
-  const out: string[] = [];
-  for (const list of Object.values(nets)) {
+  const entries: Array<{ address: string; iface: string }> = [];
+  for (const [name, list] of Object.entries(nets)) {
     for (const net of list ?? []) {
-      if (net.family === 'IPv4' && !net.internal && !out.includes(net.address)) out.push(net.address);
+      if (net.family === 'IPv4' && !net.internal) entries.push({ address: net.address, iface: name });
     }
   }
-  // networkInterfaces() 的顺序随网卡枚举变化，排序后二维码与界面提示不会莫名换地址。
-  return out.sort();
+  // networkInterfaces() 的顺序随网卡枚举变化，排序后二维码与界面提示不会莫名换地址；
+  // 识别逻辑抛错时退回原始候选，绝不阻塞配对二维码生成。
+  try {
+    return rankLanAddresses(usableLanEntries(entries), defaultRouteAddress());
+  } catch {
+    return rankLanAddresses(entries);
+  }
 }
 
 /**
