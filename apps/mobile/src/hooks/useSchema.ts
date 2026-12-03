@@ -39,7 +39,7 @@ export function useSchema(client: BridgeClient, { setPicker, setSelectedTable, s
     });
   };
 
-  const activeConnection = connections.find((c) => c.id === activeConnectionId);
+  const activeConnection = (connections ?? []).find((c) => c.id === activeConnectionId);
 
   useEffect(() => {
     activeConnectionIdRef.current = activeConnectionId;
@@ -96,7 +96,7 @@ export function useSchema(client: BridgeClient, { setPicker, setSelectedTable, s
       const wasReady = databaseReadyForRef.current === activeConnectionId;
       const currentDatabase = activeDatabaseRef.current;
       setDatabases(list);
-      const conn = connections.find((item) => item.id === activeConnectionId);
+      const conn = (connections ?? []).find((item) => item.id === activeConnectionId);
       const preferredSession = preferredDatabaseRef.current;
       preferredDatabaseRef.current = undefined;
       const preferred =

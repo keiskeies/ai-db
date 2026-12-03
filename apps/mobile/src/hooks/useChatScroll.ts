@@ -22,7 +22,7 @@ export function useChatScroll({ live, messages, sessionId, busy }: { live: LiveT
     if (!stickRef.current) return;
     const timer = setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 60);
     return () => clearTimeout(timer);
-  }, [live?.text, live?.tools.length, live?.status, live?.plan, messages.length]);
+  }, [live?.text, live?.tools?.length, live?.status, live?.plan, messages.length]);
 
   // 新一轮开始：无论此前停在哪里都回到最新输出。
   useEffect(() => {

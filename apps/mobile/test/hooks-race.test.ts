@@ -1013,6 +1013,8 @@ test('bootstrap 后续刷新不跳回首连接，运行或 mutation 锁期间不
       { id: 'conn-b', name: 'B' },
     ],
     sessions: [],
+    // bootstrap 现在会校验返回形状（必须是真正的 AiDB 网关数据）。
+    settings: { agent: { model: 'test-model' } },
   };
   const runner = new HookRunner(() => useBootstrap({
     bootstrap: () => ++bootstrapCalls === 1 ? initial.promise : Promise.resolve(data),
