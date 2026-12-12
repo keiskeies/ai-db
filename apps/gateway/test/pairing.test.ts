@@ -117,19 +117,6 @@ test('/pair/claim 对同一来源限流：10 次后返回 429', async () => {
   assert.match(blocked.headers.get('retry-after') ?? '', /^\d+$/);
 });
 
-test('MCP pairing endpoints create a read-only device', async () => {
-  const started = await primary.api('/pair/mcp/start', { method: 'POST', headers: { 'x-forwarded-for': '10.0.0.20' } });
-  const claimed = await primary.api('/pair/mcp/claim', {
-    method: 'POST',
-    headers: { 'x-forwarded-for': '10.0.0.20' },
-    body: JSON.stringify({ code: started.body.code, deviceName: 'Claude Code', platform: 'claude-code' }),
-  });
-  assert.equal(claimed.status, 200, JSON.stringify(claimed.body));
-  assert.equal(claimed.body.device.scope, 'mcp:readonly');
-  const devices = await primary.api('/devices');
-  assert.ok(devices.body.devices.some((device: { id: string; scope: string }) => device.id === claimed.body.device.id && device.scope === 'mcp:readonly'));
-});
-
 test('mobile pairing endpoints create a default-deny device', async () => {
   const started = await primary.api('/pair/start', { method: 'POST', headers: { 'x-forwarded-for': '10.0.0.21' } });
   const claimed = await primary.api('/pair/claim', {
@@ -166,22 +153,22 @@ test('配对码为 6 位数字且由 CSPRNG 生成', () => {
   assert.ok(codes.size > 150, '200 次生成应有足够随机性，实际唯一值: ' + codes.size);
 });
 
-test('配对码有效期为 60 秒且两个 start 端点都返回 expiresIn=60', async () => {
-  const mcp = await primary.api('/pair/mcp/start', { method: 'POST', headers: { 'x-forwarded-for': '10.0.0.30' } });
-  assert.equal(mcp.status, 200, JSON.stringify(mcp.body));
-  assert.equal(mcp.body.expiresIn, 60);
+test('配对码有效期为 60 秒且移动端 / CLI 两个 start 端点都返回 expiresIn=60', async () => {
+  const cli = await primary.api('/pair/cli/start', { method: 'POST', headers: { 'x-forwarded-for': '10.0.0.30' } });
+  assert.equal(cli.status, 200, JSON.stringify(cli.body));
+  assert.equal(cli.body.expiresIn, 60);
   const mobile = await primary.api('/pair/start', { method: 'POST', headers: { 'x-forwarded-for': '10.0.0.31' } });
   assert.equal(mobile.status, 200, JSON.stringify(mobile.body));
   assert.equal(mobile.body.expiresIn, 60);
 });
 
-test('MCP start 返回网关自身监听地址，不受请求 Host 影响', async () => {
-  const res = await primary.api('/pair/mcp/start', {
+test('CLI start 返回网关自身监听地址，不受请求 Host 影响', async () => {
+  const res = await primary.api('/pair/cli/start', {
     method: 'POST',
     headers: { 'x-forwarded-for': '10.0.0.32', host: 'localhost:5180' },
   });
   assert.equal(res.status, 200, JSON.stringify(res.body));
-  // 浏览器经 Vite 代理访问时 Host 是前端 5173/5180；MCP CLI 要的是网关自身端口。
+  // 浏览器经 Vite 代理访问时 Host 是前端 5173/5180；出站客户端要的是网关自身端口。
   assert.doesNotMatch(String(res.body.url), /:5180|:5173/);
   const actualPort = Number(new URL(String(res.body.url)).port);
   assert.ok(actualPort > 0 && actualPort !== 5180 && actualPort !== 5173, `url=${res.body.url}`);

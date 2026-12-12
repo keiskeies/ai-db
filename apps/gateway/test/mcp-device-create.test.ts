@@ -64,6 +64,13 @@ test('POST /devices/mcp with allowWrite yields mcp:write', async () => {
   assert.equal(created.body.device?.scope, 'mcp:write');
 });
 
+test('legacy /pair/mcp endpoints are gone', async () => {
+  const start = await g.api('/pair/mcp/start', { method: 'POST', body: '{}' });
+  assert.equal(start.status, 404);
+  const claim = await g.api('/pair/mcp/claim', { method: 'POST', body: '{}' });
+  assert.equal(claim.status, 404);
+});
+
 test('features.mcp=false disables POST /devices/mcp', async () => {
   const saved = g.gateway.store.getSettings();
   g.gateway.store.saveSettings({ ...saved, features: { ...saved.features, mcp: false } });

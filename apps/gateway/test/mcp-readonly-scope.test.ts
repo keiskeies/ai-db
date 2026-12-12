@@ -41,11 +41,11 @@ const api = (path: string, init: RequestInit = {}, token = TOKEN) =>
     headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...(init.headers ?? {}) },
   });
 
-async function claim(scope?: string): Promise<{ token: string; id: string }> {
-  // MCP 专用链路：/pair/mcp/start + /pair/mcp/claim，scope 由服务端硬编码。
-  const started = await api(scope ? '/pair/mcp/start' : '/pair/start', { method: 'POST' });
+async function claim(scope?: 'mcp:readonly' | 'mcp:write'): Promise<{ token: string; id: string }> {
+  if (scope) return claimMcp(scope);
+  const started = await api('/pair/start', { method: 'POST' });
   const s = (await started.json()) as { code: string };
-  const res = await api(scope ? '/pair/mcp/claim' : '/pair/claim', {
+  const res = await api('/pair/claim', {
     method: 'POST',
     body: JSON.stringify({ code: s.code, deviceName: 'test', platform: 'test' }),
   });
@@ -54,16 +54,18 @@ async function claim(scope?: string): Promise<{ token: string; id: string }> {
   return { token: body.token, id: body.device.id };
 }
 
-/** mcp:write：/pair/mcp/start 传 allowWrite 生成「可写」配对码，claim 后拿到的 scope 应为 mcp:write。 */
-async function claimMcpWrite(): Promise<{ token: string; id: string }> {
-  const started = await api('/pair/mcp/start', { method: 'POST', body: JSON.stringify({ allowWrite: true }) });
-  const s = (await started.json()) as { code: string };
-  const body = (await (await api('/pair/mcp/claim', {
-    method: 'POST',
-    body: JSON.stringify({ code: s.code, deviceName: 'test-write', platform: 'test' }),
-  })).json()) as { token: string; device: { scope?: string; id: string } };
-  assert.equal(body.device.scope, 'mcp:write');
+/** MCP scope 由 admin 主令牌走 POST /devices/mcp 直接签发，scope 仍由服务端决定。 */
+async function claimMcp(scope: 'mcp:readonly' | 'mcp:write'): Promise<{ token: string; id: string }> {
+  const res = await api('/devices/mcp', { method: 'POST', body: JSON.stringify({ allowWrite: scope === 'mcp:write' }) });
+  const body = (await res.json()) as { token: string; device: { scope?: string; id: string } };
+  assert.equal(res.status, 200, JSON.stringify(body));
+  assert.equal(body.device.scope, scope);
   return { token: body.token, id: body.device.id };
+}
+
+/** mcp:write：allowWrite=true 直建可写设备。 */
+async function claimMcpWrite(): Promise<{ token: string; id: string }> {
+  return claimMcp('mcp:write');
 }
 
 test('mcp:readonly token can only reach the read-only MCP bridge', async () => {

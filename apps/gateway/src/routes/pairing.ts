@@ -131,15 +131,6 @@ export function createPairingRouter(deps: ApiDeps): Router {
   router.post('/pair/start', startPair(deps.pairCodes, 'start', true));
   router.post('/pair/claim', claimPair(deps.pairCodes, 'claim', 'device', () => 'mcp:readonly', '移动设备'));
 
-  router.post('/pair/mcp/start', (req, res, next) => {
-    if (!mcpPairingEnabled(res)) return;
-    next();
-  }, startPair(deps.mcpPairCodes, 'mcp-start', false, true));
-  router.post('/pair/mcp/claim', (req, res, next) => {
-    if (!mcpPairingEnabled(res)) return;
-    next();
-  }, claimPair(deps.mcpPairCodes, 'mcp-claim', null, (entry) => (entry.allowWrite ? 'mcp:write' : 'mcp:readonly'), 'MCP Client'));
-
   // CLI 配对：与移动端/MCP 完全隔离的码池，scope 服务端固定为 cli:readonly（默认只读）。
   // 出站凭据只能走只读数据接口；写操作在 /query 用 splitStatements + readonlyViolation 复查（见 routes.ts）。
   router.post('/pair/cli/start', (req, res, next) => {

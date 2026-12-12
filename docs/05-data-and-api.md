@@ -357,24 +357,26 @@ export interface QueryResult {
 | POST | `/search/backends/:id/probe` | 用固定查询探测单个后端，返回最新健康状态 |
 | POST | `/pair/start` | 桌面发起**移动端**配对：`{connectionIds?, code, expiresIn=60, qrPayload}`；需主令牌。`connectionIds` 为本次配对的连接授权清单（桌面端默认传入当前全部连接），省略时不授权任何连接 |
 | POST | `/pair/claim` | 移动端兑换：`{code, deviceName, platform}` → `{token, device, bridge}`；`scope` 服务端硬编码 `device`，忽略请求体，连接访问需管理员授权 |
-| POST | `/pair/mcp/start` | 桌面发起**MCP 客户端**配对：`{code, expiresIn=60, host, port, url}`；`url` 为网关自身监听地址（不受请求 Host 影响）；需主令牌；`features.mcp=false` 时 403 |
-| POST | `/pair/mcp/claim` | MCP 兑换：`{code, deviceName, platform}` → `{token, device, bridge}`；`scope` 服务端硬编码 `mcp:readonly`，忽略请求体 |
 | POST | `/pair/cli/start` | 桌面发起 **CLI** 配对：`{code, expiresIn=60}`；需主令牌；`features.cli=false` 时 403 |
 | POST | `/pair/cli/claim` | CLI 兑换：`{code, deviceName, platform}` → `{token, device}`；`scope` 服务端硬编码 `cli:readonly`，忽略请求体；仅凭码即可兑换（该端点开放） |
+| POST | `/devices/mcp` | 桌面端一键接入**本机 MCP**：`{allowWrite?, name?, platform?}` → `{token, device}`；不发码、不走码池，明文 token 仅返回一次；仅 admin 主令牌；`scope` = `mcp:readonly`／`mcp:write`（`allowWrite=true`），由服务端决定；`features.mcp=false` 时 403 |
 | GET | `/devices` · DELETE `/devices/:id` | 设备管理（返回 `scope`）；吊销后 token 立即失效 |
 
-移动端、MCP 与 CLI 是**三条隔离链路**：各自独立端点、独立码池（`pairCodes` / `mcpPairCodes` / `cliPairCodes`）、
-各自独立的限流桶，码不能跨端点兑换（跨池一律 `401 PAIR_INVALID`）。`scope` 不再来自请求体，
+移动端、MCP 与 CLI 是**三条隔离链路**：移动端与 CLI 各自独立端点、独立码池（`pairCodes` / `cliPairCodes`）、
+各自独立的限流桶，码不能跨端点兑换（跨池一律 `401 PAIR_INVALID`）。MCP 不发配对码：
+`mcp:readonly`／`mcp:write` 凭据只由 admin 主令牌经 `POST /devices/mcp` 直接签发。`scope` 从不来自请求体，
 调用方无法铸造另一种凭据。
 
 `scope='mcp:readonly'` 的凭据在鉴权中间件被限制为只能访问 `GET /health`、
 `GET /agent/tools?for=mcp`、`POST /agent/tools/:name`，其余接口（含 `GET /capabilities`）
 返回 `403 SCOPE_DENIED`；桥上另有显式工具白名单 `MCP_READONLY_TOOLS`，挡住被错标为
 `risk='read'` 的 `memory_write` 等写状态工具。配对限流按 TCP 远端地址计数、配对码用 CSPRNG、
-两个 start 端点均需主令牌。WebSocket 通道拒绝该凭据。详见 [12-bots-and-mcp.md](./12-bots-and-mcp.md) §4.5。
+移动端与 CLI 两个 start 端点均需主令牌。WebSocket 通道拒绝该凭据。详见 [12-bots-and-mcp.md](./12-bots-and-mcp.md) §4.5。
 
 **破坏性变更**：早期未发布的 `@aidb/mcp` 曾向 `/pair/claim` 发送 `scope:'mcp:readonly'`；
-现在该端点硬编码受限的 `device` scope，连接访问需管理员显式授权；旧包必须升级到走 `/pair/mcp/claim` 的版本。
+现在该端点硬编码受限的 `device` scope，连接访问需管理员显式授权。`POST /pair/mcp/start`、
+`POST /pair/mcp/claim` 已删除（一律 404），旧客户端必须改为「桌面端用 admin 主令牌调
+`POST /devices/mcp` 取凭据，MCP 客户端直接读取本机凭据」。
 
 ### 3.1 认证
 - 桌面：Electron 主进程启动内嵌 Bridge 并注入随机会话 token，仅经 IPC 传给渲染层内存；浏览器访问需显式配置 Bearer token。请求头均为 `Authorization: Bearer`。

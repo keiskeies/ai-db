@@ -35,11 +35,17 @@ after(async () => {
 
 async function claim(scope?: string): Promise<string> {
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` };
-  const startPath = scope ? '/pair/mcp/start' : '/pair/start';
-  const claimPath = scope ? '/pair/mcp/claim' : '/pair/claim';
-  const started = await fetch(`http://127.0.0.1:${port}/api${startPath}`, { method: 'POST', headers });
+  if (scope) {
+    const created = await fetch(`http://127.0.0.1:${port}/api/devices/mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ allowWrite: scope === 'mcp:write' }),
+    });
+    return ((await created.json()) as { token: string }).token;
+  }
+  const started = await fetch(`http://127.0.0.1:${port}/api/pair/start`, { method: 'POST', headers });
   const s = (await started.json()) as { code: string };
-  const res = await fetch(`http://127.0.0.1:${port}/api${claimPath}`, {
+  const res = await fetch(`http://127.0.0.1:${port}/api/pair/claim`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ code: s.code, deviceName: 'test', platform: 'test' }),
