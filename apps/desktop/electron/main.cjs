@@ -510,7 +510,8 @@ ipcMain.handle('mcp:enable-local', async (event, payload) => {
   return { ok: true, scope, deviceId: body.device?.id ?? '', command: process.execPath, args, env: { ELECTRON_RUN_AS_NODE: '1' }, configJson };
 });
 
-ipcMain.handle('mcp:disable-local', async () => {
+ipcMain.handle('mcp:disable-local', async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) return { ok: false };
   try {
     const old = mcpCredentials.readCredentials(app.getPath('userData'));
     if (old.deviceId && gatewayInfo) {

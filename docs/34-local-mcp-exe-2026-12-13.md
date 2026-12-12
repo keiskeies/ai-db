@@ -27,7 +27,8 @@ stdio MCP server 输出干净**，`--mcp` 模式成立。
 **目标**
 
 1. `AiDB Studio.exe --mcp [--allow-write]`：以 stdio 运行只读 MCP Server，复用现有
-   21 工具白名单 / `mcp:readonly` `mcp:write` scope 语义，网关鉴权白名单不变。
+   只读工具白名单（18 项，其中 `recon_data` 因持久副作用对 MCP 隐藏，实见 17）/ `mcp:readonly` `mcp:write`
+   scope 语义，网关鉴权白名单不变。
 2. 桌面端 **设置 → MCP 与工具 → MCP 客户端** 增加「本机接入」卡片：**一键**生成本机 MCP
    设备凭据并落盘，展示可复制的客户端配置（含完整 exe 路径与 `--mcp`）+ 复制指令
    （喂给 AI 客户端让它自己写配置，对齐 Argus）。
@@ -172,7 +173,7 @@ MCP 验证码取消。本机接入完全在设置页一键完成，用户不碰�
 
 | 层 | 用例 |
 |---|---|
-| server（纯 Node） | 迁入 `stdio.test.mjs`：spawn server.cjs 喂 `initialize`/`tools/list`/`tools/call`，断言白名单 21 工具、`run_sql` 仅 SELECT、`AIDB_TOKEN` 不可回退、Bridge 不在时报错退出 |
+| server（纯 Node） | 迁入 `stdio.test.mjs`：spawn server.cjs 喂 `initialize`/`tools/list`/`tools/call`，断言只读白名单成员（实见 17 工具：18 项白名单减去持久副作用的 `recon_data`）、`run_sql` 仅 SELECT、`AIDB_TOKEN` 不可回退、Bridge 不在时报错退出 |
 | credentials | `credentials.test.mjs`：0600、损坏报错、原子写 |
 | gateway 新端点 | 新增用例：`POST /devices/mcp` 仅 admin 可调、`features.mcp=false` 403、只读/写 scope 正确、token 只回一次且库中为 hash、设备可列可吊销 |
 | gateway 删除 | 删 `pair-mcp-isolation.test.ts`；`mcp-readonly-scope`/`mcp-server`/`pairing` 测试里去掉对 `/pair/mcp/*` 的依赖（后端到端改走新端点直建设备） |
