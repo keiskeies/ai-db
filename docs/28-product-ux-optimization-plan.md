@@ -938,6 +938,9 @@ aidb mcp                          # stdio MCP Server（复用现有实现）
   ✅ 默认启动即只读；`aidb-mcp --allow-write` 显式声明写模式（`packages/aidb-mcp/bin/aidb-mcp.mjs` + `bin/server.mjs`，测试断言 tools/list 白名单差异）。
 - 更新威胁模型文档：远程 MCP 客户端泄露、令牌吊销、提示注入。
   ✅ docs/12-bots-and-mcp.md 新增「4.5b 受控写（mcp:write scope）的威胁模型」。
+- **0.0.13 变更注记**：MCP 出站改为本机一键接入（设置 → 本机 MCP 客户端，`POST /api/devices/mcp` 铸造受控 scope 凭据），
+  `@aidb-studio/aidb-studio` npm 包与 `/pair/mcp/*` 配对码端点已删除，`allowWrite` 的授予点从配对码移到「启用本机 MCP」勾选框，
+  服务端裁决语义不变（docs/34）。上文「配对码兑换」路径为当时实现的记录，已被取代。
 
 **验收标准**
 

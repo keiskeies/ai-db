@@ -1,13 +1,13 @@
 # 31 · AiDB CLI：让数据库工作进入脚本与 CI
 
 > 对应 [docs/28](./28-product-ux-optimization-plan.md) D3「CLI：让 AiDB 进入脚本与 CI」。
-> 桌面端 UI 里发起配对（同一处 MCP 配对旁），CLI 侧只负责展示码、兑换码、读数据。
+> 桌面端 UI 里发起 CLI 配对（CLI 侧只负责展示码、兑换码、读数据）。CLI 只服务脚本/CI 的 REST 用法；MCP 走桌面端本机 `--mcp` 一键接入（见 docs/34），`aidb mcp` 子命令已移除。
 
 ## 为什么需要 CLI
 
 - DBX / Chat2DB / DBeaver 都有 CLI + MCP；CLI 是最低成本的分发与集成渠道。
 - Agent / SQLBot 的价值在「问数据」，但 Cron、GitHub Actions、管道脚本需要**可编程**的查询入口。
-- 我们在交付 MCP 的同时补一个人类可直接敲的 CLI，脚本里 `aidb query --sql "..."` 即可拿到 JSON。
+- CLI 只服务脚本/CI 的 REST 用法：`aidb query --sql "..."` 即可拿到 JSON。MCP 不走 CLI（`aidb mcp` 已移除），改由桌面端本机 `--mcp` 一键接入（docs/34）。
 
 ## 安装
 

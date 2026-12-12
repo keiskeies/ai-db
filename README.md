@@ -582,17 +582,21 @@ The Agent's value extends beyond the database. Notifications, Skills, MCP, and w
   - `builtin-filesystem`: directory allowlist, realpath validation, read/write limits; `grep_files` prefers ripgrep;
   - `builtin-git`: read-only `status / log / diff / show` with a fixed argument allowlist;
   - `builtin-web`: `fetch_url` / `web_search`, blocking loopback, private network, link-local, and cloud metadata addresses.
-- **AiDB as an MCP server (outbound)**: the npm package `@aidb-studio/aidb-studio` exposes AiDB's read-only tools to any stdio MCP client (Claude Code / Claude Desktop / Cursor / Cline / Zed) in three steps. Open **Settings → Bridge → MCP client pairing** to read a 6-digit code (valid 60 s), pair once per machine, then add the server to the client — no token ever appears in client config:
-
-  ```bash
-  npx -y @aidb-studio/aidb-studio pair
-  ```
+- **AiDB as an MCP server (local, outbound)**: no npm and no pairing code. Open **Settings → Local MCP client**, click **Enable local MCP**, and the UI mints a scoped device token (`mcp:readonly`, or controlled `mcp:write` if you tick *Allow writes*) and generates the client config — copy it into Claude Code / Claude Desktop / Cursor / Cline / Zed:
 
   ```json
-  { "mcpServers": { "aidb": { "command": "npx", "args": ["-y", "@aidb-studio/aidb-studio"] } } }
+  {
+    "mcpServers": {
+      "aidb": {
+        "command": "C:\\Program Files\\AiDB Studio\\AiDB Studio.exe",
+        "args": ["C:\\Program Files\\AiDB Studio\\resources\\electron\\mcp\\serve-entry.cjs"],
+        "env": { "ELECTRON_RUN_AS_NODE": "1" }
+      }
+    }
+  }
   ```
 
-  Paired credentials are hard-scoped to a 21-tool read-only allowlist (`run_sql` only passes SELECT) and can be revoked any time under Settings → Devices. Full usage: [`packages/aidb-mcp/README.md`](packages/aidb-mcp/README.md).
+  Paths vary with the install dir — always use what **Copy config** produces. The packaged exe runs as a plain-Node stdio MCP server, so keep AiDB Studio running while the client reads data. Tools stay hard-scoped to a read-only allowlist (`run_sql` only passes SELECT) and the device can be revoked any time under Settings → Devices. Pairing codes remain only for the mobile app and the `aidb` CLI.
 - **Tool catalog**: Settings → MCP and Tools lets you search and browse all 56 Agent tools by group, including their risk constraints.
 
 ### Web search

@@ -156,71 +156,58 @@ Agent 的调用路径：先 `mcp_list_servers` 拿到真实 id，再 `mcp_list_t
 
 具体参数以所用 MCP Server 的 README 为准；AiDB 不预置第三方包（内置 Server 是第一方实现）。配置后点击“发现工具”，Agent 即可在 `/ask` 中通过 `mcp_list_servers` / `mcp_list_tools` / `mcp_call` 使用。
 
-### 4.5 AiDB 作为 MCP Server（出站）：一次性配对
+### 4.5 AiDB 作为 MCP Server（本机出站）：一键接入
 
-`@aidb-studio/aidb-studio` 是 stdio MCP Server，把 AiDB 的**只读**工具暴露给 Claude Code / Claude Desktop / Cursor
-等外部客户端。与早期直接把 `AIDB_TOKEN` 写进配置的用法不同，现在通过**一次性配对**换取受限凭据：
+`@aidb-studio/aidb-studio` npm 包与 `aidb mcp` 子命令已删除；本机 MCP 改由**打包的桌面 exe 自身**以 run-as-node 形态拉起 stdio Server——无需 npm、无需 `npx`、无需验证码。
 
-1. 启动网关；在 **设置 → Bridge → MCP 客户端配对** 生成 6 位配对码（**60 秒**有效、单次消费、桌面端显示倒计时）。
-   这是与「为移动端配对」**完全独立**的入口，两者码池不通用。适用于任意 MCP 客户端
-   （Claude Code / Claude Desktop / Cursor / Cline / Windsurf / Zed / Continue 等）。
-2. 运行 `npx -y @aidb-studio/aidb-studio pair`，输入配对码与 Bridge 地址。CLI 调用 `POST /api/pair/mcp/claim`
-   （不带任何 `scope` 参数），服务端硬编码发放 `mcp:readonly` 凭据，写入本地 `0600` 文件
-   （Windows `%APPDATA%\aidb-mcp\credentials.json`；其他平台 `~/.config/aidb-mcp/credentials.json`，
-   可用 `AIDB_MCP_CREDENTIALS` 覆盖）。
-3. 客户端配置里不再出现任何密钥：
+在 **设置 → 本机 MCP 客户端** 点「启用本机 MCP」，界面生成下面这段客户端配置（可直接「复制配置」），粘进 Claude Code / Claude Desktop / Cursor / Cline / Zed 等 stdio 客户端即可：
 
-   ```json
-   {
-     "mcpServers": {
-       "aidb": { "command": "npx", "args": ["-y", "@aidb-studio/aidb-studio"] }
-     }
-   }
-   ```
+```json
+{
+  "mcpServers": {
+    "aidb": {
+      "command": "C:\\Program Files\\AiDB Studio\\AiDB Studio.exe",
+      "args": ["C:\\Program Files\\AiDB Studio\\resources\\electron\\mcp\\serve-entry.cjs"],
+      "env": { "ELECTRON_RUN_AS_NODE": "1" }
+    }
+  }
+}
+```
 
-`scope` 在网关鉴权中间件（`apps/gateway/src/routes.ts`）强制：`mcp:readonly` 凭据只能访问
+`args[0]` 的绝对路径随安装目录而异（NSIS 默认 `C:\Program Files\AiDB Studio\`），以界面「复制配置」生成的实际值为准；勾选「允许写操作」时 `args` 末尾多一个 `--allow-write`。
+
+`ELECTRON_RUN_AS_NODE=1` 让打包 exe 以纯 Node 方式拉起 `resources/electron/mcp/serve-entry.cjs` 跑 stdio MCP Server（GUI 子系统 exe 经管道拉起的 `--mcp` 形态已被烟测证伪，故不用）。客户端读取数据时 AiDB Studio 需保持运行。
+
+令牌由主进程用 admin 主令牌调 `POST /api/devices/mcp` 铸造：默认 `mcp:readonly`，勾选写则为受控 `mcp:write`；落盘 0600 凭据文件，可随时在 **设置 → 设备** 吊销，吊销后下一次调用立即失效。`scope` 在网关鉴权中间件（`apps/gateway/src/routes.ts`）强制：`mcp:readonly` 凭据只能访问
 `GET /health`、`GET /agent/tools?for=mcp`、`POST /agent/tools/:name`；其余接口（包括没有
 Agent 审批闸的 `POST /query`、`/connections`、`/settings`，以及 `GET /capabilities`）一律
 `403 SCOPE_DENIED`。WebSocket / Agent 会话通道同样拒绝该凭据（`server.ts` 的 `authorized()`）。
 
+- 出站链路彻底去码：本机 MCP 不再走 `/pair/mcp/*` 验证码端点（该端点已删除，一律 404）；
+  验证码链路只保留给**手机远程连接**与 **CLI** 配对。本机 MCP 走 `POST /api/devices/mcp` 直建设备，
+  明文 token 仅返回一次，库里只存 hash。
 - `/agent/tools/:name` 桥对受限凭据使用**显式工具白名单** `MCP_READONLY_TOOLS`，而不是只靠
   `tool.risk`：`memory_write` / `update_plan` / `backup_database` 等被错标成 `risk='read'`
   但会写持久状态或落盘，必须挡在白名单之外；白名单内的 `run_sql` 等仍由 `resolveRisk`
   二次判定为 `read` 才放行。`GET /agent/tools` 对受限凭据也只返回白名单工具，避免枚举全部目录。
-- 两条链路彻底隔离：`/pair/start`+`/pair/claim` 是移动端（硬编码受限 `device` scope、逐连接授权，带二维码），
-  `/pair/mcp/start`+`/pair/mcp/claim` 是 MCP（硬编码 `mcp:readonly`，无二维码）；
-  各自独立码池与限流桶（`start`/`claim`/`mcp-start`/`mcp-claim`），跨池兑换返回 `PAIR_INVALID`。
-  `features.mcp=false` 时两个 MCP 端点 `403 FEATURE_DISABLED`。
-- 配对码有效期统一为 **60 秒**（`PAIR_CODE_TTL_MS`），`expiresIn=60`，桌面端每秒刷新倒计时；
-  移动端二维码与 MCP 卡片共用该窗口。MCP start 返回网关自身监听地址
-  （`req.socket.localPort`，兼容 `AIDB_PORT=0`），不会被 Vite 代理的前端 Host 干扰。
-- 配对限流按 `req.socket.remoteAddress` 计数（不采用受 `trust proxy` 影响、可被
-  `X-Forwarded-For` 伪造的 `req.ip`），配对码由 `crypto.randomInt` 生成；两个 start 端点
-  均需主令牌，只有桌面端能生成配对码。
-- **破坏性变更**：早期未发布的版本（包名当时为 `@aidb/mcp`）曾向 `/pair/claim` 传 `scope:'mcp:readonly'`；
-  现在该端点硬编码 `device`，旧包必须升级；该 scope 默认无连接访问权。包名此后又由
-  `@aidb-studio/mcp`（曾发布 0.0.8）改为 `@aidb-studio/aidb-studio`，装过旧包名的需改配置。桌面端设备列表用
-  「只读 MCP」徽标区分两类设备，可分别吊销。
+- 设备可吊销：`devices` 表 `scope` 列默认 `'full'`（旧移动端配对不受影响），桌面端
+  **设置 → 设备** 对 MCP 设备显示「只读 MCP」徽标，可随时吊销，吊销后 token 立即失效。
 - `tools/list` 排除 `mcp_list_servers` / `mcp_list_tools` / `mcp_call`，本地 MCP
   （文件系统、Git、网页抓取）只能在 AiDB 内使用。
-- `devices` 表新增 `scope` 列，默认 `'full'`（旧移动端配对不受影响）；桌面端
-  **设置 → 设备** 会显示「只读 MCP」徽标，可随时吊销，吊销后 token 立即失效。
-- 出站桥仍要求网关已启动；外部 Agent 可让 AiDB 查结构、跑只读 SQL、做统计，
+- 出站桥仍要求 Bridge 已启动；外部 Agent 可让 AiDB 查结构、跑只读 SQL、做统计，
   写库必须回到 AiDB 内走审批。
-- Server 只接受 `pair` 写入的 `mcp:readonly` 设备凭据，不再回退到 `AIDB_TOKEN` 网关主令牌；
-  `AIDB_URL` 仅用于 `pair` 时填写 Bridge 地址。
-- token 只从凭据文件读取，不写日志、不进 stdout；server 的诊断信息只走 stderr。
+- Server 只接受 `mcp:readonly` / `mcp:write` 设备凭据，不再回退到 `AIDB_TOKEN` 网关主令牌；
+  token 只从凭据文件读取，不写日志、不进 stdout；server 的诊断信息只走 stderr。
 
 ### 4.5b 受控写（`mcp:write` scope）的威胁模型
 
 默认保持只读；写权限必须由用户在桌面端**显式授予**（docs/28 D4）。授予与强制模型：
 
-- 桌面端 **设置 → Bridge → MCP 客户端配对** 勾选「允许写操作（受控：非破坏性且仅限开发/预发连接）」后
-  生成的配对码，被 `/pair/mcp/claim` 兑换为 `mcp:write` 设备凭据。`allowWrite` **绑定在配对码里**，
-  客户端无法在 claim 时自行要求——`scope` 由服务端按「码里存了什么」决定，调用方传 `scope` 一律忽略。
-- CLI 侧 `npx -y @aidb-studio/aidb-studio pair --allow-write` 只是「声明意图 + 提示桌面端勾选」；
-  桌面端未勾选时 claim 仍返回 `mcp:readonly`，写调用照旧被拒。server 启动 `--allow-write` 也只在
-  `tools/list` 列出受控写工具，**每次调用仍由网关逐条裁决**，本地参数不能绕过。
+- 桌面端 **设置 → 本机 MCP 客户端** 勾选「允许写操作（受控：非破坏性且仅限开发/预发连接）」后，
+  一键接入铸造的 `mcp:write` 设备凭据（`POST /api/devices/mcp`，`allowWrite=true`）。`allowWrite` 由
+  服务端决定，客户端无法自行要求——`scope` 由服务端按请求体 `allowWrite` 决定，本地参数不能绕过。
+- server 侧 `--allow-write` 也只在 `tools/list` 列出受控写工具，**每次调用仍由网关逐条裁决**，
+  本地参数不能绕过；未勾选写时凭据为 `mcp:readonly`，写调用照旧被拒。
 - **威胁：远程 MCP 客户端泄露**。写凭据比只读凭据更难吊销，因此：
   - 写白名单 = 只读白名单 ∪ `MCP_WRITE_TOOLS`（建表/加列/建索引/导入 CSV/生成数据/记忆写入/文档导入/时序写入）；
   - **持久副作用类**（`backup_database`、`transfer_data`、`render_chart` / `analyze_chart` / `forecast_chart`、
