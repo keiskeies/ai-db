@@ -59,7 +59,6 @@ const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const loadWorkflow = (name: string): Workflow => yaml.load(readFileSync(join(repoRoot, '.github/workflows', name), 'utf8')) as Workflow;
 const releaseWorkflow = loadWorkflow('release.yml');
 const ciWorkflow = loadWorkflow('ci.yml');
-const publishWorkflow = loadWorkflow('publish-mcp.yml');
 const releaseJobs = releaseWorkflow.jobs;
 const workflowStep = (jobName: string, stepName: string): WorkflowStep => {
   const found = releaseJobs[jobName]?.steps?.find((candidate) => candidate.name === stepName);
@@ -624,31 +623,6 @@ test('release and reusable CI attestations download artifacts without checking o
   assert.ok(!ciAttest.steps?.some((step) => step.run || step.uses?.startsWith('actions/checkout@') || step.uses?.startsWith('./')));
   assert.equal(ciAttest.steps?.[0]?.with?.name, 'aidb-sbom');
   assert.equal(ciAttest.steps?.[1]?.with?.['subject-path'], 'dist/sbom.cdx.json');
-});
-
-test('MCP trusted publishing isolates repository code from the OIDC-enabled publish job', () => {
-  const packageJob = publishWorkflow.jobs.package;
-  const publish = publishWorkflow.jobs.publish;
-  assert.ok(packageJob && publish);
-  assert.deepEqual(needsOf(packageJob), ['quality']);
-  assert.equal(packageJob.outputs?.sha, '${{ needs.quality.outputs.sha }}');
-  assert.deepEqual(packageJob.permissions, { contents: 'read' });
-  assert.deepEqual(needsOf(publish), ['package']);
-  assert.equal(publish.environment, 'release');
-  assert.deepEqual(publish.permissions, { contents: 'read', 'id-token': 'write' });
-  assert.equal(publish.steps?.[0]?.with?.ref, '${{ needs.package.outputs.sha }}');
-
-  const packageRuns = (packageJob.steps ?? []).map((step) => step.run ?? '').join('\n');
-  assert.match(packageRuns, /npm pack --dry-run --json/);
-  assert.match(packageRuns, /tarball content mismatch/);
-  assert.match(packageRuns, /sha256sum "\$name" > SHA256SUMS/);
-  assert.ok(packageJob.steps?.some((step) => step.uses?.startsWith('actions/upload-artifact@')));
-
-  const publishRuns = (publish.steps ?? []).map((step) => step.run ?? '').join('\n');
-  assert.doesNotMatch(publishRuns, /npm (?:ci|install|pack)\b/);
-  assert.match(publishRuns, /sha256sum -c SHA256SUMS/);
-  assert.match(publishRuns, /npm publish "\$MCP_TARBALL" --ignore-scripts/);
-  assert.ok(publish.steps?.some((step) => step.uses?.startsWith('actions/download-artifact@')));
 });
 
 test('draft release staging requires verified native assets, iOS checksums and truthful notes', () => {

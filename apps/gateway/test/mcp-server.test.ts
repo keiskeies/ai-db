@@ -169,6 +169,45 @@ test('mcp:write credential + --allow-write exposes write tools', async () => {
   }
 });
 
+test('server ignores malformed stdin lines and keeps stdout pure JSON-RPC', async () => {
+  const credential = await createDevice();
+  const child = spawnServer(credentialFile('mcp-malformed-lines.json', credential));
+  // 这里不能用 makeClient：它吞掉非 JSON 行，本用例必须保留每一行 stdout 原件。
+  const stdoutLines: string[] = [];
+  const pending = new Map<number, (message: any) => void>();
+  createInterface({ input: child.stdout! }).on('line', (line) => {
+    stdoutLines.push(line);
+    let message: any;
+    try { message = JSON.parse(line); } catch { return; }
+    const waiter = pending.get(message.id);
+    if (waiter) { pending.delete(message.id); waiter(message); }
+  });
+  const call = (id: number, method: string, params?: unknown): Promise<any> => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout waiting for ${method}`)); }, 10_000);
+    pending.set(id, (message) => { clearTimeout(timer); resolve(message); });
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+  try {
+    for (const junk of ['null', '42', '"a string"', '{not json}', '', '   ']) child.stdin!.write(`${junk}\n`);
+    const init = await call(101, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+    assert.equal(init.result.serverInfo.name, 'aidb-studio');
+    const listed = await call(102, 'tools/list');
+    assert.ok(Array.isArray(listed.result.tools));
+    assert.ok(listed.result.tools.some((tool: any) => tool.name === 'list_connections'));
+
+    await new Promise((resolve) => setTimeout(resolve, 200)); // 让残留输出落盘后再断言
+    assert.ok(stdoutLines.length >= 2, 'server 必须在畸形输入后仍然响应');
+    for (const line of stdoutLines) {
+      assert.doesNotThrow(() => JSON.parse(line), `stdout 混入非 JSON 文本: ${line}`);
+      const message = JSON.parse(line);
+      assert.equal(message.jsonrpc, '2.0', `stdout 行不是 JSON-RPC: ${line}`);
+      assert.ok(message.id === 101 || message.id === 102, `stdout 出现非预期消息: ${line}`);
+    }
+  } finally {
+    child.kill();
+  }
+});
+
 test('mcp:readonly credential cannot list write tools even with --allow-write', async () => {
   const credential = await createDevice();
   const child = spawnServer(credentialFile('mcp-readonly-write-flag.json', credential), ['--allow-write']);
