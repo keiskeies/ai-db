@@ -17,7 +17,6 @@ test('gateway image installs locked workspace dependencies with npm ci', () => {
   for (const manifest of [
     'packages/core/package.json',
     'packages/client/package.json',
-    'packages/aidb-mcp/package.json',
     'apps/gateway/package.json',
     'apps/desktop/package.json',
     'apps/mobile/package.json',

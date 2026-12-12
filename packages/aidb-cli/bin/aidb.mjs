@@ -17,7 +17,6 @@ const USAGE = `用法:
   aidb workspace import --input file.json [--decisions k1=v1,k2=v2]  按差异决策导入（默认全部 merge）
   aidb workspace diff --input file.json           对比当前工作区与包内内容，输出差异
   aidb serve                                 启动无头网关（仅本机构建）
-  aidb mcp                                   以 stdio 运行 MCP Server（复用 @aidb-studio/aidb-studio）
 
 环境变量:
   AIDB_URL    网关地址（默认 http://127.0.0.1:8787）
@@ -174,8 +173,6 @@ if (sub === 'pair') {
   }
 } else if (sub === 'serve') {
   fail('aidb serve 需要本机构建网关；当前版本请直接运行桌面端并打开 Bridge，或使用 `npm --workspace apps/gateway run build` 后调用网关入口。', 1);
-} else if (sub === 'mcp') {
-  fail('`aidb mcp` 复用 @aidb-studio/aidb-studio；请直接使用：npx -y @aidb-studio/aidb-studio', 1);
 } else if (!sub || sub === '--help' || sub === '-h' || sub === 'help') {
   process.stdout.write(USAGE);
 } else {

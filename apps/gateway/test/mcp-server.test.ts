@@ -35,6 +35,28 @@ after(async () => {
   rmSync(home, { recursive: true, force: true });
 });
 
+/** 本机一键接入：admin 主令牌直接建受控 scope 的 MCP 设备（不发码、不走码池）。 */
+async function createDevice(allowWrite = false) {
+  const created = await fetch(`http://127.0.0.1:${port}/api/devices/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
+    body: JSON.stringify(allowWrite ? { allowWrite: true } : {}),
+  });
+  assert.equal(created.status, 200);
+  return (await created.json()) as { token: string; device: { id: string; scope: string } };
+}
+
+function credentialFile(name: string, device: { token: string; device: { id: string } }) {
+  const file = join(home, name);
+  writeFileSync(file, JSON.stringify({
+    url: `http://127.0.0.1:${port}`,
+    token: device.token,
+    deviceId: device.device.id,
+    pairedAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+  return file;
+}
+
 function makeClient(child: ReturnType<typeof spawn>) {
   const lines = createInterface({ input: child.stdout! });
   const pending = new Map<number, { resolve: (value: any) => void; timer: NodeJS.Timeout }>();
@@ -61,36 +83,25 @@ function makeClient(child: ReturnType<typeof spawn>) {
     });
 }
 
-test('stdio MCP server exposes and calls AiDB read tools', async () => {
-  const headers = { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` };
-  const started = await fetch(`http://127.0.0.1:${port}/api/pair/mcp/start`, { method: 'POST', headers });
-  assert.equal(started.status, 200);
-  const { code } = await started.json() as { code: string };
-  const claimed = await fetch(`http://127.0.0.1:${port}/api/pair/mcp/claim`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ code, deviceName: 'stdio test', platform: 'test' }),
+const SERVE_ENTRY = fileURLToPath(new URL('../../../apps/desktop/electron/mcp/serve-entry.cjs', import.meta.url));
+
+function spawnServer(credFile: string, args: string[] = []) {
+  return spawn(process.execPath, [SERVE_ENTRY, ...args], {
+    env: { ...process.env, AIDB_MCP_CREDENTIALS: credFile, AIDB_URL: 'http://127.0.0.1:1', AIDB_TOKEN: TOKEN },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
   });
-  assert.equal(claimed.status, 200);
-  const credential = await claimed.json() as { token: string; device: { id: string; scope: string } };
+}
+
+test('stdio MCP server exposes and calls AiDB read tools', async () => {
+  const credential = await createDevice();
   assert.equal(credential.device.scope, 'mcp:readonly');
   const restricted = await fetch(`http://127.0.0.1:${port}/api/connections`, {
     headers: { authorization: `Bearer ${credential.token}` },
   });
   assert.equal(restricted.status, 403, 'stdio 必须使用只读设备令牌，不能退回网关主令牌');
-  const credentialFile = join(home, 'mcp-credentials.json');
-  writeFileSync(credentialFile, JSON.stringify({
-    url: `http://127.0.0.1:${port}`,
-    token: credential.token,
-    deviceId: credential.device.id,
-    pairedAt: new Date().toISOString(),
-  }), { mode: 0o600 });
 
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../../../scripts/aidb-mcp-server.mjs', import.meta.url))], {
-    env: { ...process.env, AIDB_MCP_CREDENTIALS: credentialFile, AIDB_URL: 'http://127.0.0.1:1', AIDB_TOKEN: TOKEN },
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
+  const child = spawnServer(credentialFile('mcp-credentials.json', credential));
   const call = makeClient(child);
   try {
     const init = await call(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
@@ -117,6 +128,55 @@ test('stdio MCP server exposes and calls AiDB read tools', async () => {
     const called = await call(3, 'tools/call', { name: 'list_connections', arguments: {} });
     assert.equal(called.result.isError, undefined);
     assert.match(called.result.content[0].text, /Demo/);
+
+    // run_sql 只读：SELECT 放行，写 SQL 被网关逐条拒绝（server 包成 isError，进程不崩）。
+    const connection = gateway.store.listConnections().find((item) => item.engine === 'sqlite');
+    assert.ok(connection);
+    const selected = await call(4, 'tools/call', { name: 'run_sql', arguments: { connectionId: connection.id, sql: 'SELECT 1 AS n' } });
+    assert.equal(selected.result.isError, undefined, selected.result.content?.[0]?.text);
+    const deleted = await call(5, 'tools/call', { name: 'run_sql', arguments: { connectionId: connection.id, sql: 'DELETE FROM users' } });
+    assert.equal(deleted.result.isError, true);
+    assert.match(deleted.result.content[0].text, /只读|read/i);
+  } finally {
+    child.kill();
+  }
+});
+
+test('server never falls back to AIDB_TOKEN when the credential file is missing', async () => {
+  const child = spawnServer(join(home, 'absent-credentials.json'));
+  let stderr = '';
+  child.stderr!.on('data', (chunk) => { stderr += chunk; });
+  const exitCode = await new Promise<number | null>((resolve) => child.on('exit', resolve));
+  assert.equal(exitCode, 1);
+  assert.match(stderr, /设置 → MCP 客户端/);
+  assert.doesNotMatch(stderr, /AIDB_TOKEN/);
+});
+
+test('mcp:write credential + --allow-write exposes write tools', async () => {
+  const credential = await createDevice(true);
+  assert.equal(credential.device.scope, 'mcp:write');
+  const child = spawnServer(credentialFile('mcp-write-credentials.json', credential), ['--allow-write']);
+  const call = makeClient(child);
+  try {
+    const listed = await call(1, 'tools/list');
+    const names = listed.result.tools.map((tool: any) => tool.name);
+    assert.ok(names.includes('run_sql'));
+    assert.ok(names.includes('create_table'), 'mcp:write 凭据 + --allow-write 应列出受控写工具');
+    assert.ok(!names.includes('drop_object'), '破坏性工具即使写 scope 也不列出');
+    assert.ok(!names.includes('mcp_call'), '本地 MCP 代理工具永不出现在出站目录');
+  } finally {
+    child.kill();
+  }
+});
+
+test('mcp:readonly credential cannot list write tools even with --allow-write', async () => {
+  const credential = await createDevice();
+  const child = spawnServer(credentialFile('mcp-readonly-write-flag.json', credential), ['--allow-write']);
+  const call = makeClient(child);
+  try {
+    const listed = await call(1, 'tools/list');
+    const names = listed.result.tools.map((tool: any) => tool.name);
+    assert.ok(!names.includes('create_table'), '只读凭据即使带 --allow-write 也不得列出写工具');
   } finally {
     child.kill();
   }

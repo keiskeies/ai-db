@@ -110,15 +110,9 @@ test('action pins match normal CI and checkout does not persist credentials', ()
   assert.equal(checkout.with['persist-credentials'], false);
 });
 
-test('root, MCP and release metadata agree without duplicating mobile versions', () => {
+test('root and release metadata agree without duplicating mobile versions', () => {
   const pkg = json('package.json');
-  const mcp = json('packages/aidb-mcp/package.json');
-  assert.equal(mcp.version, pkg.version);
-  assert.equal(mcp.engines.node, pkg.engines.node);
   assert.equal(pkg.engines.node, '>=22.13');
-  const mcpReadme = read('packages/aidb-mcp/README.md');
-  assert.ok(mcpReadme.includes(`Node.js ≥ ${pkg.engines.node.replace('>=', '')}`));
-  assert.doesNotMatch(mcpReadme, /Node\.js ≥ 22\.(?!13\b)\d+/, 'MCP runtime documentation must match the package engine');
 
   const release = read('README.md').match(/releases\/tag\/(v\d+\.\d+\.\d+)"><img alt="Release (v\d+\.\d+\.\d+)"/);
   assert.ok(release, 'release link and image alt must be paired');

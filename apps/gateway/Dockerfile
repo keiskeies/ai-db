@@ -9,7 +9,6 @@ FROM native-build-base AS build
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/core/package.json packages/core/package.json
 COPY packages/client/package.json packages/client/package.json
-COPY packages/aidb-mcp/package.json packages/aidb-mcp/package.json
 COPY apps/gateway/package.json apps/gateway/package.json
 COPY apps/desktop/package.json apps/desktop/package.json
 COPY apps/mobile/package.json apps/mobile/package.json
@@ -23,7 +22,6 @@ FROM native-build-base AS production-dependencies
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/core/package.json packages/core/package.json
 COPY packages/client/package.json packages/client/package.json
-COPY packages/aidb-mcp/package.json packages/aidb-mcp/package.json
 COPY apps/gateway/package.json apps/gateway/package.json
 COPY apps/desktop/package.json apps/desktop/package.json
 COPY apps/mobile/package.json apps/mobile/package.json
