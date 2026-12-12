@@ -4574,5 +4574,14 @@
   " 导出": " Export",
   " 导入": " Import",
   "目标写法拆不成单表，未做行数预演": "The target cannot be reduced to a single table, so no row-count preview was run.",
-  "表内约 ": "Table holds about "
+  "表内约 ": "Table holds about ",
+  "本机 MCP 客户端": "Local MCP client",
+  "启用本机 MCP": "Enable local MCP",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Add the block below to your MCP client's mcpServers; AiDB Studio must stay running while the client reads data.",
+  "复制配置": "Copy config",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Please add AiDB as a local MCP server (name: aidb, transport: stdio, command and arguments as in the config you copied last) into the current AI client's MCP configuration, and explain how to reload it so it takes effect.",
+  "复制指令": "Copy instruction",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Click \"Enable local MCP\" to create a local credential, then copy the config into Claude Code / Cursor / Cline or similar. Verification codes are only for phone remote connections.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "The Bridge isn't ready yet. Make sure the app has started its local gateway, then try again.",
+  "启用本机 MCP 失败": "Failed to enable local MCP"
 }

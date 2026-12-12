@@ -18,6 +18,8 @@ const remoteAccessWizard = require('./remote-access-wizard.cjs');
 const updater = require('./updater.cjs');
 const sshKeyImport = require('./ssh-key-import.cjs');
 const { SshKeyImportError, addPrivateKeyDirectory } = sshKeyImport;
+// 本机 MCP 凭据读写：主进程写本机设备凭据（0600），server.cjs 运行时读它。
+const mcpCredentials = require('./mcp/credentials.cjs');
 
 let gatewayProcess = null;
 let mainWindow = null;
@@ -454,6 +456,71 @@ ipcMain.handle('bridge:restart', async (event) => {
   } catch (err) {
     return { ok: false, code: 'BRIDGE_RESTART_FAILED', message: err?.message ?? String(err) };
   }
+});
+
+// 本机 MCP 客户端配置（run-as-node 形态，见 src/lib/mcpLocal.ts 与 R5）：
+// 打包态 entryPath 指到 asar 外的 resources/electron/mcp/serve-entry.cjs（extraFiles 产物），
+// dev 态没有 resources 目录，回落仓库内真实路径，让 ELECTRON_RUN_AS_NODE 拉起的纯 Node 能加载。
+function resolveMcpEntryPath() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'electron', 'mcp', 'serve-entry.cjs')
+    : path.join(__dirname, 'mcp', 'serve-entry.cjs');
+}
+
+// 本机 MCP 一键接入：主进程用自身 admin 主令牌直建设备、落盘凭据、返回客户端配置。
+// 重新生成时先吊销旧 MCP 设备，避免设备堆积。凭据写入走 credentials.cjs 的 0600 原子写。
+ipcMain.handle('mcp:enable-local', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'MCP_UNAVAILABLE' };
+  }
+  if (!gatewayInfo) return { ok: false, code: 'MCP_BRIDGE_NOT_READY' };
+  const allowWrite = payload?.allowWrite === true;
+  const userData = app.getPath('userData');
+  // 重新生成：先吊销旧 MCP 设备（若存在）。吊销失败不阻断建新的。
+  try {
+    const old = mcpCredentials.readCredentials(userData);
+    if (old.deviceId) {
+      await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/${encodeURIComponent(old.deviceId)}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${gatewayInfo.token}` },
+      }).catch(() => {});
+    }
+  } catch { /* 无旧凭据，忽略 */ }
+  const response = await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayInfo.token}` },
+    body: JSON.stringify({ allowWrite }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body?.token) return { ok: false, code: body?.error?.code ?? 'MCP_CREATE_FAILED' };
+  const scope = body.device?.scope ?? 'mcp:readonly';
+  mcpCredentials.writeCredentials(
+    { url: `http://127.0.0.1:${gatewayInfo.port}`, token: body.token, deviceId: body.device?.id ?? '', pairedAt: new Date().toISOString(), scope },
+    userData,
+  );
+  // run-as-node：command 用 process.execPath（打包态即真实 exe），args 指到 serve-entry.cjs，
+  // 写模式追加 --allow-write；ELECTRON_RUN_AS_NODE=1 让 exe 以纯 Node 运行入口。
+  const entryPath = resolveMcpEntryPath();
+  const args = allowWrite ? [entryPath, '--allow-write'] : [entryPath];
+  const configJson = JSON.stringify(
+    { mcpServers: { aidb: { command: process.execPath, args, env: { ELECTRON_RUN_AS_NODE: '1' } } } },
+    null,
+    2,
+  );
+  return { ok: true, scope, deviceId: body.device?.id ?? '', command: process.execPath, args, env: { ELECTRON_RUN_AS_NODE: '1' }, configJson };
+});
+
+ipcMain.handle('mcp:disable-local', async () => {
+  try {
+    const old = mcpCredentials.readCredentials(app.getPath('userData'));
+    if (old.deviceId && gatewayInfo) {
+      await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/${encodeURIComponent(old.deviceId)}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${gatewayInfo.token}` },
+      }).catch(() => {});
+    }
+  } catch { /* 无凭据或读失败，忽略 */ }
+  return { ok: true };
 });
 
 // 更新：检查 / 下载 / 安装都由主进程执行，进度通过 update:event 推给渲染层。

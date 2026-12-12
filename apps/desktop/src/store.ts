@@ -342,7 +342,6 @@ interface AppStore {
   connectionEditor?: ConnectionEditorState;
   toasts: Toast[];
   pairing?: { code: string; expiresIn: number; host: string; port: number; url?: string; qrPayload?: string; createdAt: number };
-  mcpPairing?: { code: string; expiresIn: number; host: string; port: number; url?: string; createdAt: number };
   cliPairing?: { code: string; expiresIn: number; host: string; port: number; url?: string; createdAt: number };
   devices: DeviceInfo[];
 
@@ -434,7 +433,6 @@ interface AppStore {
   setPaletteOpen: (open: boolean) => void;
   saveSettings: (patch: Record<string, unknown>) => Promise<void>;
   startPairing: () => Promise<void>;
-  startMcpPairing: (allowWrite: boolean) => Promise<void>;
   startCliPairing: () => Promise<void>;
   loadDevices: () => Promise<void>;
   revokeDevice: (id: string) => Promise<void>;
@@ -2226,16 +2224,6 @@ export const useApp = create<AppStore>((set, get) => ({
       const connectionIds = get().connections.map((connection) => connection.id);
       const pairing = await api.pairStart(connectionIds);
       set({ pairing: { ...pairing, createdAt: Date.now() } });
-      await get().loadDevices();
-    } catch (err) {
-      get().notify('error', get().t('error'), errorText(err));
-    }
-  },
-
-  startMcpPairing: async (allowWrite) => {
-    try {
-      const mcpPairing = await api.pairMcpStart(allowWrite);
-      set({ mcpPairing: { ...mcpPairing, createdAt: Date.now() } });
       await get().loadDevices();
     } catch (err) {
       get().notify('error', get().t('error'), errorText(err));

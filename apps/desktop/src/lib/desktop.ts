@@ -170,6 +170,14 @@ export interface DesktopBridge {
   connectionsCache?: {
     read: () => Promise<{ connections: Array<Record<string, unknown>> } | undefined>;
   };
+  /** 本机 MCP 一键接入：主进程用 admin 主令牌直建设备、落盘 0600 凭据并返回可复制的客户端配置。 */
+  mcp?: {
+    enableLocal: (payload: { allowWrite?: boolean }) => Promise<
+      | { ok: true; scope: string; deviceId: string; command: string; args: string[]; env: Record<string, string>; configJson: string }
+      | { ok: false; code: string }
+    >;
+    disableLocal: () => Promise<{ ok: boolean }>;
+  };
 }
 
 /** 外网访问向导当前状态：env 与向导持久化都读出来，界面据此决定可否修改。 */

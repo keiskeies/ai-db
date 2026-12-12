@@ -89,19 +89,16 @@ export function SettingsModal() {
   const saveSettings = useApp((s) => s.saveSettings);
   const notify = useApp((s) => s.notify);
   const pairing = useApp((s) => s.pairing);
-  const mcpPairing = useApp((s) => s.mcpPairing);
   const cliPairing = useApp((s) => s.cliPairing);
   const devices = useApp((s) => s.devices);
   // 审批弹窗开着时从疲劳提示跳转进来：设置要盖过审批（z70），用户调完策略回到
   // 还没结算的审批继续决定。普通路径没有 pending 审批，不明所以地抬高层级会盖掉别的浮层。
   const approvalPending = useApp((s) => Boolean(s.approval));
   const startPairing = useApp((s) => s.startPairing);
-  const startMcpPairing = useApp((s) => s.startMcpPairing);
   const startCliPairing = useApp((s) => s.startCliPairing);
-  // 移动端、MCP 与 CLI 三张配对卡片各自独立 60 秒倒计时：任一配对码存在时每秒刷新，归零后显示过期。
-  const now = useNow(Boolean(pairing || mcpPairing || cliPairing));
+  // 移动端与 CLI 两张配对卡片各自独立 60 秒倒计时：任一配对码存在时每秒刷新，归零后显示过期。
+  const now = useNow(Boolean(pairing || cliPairing));
   const mobileSecondsLeft = pairing ? secondsLeft(pairing.createdAt, pairing.expiresIn, now) : 0;
-  const mcpSecondsLeft = mcpPairing ? secondsLeft(mcpPairing.createdAt, mcpPairing.expiresIn, now) : 0;
   const cliSecondsLeft = cliPairing ? secondsLeft(cliPairing.createdAt, cliPairing.expiresIn, now) : 0;
   const loadDevices = useApp((s) => s.loadDevices);
   const revokeDevice = useApp((s) => s.revokeDevice);
@@ -109,6 +106,8 @@ export function SettingsModal() {
   const [pairingQr, setPairingQr] = useState('');
   // MCP 写 scope（docs/28 D4）：默认只读；勾选才允许受控写（非破坏性 + 非 prod）。
   const [mcpAllowWrite, setMcpAllowWrite] = useState(false);
+  // 本机 MCP 一键接入：启用后拿到可复制的客户端配置（run-as-node 形态），吊销后清空。
+  const [mcpConfigJson, setMcpConfigJson] = useState('');
   useEffect(() => {
     let alive = true;
     if (!pairing) {
@@ -1262,35 +1261,50 @@ export function SettingsModal() {
                 <div className="setting-card">
                   <div className="row">
                     <KeyRound size={14} />
-                    <strong style={{ fontSize: 12 }}>{t('mcpPairing')}</strong>
+                    <strong style={{ fontSize: 12 }}>{tr("本机 MCP 客户端")}</strong>
                     <div className="spacer" />
-                    <button className="btn small" onClick={() => void startMcpPairing(mcpAllowWrite)} data-testid="mcp-pair-start">
-                      <RefreshCw size={11} /> {t('startMcpPairing')}
+                    <button
+                      className="btn small"
+                      data-testid="mcp-enable-local"
+                      onClick={async () => {
+                        const result = await desktopBridge?.mcp?.enableLocal({ allowWrite: mcpAllowWrite });
+                        if (result?.ok) {
+                          setMcpConfigJson(result.configJson);
+                          await loadDevices();
+                        } else {
+                          notify('error', t('error'), result?.code === 'MCP_BRIDGE_NOT_READY' ? tr("Bridge 尚未就绪，请确认应用已启动本机网关后再试。") : result?.code ?? tr("启用本机 MCP 失败"));
+                        }
+                      }}
+                    >
+                      <RefreshCw size={11} /> {tr("启用本机 MCP")}
                     </button>
                   </div>
                   <label className="row" style={{ marginTop: 6, gap: 8, cursor: 'pointer' }} data-testid="mcp-allow-write-toggle">
                     <input type="checkbox" checked={mcpAllowWrite} onChange={(e) => setMcpAllowWrite(e.target.checked)} />
                     <span style={{ fontSize: 12 }}>{tr("允许写操作（受控：非破坏性且仅限开发/预发连接）")}</span>
                   </label>
-                  {mcpPairing ? (
+                  {mcpConfigJson ? (
                     <div className="pair-panel">
-                      <div className="pair-info">
-                        <div className="row">
-                          <span className="mono" style={{ fontSize: 26, letterSpacing: 8, color: 'var(--agent)' }}>{mcpPairing.code}</span>
-                          <span className={mcpSecondsLeft > 0 ? 'badge write' : 'badge destructive'} data-testid="mcp-pair-countdown">
-                            {mcpSecondsLeft > 0 ? tr("剩余 {0} 秒", { 0: mcpSecondsLeft }) : tr("配对码已过期")}
-                          </span>
-                          <div className="spacer" />
-                          <button className="icon-btn" title={tr("复制配对码")} onClick={() => void navigator.clipboard.writeText(mcpPairing.code)}>
-                            <ShieldCheck size={14} />
-                          </button>
-                        </div>
-                        <p className="hint">{t('mcpPairHint')}</p>
-                        <p className="hint">{tr("Bridge 地址：")}{mcpPairing.url ?? `${mcpPairing.host}:${mcpPairing.port}`}</p>
+                      <p className="hint">{tr("把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。")}</p>
+                      <pre className="mono" style={{ whiteSpace: 'pre-wrap', fontSize: 12 }} data-testid="mcp-config-json">{mcpConfigJson}</pre>
+                      <div className="row" style={{ gap: 8, marginTop: 6 }}>
+                        <button className="btn small" onClick={() => void navigator.clipboard.writeText(mcpConfigJson)}>{tr("复制配置")}</button>
+                        <button className="btn small" onClick={() => void navigator.clipboard.writeText(tr("请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。"))}>{tr("复制指令")}</button>
+                        <div className="spacer" />
+                        <button
+                          className="btn small"
+                          onClick={async () => {
+                            await desktopBridge?.mcp?.disableLocal();
+                            setMcpConfigJson('');
+                            await loadDevices();
+                          }}
+                        >
+                          {tr("吊销")}
+                        </button>
                       </div>
                     </div>
                   ) : (
-                    <p className="hint" style={{ marginTop: 8 }}>{t('mcpPairHint')}</p>
+                    <p className="hint" style={{ marginTop: 8 }}>{tr("点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。")}</p>
                   )}
                 </div>
                 <div className="setting-card">

@@ -18,6 +18,13 @@ files:
   - dist/**/*
   - electron/**/*
   - package.json
+# 本机 MCP 的 run-as-node 形态：MCP 客户端用 ELECTRON_RUN_AS_NODE=1 让 exe 以纯 Node
+# 拉起 resources/electron/mcp/serve-entry.cjs。asar 只有 Electron 运行时能透明读，纯
+# Node（客户端拉起的 node）打不开 asar，所以把 electron/mcp 三个 cjs 原样拷到 asar 外
+# 的 resources/electron/mcp（settings 卡片输出的 entryPath 指向这里，见 Task 5 / R5）。
+extraFiles:
+  - from: electron/mcp
+    to: resources/electron/mcp
 extraResources:
   - from: ../gateway/dist
     to: gateway

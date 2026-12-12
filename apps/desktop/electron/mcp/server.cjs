@@ -2,7 +2,11 @@ const { createInterface } = require('node:readline');
 const { readCredentials } = require('./credentials.cjs');
 
 function run(options = {}) {
-  const pkg = require('../../package.json');
+  // 版本号只在 asar 内（Electron 运行时）能解析到 ../../package.json；纯 Node 经 extraFiles
+  // 从 resources/electron/mcp/ 拉起时该路径不存在（resources/ 下没有 package.json）。
+  // 读不到就落 'unknown'，绝不能让 require 失败拖崩整个 stdio 会话。
+  let pkg = { version: 'unknown' };
+  try { pkg = require('../../package.json'); } catch { /* asar 外：用默认 unknown */ }
   let base, token;
   try {
     const credentials = readCredentials(options.dir);

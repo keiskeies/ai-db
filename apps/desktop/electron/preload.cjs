@@ -77,4 +77,9 @@ contextBridge.exposeInMainWorld('aidbDesktop', {
   connectionsCache: {
     read: () => ipcRenderer.invoke('connections:cache:read'),
   },
+  // 本机 MCP 一键接入：主进程用 admin 主令牌直建设备、落盘 0600 凭据并返回可复制的客户端配置。
+  mcp: {
+    enableLocal: (payload) => ipcRenderer.invoke('mcp:enable-local', payload),
+    disableLocal: () => ipcRenderer.invoke('mcp:disable-local'),
+  },
 });
