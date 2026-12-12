@@ -159,6 +159,23 @@ export function createPairingRouter(deps: ApiDeps): Router {
     next();
   };
 
+  // 本机 MCP 一键接入：admin 主令牌直建受控 scope 设备，不发码、不走码池。
+  // scope 仍由服务端决定（allowWrite 只影响 read/write 二选一），调用方无法伪造 admin/device。
+  router.post('/devices/mcp', requireAdmin, (req, res) => {
+    if (!mcpPairingEnabled(res)) return;
+    const body = obj(req.body ?? {}, 'body');
+    const allowWrite = body.allowWrite === true;
+    const token = randomToken(32);
+    const device = store.createDevice({
+      name: str(body.name) ?? 'AiDB Studio (MCP)',
+      platform: str(body.platform) ?? 'mcp-client',
+      tokenHash: hashToken(token),
+      scope: allowWrite ? 'mcp:write' : 'mcp:readonly',
+    });
+    // 明文令牌只在此刻返回一次；库里只有 hashToken(token)。
+    res.json({ token, device });
+  });
+
   router.get('/devices', requireAdmin, (_req, res) => res.json({ devices: store.listDevices() }));
   router.put('/devices/:id/permissions', requireAdmin, (req, res) => {
     const body = obj(req.body, 'body');
