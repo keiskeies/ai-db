@@ -1,7 +1,7 @@
 # 本机 MCP 直连（`AiDB Studio.exe --mcp`）设计
 
 > 版本基线：对应应用 0.0.13（未发布）
-> 状态：设计待审（rev2：本机一键、无验证码）
+> 状态：已实现（0.0.13）
 > 关联：docs/05、docs/12 §5、docs/31、docs/28 D4
 
 ## 0. 背景与动机
@@ -87,9 +87,10 @@ MCP 验证码取消。本机接入完全在设置页一键完成，用户不碰�
    （0600，桌面端 userData 目录），返回给渲染层：
    - **客户端配置**（可复制）：
      ```json
-     { "mcpServers": { "aidb": { "command": "C:\\Program Files\\AiDB Studio\\AiDB Studio.exe", "args": ["--mcp"] } } }
+     { "mcpServers": { "aidb": { "command": "C:\\Program Files\\AiDB Studio\\AiDB Studio.exe", "args": ["C:\\Program Files\\AiDB Studio\\resources\\electron\\mcp\\serve-entry.cjs"], "env": { "ELECTRON_RUN_AS_NODE": "1" } } } }
      ```
-     exe 路径取 `process.execPath`（打包态即真实安装路径），写模式追加 `"--allow-write"`。
+     exe 路径取 `process.execPath`（打包态即真实安装路径），`args[0]` 是 asar 外的
+     `resources\electron\mcp\serve-entry.cjs` 绝对路径（见文末实现备注），写模式追加 `"--allow-write"`。
    - **复制指令**（对齐 Argus，中英可本地化）：一段说明，粘给 AI 客户端让其自行写入
      MCP 配置并重载。
 4. 卡片显示「已接入 · 设备名 · N 个工具 · 吊销」；再次点击可「重新生成」（先吊销旧 MCP 设备
@@ -199,3 +200,19 @@ MCP 验证码取消。本机接入完全在设置页一键完成，用户不碰�
 - **`--mcp` 与 GUI 并发**：两进程读同一 Bridge，MCP 只读、GUI 主令牌管理，互不争锁。
 - **打包后 server 依赖**：仅 Node 内置模块，asar 内可跑；不进 GUI 单实例锁。
 - **远程 MCP**：明确不支持（非目标），远程用 `aidb` CLI；将来要则另立设计。
+
+## 10. 实现备注（0.0.13 落地时）
+
+- **最终形态 = run-as-node，GUI `--mcp` 已证伪（R5）**：不带 `ELECTRON_RUN_AS_NODE` 的
+  GUI 子系统 exe 经管道拉起时，stdin 的异步事件不送达主进程，`--mcp` 分派收不到
+  JSON-RPC 请求（打包烟测实证 SMOKE_FAIL/超时）。因此 shipped 配置一律是 run-as-node：
+  MCP 客户端以 `ELECTRON_RUN_AS_NODE=1` 让 exe 以纯 Node 方式运行入口脚本，stdout 天然干净。
+  `main.cjs` 顶部的 `--mcp` guard 保留（静默 GUI 拉起是更坏失败模式，guard 让它显式报错）。
+- **extraFiles 落位**：`electron-builder.yml` 的 `extraFiles` 把 `electron/mcp/` 整目录拷到
+  asar **外**的 `resources/electron/mcp/`（`serve-entry.cjs`、`server.cjs`、`credentials.cjs`）。
+  纯 Node 读不了 asar，入口必须在 asar 外；`resolveMcpEntryPath()` 打包态指向
+  `<exeDir>\resources\electron\mcp\serve-entry.cjs`，dev 态回落仓库内 `electron/mcp/`。
+- **配置形态**（设置页「复制配置」与 docs/12 §4.5 同构）：
+  `command=<exe>`，`args=[<exeDir>\resources\electron\mcp\serve-entry.cjs(, --allow-write)]`，
+  `env={"ELECTRON_RUN_AS_NODE":"1"}`。§0–§9 正文中的 `--mcp` 字样是设计期表述，以本节为准。
+
