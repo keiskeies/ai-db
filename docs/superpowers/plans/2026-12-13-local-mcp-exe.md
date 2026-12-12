@@ -355,6 +355,14 @@ git rm -r packages/aidb-mcp scripts/aidb-mcp-server.mjs .github/workflows/publis
 - 编辑 `apps/gateway/Dockerfile`：删除 `COPY packages/aidb-mcp/package.json packages/aidb-mcp/package.json` 行。
 - 编辑 `apps/gateway/test/dockerfile.test.ts`：从 manifest 数组去掉 `'packages/aidb-mcp/package.json'`。
 
+- [ ] **Step 8b: 重生成 lockfile（删 workspace 包必须重生成，手改无效）**
+
+```bash
+npm install --package-lock-only
+```
+
+Run: `npm ci --dry-run 2>&1 | tail -5`（或直接 `npm ci` 到一个临时判断）确认不再报 `Missing: @aidb-studio/aidb-studio`。把 `package-lock.json` 一起提交。npm 可能顺带清洗冗余字段，属正常。
+
 - [ ] **Step 9: 门禁与单测**
 
 Run: `node --test scripts/workflows.test.mjs && node --import tsx --test apps/gateway/test/dockerfile.test.ts && npm --workspace @aidb-studio/cli run test`
@@ -686,6 +694,8 @@ Run: `npm run i18n:extract`
 Expected: 生成新键到 `apps/desktop/src/i18n/locales/*.json`；`npm run verify:i18n` 无缺口（如仍有缺口按提示补 en/zh-CN 源）。
 
 - [ ] **Step 9: 类型检查 + 单测**
+
+先把新测试加入 `apps/desktop/package.json` 的 `test` 脚本 allowlist（该脚本是显式文件清单，不是 glob；不加则永不运行）：在 `test` 字符串中追加 ` test/mcp-local-ui.test.ts`（放在既有某个 `test/*.test.ts` 之后、保持同一 `node --import tsx --test` 调用体内）。
 
 Run: `npm --workspace apps/desktop run typecheck && node --import tsx --test apps/desktop/test/mcp-local-ui.test.ts`
 Expected: PASS。
