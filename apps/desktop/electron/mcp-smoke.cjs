@@ -3,8 +3,9 @@
 //   --run-as-node          : spawn exe <serve-entry.cjs> + ELECTRON_RUN_AS_NODE=1
 //                            （Electron 回退形态：stdout 天然干净，用于隔离「server 本身」与「Chromium 噪声」）
 //   --cred <file>          : 用临时凭据文件覆盖 AIDB_MCP_CREDENTIALS（不碰真实 userData 凭据）
-//   --entry <file>         : 配合 --run-as-node，指定打包态 asar 里的 serve-entry.cjs
-//                            （<exe目录>/resources/app.asar/electron/mcp/serve-entry.cjs）
+//   --entry <file>         : 配合 --run-as-node，指定打包态入口（extraFiles 产物，asar 外）：
+//                            <exe目录>/resources/electron/mcp/serve-entry.cjs
+//                            （纯 Node 读不了 asar，不能指到 resources/app.asar/... 内部）
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { join, resolve } = require('node:path');
