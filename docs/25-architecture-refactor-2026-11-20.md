@@ -95,7 +95,7 @@ apps/gateway/src/routes/notifications.ts
 apps/gateway/src/routes/bots.ts
 ```
 
-### 端点分组（151 个，行号为评审锚点）
+### 端点分组（端点数为评审时点快照，行号为评审锚点）
 
 | 子 router | 端点 | 锚点 |
 |---|---|---|

@@ -7,7 +7,7 @@
 
 - **本机 MCP 直连，装好即用**：MCP 客户端（Claude Code / Claude Desktop / Cursor / Cline / Zed）不再需要 npm——在 **设置 → 本机 MCP 客户端** 点「启用本机 MCP」，把生成的配置复制进客户端即可。凭据仍是受限 `mcp:readonly` 设备（勾选「允许写操作」则为受控 `mcp:write`），可随时在 设置 → 设备 吊销。
 - **MCP 不再发验证码**：`@aidb-studio/aidb-studio` npm 包与 MCP 配对码链路移除，验证码只用于手机远程连接与 `aidb` CLI；本机接入由桌面端主令牌直建设备，令牌只在创建时显示一次。
-- **读取数据时保持软件运行**：MCP 客户端通过本机 AiDB Studio 取数，Studio 未运行时客户端会收到明确提示而不是静默失败。
+- **读取数据时保持软件运行**：MCP 客户端通过本机 AiDB Studio 取数，Studio 未运行时客户端调用会直接报错（而不是挂着等不到结果）。
 
 ## v0.0.12（2026-11-30）
 
