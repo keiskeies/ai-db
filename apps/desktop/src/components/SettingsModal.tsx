@@ -1294,7 +1294,14 @@ export function SettingsModal() {
                         <button
                           className="btn small"
                           onClick={async () => {
-                            await desktopBridge?.mcp?.disableLocal();
+                            const result = await desktopBridge?.mcp?.disableLocal();
+                            if (!result?.ok) {
+                              // 不静默清空配置：设备与本机凭据还在生效，客户端仍取得到数据。
+                              notify('error', t('error'), result?.code === 'MCP_BRIDGE_NOT_READY'
+                                ? tr("吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。")
+                                : tr("吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。"));
+                              return;
+                            }
                             setMcpConfigJson('');
                             await loadDevices();
                           }}

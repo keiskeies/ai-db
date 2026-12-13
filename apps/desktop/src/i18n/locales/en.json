@@ -4583,5 +4583,7 @@
   "复制指令": "Copy instruction",
   "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Click \"Enable local MCP\" to create a local credential, then copy the config into Claude Code / Cursor / Cline or similar. Verification codes are only for phone remote connections.",
   "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "The Bridge isn't ready yet. Make sure the app has started its local gateway, then try again.",
-  "启用本机 MCP 失败": "Failed to enable local MCP"
+  "启用本机 MCP 失败": "Failed to enable local MCP",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocation failed: the Bridge isn't ready and the MCP device is still active. Retry shortly, or revoke under Settings → Devices.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocation failed: the MCP device is still active. Retry shortly, or revoke under Settings → Devices."
 }

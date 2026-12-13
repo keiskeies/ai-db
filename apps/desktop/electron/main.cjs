@@ -486,11 +486,17 @@ ipcMain.handle('mcp:enable-local', async (event, payload) => {
       }).catch(() => {});
     }
   } catch { /* 无旧凭据，忽略 */ }
-  const response = await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/mcp`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayInfo.token}` },
-    body: JSON.stringify({ allowWrite }),
-  });
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gatewayInfo.token}` },
+      body: JSON.stringify({ allowWrite }),
+    });
+  } catch {
+    // 网关在 gatewayInfo 检查之后掉线：回报错误码，别让渲染层收到裸的 IPC 异常。
+    return { ok: false, code: 'MCP_BRIDGE_NOT_READY' };
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok || !body?.token) return { ok: false, code: body?.error?.code ?? 'MCP_CREATE_FAILED' };
   const scope = body.device?.scope ?? 'mcp:readonly';
@@ -512,15 +518,26 @@ ipcMain.handle('mcp:enable-local', async (event, payload) => {
 
 ipcMain.handle('mcp:disable-local', async (event) => {
   if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) return { ok: false };
+  let old;
   try {
-    const old = mcpCredentials.readCredentials(app.getPath('userData'));
-    if (old.deviceId && gatewayInfo) {
-      await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/${encodeURIComponent(old.deviceId)}`, {
+    old = mcpCredentials.readCredentials(app.getPath('userData'));
+  } catch {
+    return { ok: true }; // 本来就没有本机凭据
+  }
+  if (!gatewayInfo) return { ok: false, code: 'MCP_BRIDGE_NOT_READY' };
+  // 吊销失败必须照实回报：静默成功会让界面清空配置，而设备与凭据其实还活着。
+  try {
+    if (old.deviceId) {
+      const response = await fetch(`http://127.0.0.1:${gatewayInfo.port}/api/devices/${encodeURIComponent(old.deviceId)}`, {
         method: 'DELETE',
         headers: { authorization: `Bearer ${gatewayInfo.token}` },
-      }).catch(() => {});
+      });
+      if (!response.ok && response.status !== 404) return { ok: false, code: 'MCP_REVOKE_FAILED' };
     }
-  } catch { /* 无凭据或读失败，忽略 */ }
+  } catch {
+    return { ok: false, code: 'MCP_REVOKE_FAILED' };
+  }
+  mcpCredentials.clearCredentials(app.getPath('userData'));
   return { ok: true };
 });
 

@@ -48,4 +48,13 @@ function writeCredentials(value, dirOverride) {
   return file;
 }
 
-module.exports = { credentialsPath, readCredentials, writeCredentials, atomicWriteCredentials, defaultUserDataDir };
+// 吊销成功后移除本机凭据：留着只会让 MCP 客户端拿着死令牌反复报错。缺文件视为已清理。
+function clearCredentials(dirOverride) {
+  try {
+    unlinkSync(credentialsPath(dirOverride));
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+}
+
+module.exports = { credentialsPath, readCredentials, writeCredentials, atomicWriteCredentials, clearCredentials, defaultUserDataDir };

@@ -176,7 +176,7 @@ export interface DesktopBridge {
       | { ok: true; scope: string; deviceId: string; command: string; args: string[]; env: Record<string, string>; configJson: string }
       | { ok: false; code: string }
     >;
-    disableLocal: () => Promise<{ ok: boolean }>;
+    disableLocal: () => Promise<{ ok: boolean; code?: string }>;
   };
 }
 
