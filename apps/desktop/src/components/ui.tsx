@@ -1,6 +1,7 @@
 import { AlertTriangle, Check, ChevronDown, Copy, Info, X } from 'lucide-react';
 import {
   Children,
+  Fragment,
   isValidElement,
   lazy,
   memo,
@@ -146,7 +147,7 @@ export interface SelectChangeEvent {
   target: { value: string };
 }
 
-type SelectItem = { kind: 'item'; value: string; label: ReactNode; disabled: boolean };
+type SelectItem = { kind: 'item'; value: string; label: ReactNode; text: string; disabled: boolean };
 type SelectNode = SelectItem | { kind: 'group'; label: ReactNode };
 
 function readSelectNodes(children: ReactNode, out: SelectNode[] = []): SelectNode[] {
@@ -158,10 +159,29 @@ function readSelectNodes(children: ReactNode, out: SelectNode[] = []): SelectNod
       readSelectNodes(props.children as ReactNode, out);
     } else if (node.type === Option) {
       const value = String(props.value ?? '');
-      out.push({ kind: 'item', value, label: (props.children as ReactNode) ?? value, disabled: Boolean(props.disabled) });
+      const child = props.children as ReactNode;
+      // 搜索匹配只看纯文本；富文本标签回退到 value，避免拿 ReactNode 去 includes
+      const text = typeof child === 'string' || typeof child === 'number' ? String(child) : value;
+      out.push({ kind: 'item', value, label: child ?? value, text, disabled: Boolean(props.disabled) });
     }
   }
   return out;
+}
+
+/** 把扁平节点切成分段（分组头 + 其下选项），搜索过滤时据此决定分组头留不留。 */
+function segmentNodes(nodes: SelectNode[]): { group: ReactNode | null; items: SelectItem[] }[] {
+  const segments: { group: ReactNode | null; items: SelectItem[] }[] = [];
+  let cur: { group: ReactNode | null; items: SelectItem[] } = { group: null, items: [] };
+  for (const node of nodes) {
+    if (node.kind === 'group') {
+      if (cur.group !== null || cur.items.length) segments.push(cur);
+      cur = { group: node.label, items: [] };
+    } else {
+      cur.items.push(node);
+    }
+  }
+  segments.push(cur);
+  return segments;
 }
 
 interface SelectProps {
@@ -173,20 +193,43 @@ interface SelectProps {
   title?: string;
   placeholder?: string;
   disabled?: boolean;
+  /** 弹层顶部的匹配搜索框；选项很少还嫌占地方时传 false 关掉。 */
+  search?: boolean;
   [dataAttribute: `data-${string}`]: unknown;
 }
 
 /** 与原生 select 同签名的自定义下拉：value/onChange/data-testid 照旧，弹层走主题样式。 */
-export function Select({ value: rawValue, onChange, children, className = '', style, title, placeholder, disabled = false, ...rest }: SelectProps) {
+export function Select({ value: rawValue, onChange, children, className = '', style, title, placeholder, disabled = false, search = true, ...rest }: SelectProps) {
   const value = String(rawValue);
   const nodes = useMemo(() => readSelectNodes(children), [children]);
   const items = useMemo(() => nodes.filter((node): node is SelectItem => node.kind === 'item'), [nodes]);
   const selected = items.find((item) => item.value === value);
   const [open, setOpen] = useState(false);
-  const [cursor, setCursor] = useState(0);
+  const [query, setQuery] = useState('');
+  // 键盘光标记「选项 value」而不是下标：过滤后列表长度会变，按下标会串位
+  const [focusValue, setFocusValue] = useState<string | null>(null);
   const [box, setBox] = useState({ left: 0, top: 0, minWidth: 0 });
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // 选项一多就自带匹配搜索：按选项文本或 value 做子串过滤（不区分大小写）
+  const showSearch = search !== false && items.length >= 8;
+  const q = query.trim().toLowerCase();
+  const segments = useMemo(() => segmentNodes(nodes), [nodes]);
+  // 选项文本、value 之外，分组名也参与匹配：命中分组名（如「向量」）时整组可见
+  const visible = useMemo(() => {
+    if (!q) return items;
+    const out: SelectItem[] = [];
+    for (const segment of segments) {
+      const groupHit = typeof segment.group === 'string' && segment.group.toLowerCase().includes(q);
+      for (const item of segment.items) {
+        if (groupHit || item.text.toLowerCase().includes(q) || item.value.toLowerCase().includes(q)) out.push(item);
+      }
+    }
+    return out;
+  }, [items, segments, q]);
+  const visibleSet = useMemo(() => new Set(visible), [visible]);
 
   const place = useCallback(() => {
     const trigger = triggerRef.current;
@@ -206,9 +249,10 @@ export function Select({ value: rawValue, onChange, children, className = '', st
     if (!trigger || disabled) return;
     const rect = trigger.getBoundingClientRect();
     setBox({ left: rect.left, top: rect.bottom + 4, minWidth: rect.width });
-    setCursor(Math.max(0, items.findIndex((item) => item.value === value)));
+    setQuery('');
+    setFocusValue(value);
     setOpen(true);
-  }, [disabled, items, value]);
+  }, [disabled, value]);
 
   const choose = useCallback(
     (next: string) => {
@@ -222,7 +266,6 @@ export function Select({ value: rawValue, onChange, children, className = '', st
   useLayoutEffect(() => {
     if (!open) return;
     place();
-    menuRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node;
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
@@ -238,7 +281,31 @@ export function Select({ value: rawValue, onChange, children, className = '', st
     };
   }, [open, place]);
 
+  // 键盘光标指向「当前聚焦选项的 value」；过滤后原值不在列表里就回落到第一个可选项
+  const activeIndex = useMemo(() => {
+    if (focusValue !== null) {
+      const index = visible.findIndex((item) => item.value === focusValue && !item.disabled);
+      if (index >= 0) return index;
+    }
+    return visible.findIndex((item) => !item.disabled);
+  }, [visible, focusValue]);
+  const focusTarget = activeIndex >= 0 && visible[activeIndex] ? visible[activeIndex].value : null;
+
+  // 过滤会让弹层高度变化：重新定位（含上翻），并把键盘光标项滚进可视区
+  useLayoutEffect(() => {
+    if (!open) return;
+    place();
+  }, [open, q, place]);
+  useEffect(() => {
+    if (!open || focusTarget === null) return;
+    menuRef.current
+      ?.querySelector<HTMLElement>(`[data-value="${CSS.escape(focusTarget)}"]`)
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [open, focusTarget]);
+
   const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    // 中文输入法组词期间不抢键（Enter/空格属于候选选择，Escape 属于取消组词）
+    if (event.nativeEvent.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       setOpen(false);
@@ -249,30 +316,32 @@ export function Select({ value: rawValue, onChange, children, className = '', st
       setOpen(false);
       return;
     }
-    const step = (from: number, direction: number) => {
-      for (let index = from + direction; index >= 0 && index < items.length; index += direction) {
-        if (!items[index].disabled) return index;
+    const typing = showSearch && event.target === searchInputRef.current;
+    const move = (from: number, direction: number) => {
+      for (let index = from + direction; index >= 0 && index < visible.length; index += direction) {
+        if (!visible[index].disabled) return visible[index].value;
       }
-      return from;
+      return focusTarget;
     };
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      setCursor((prev) => step(prev, event.key === 'ArrowDown' ? 1 : -1));
+      setFocusValue(move(activeIndex, event.key === 'ArrowDown' ? 1 : -1));
       return;
     }
-    if (event.key === 'Home' || event.key === 'End') {
+    // 搜索框里 Home/End 留给移动文本光标
+    if (!typing && (event.key === 'Home' || event.key === 'End')) {
       event.preventDefault();
-      setCursor(event.key === 'Home' ? 0 : Math.max(0, items.length - 1));
+      const item = event.key === 'Home' ? visible.find((entry) => !entry.disabled) : [...visible].reverse().find((entry) => !entry.disabled);
+      if (item) setFocusValue(item.value);
       return;
     }
-    if (event.key === 'Enter' || event.key === ' ') {
+    // 空格要能打进搜索框；只有焦点不在搜索框时才当作「选中」
+    if (event.key === 'Enter' || (event.key === ' ' && !typing)) {
       event.preventDefault();
-      const item = items[cursor];
+      const item = visible[activeIndex];
       if (item && !item.disabled) choose(item.value);
     }
   };
-
-  let itemCursor = -1;
   return (
     <>
       <button
@@ -300,36 +369,65 @@ export function Select({ value: rawValue, onChange, children, className = '', st
       {open ? (
         <div
           ref={menuRef}
-          className="select-menu"
+          className={`select-menu${showSearch ? ' select-menu-searchable' : ''}`}
           style={{ left: box.left, top: box.top, minWidth: box.minWidth }}
           role="listbox"
           tabIndex={-1}
-          autoFocus
+          // 有搜索框时焦点归输入框（打字即过滤），没有才让菜单自己拿焦点
+          autoFocus={!showSearch}
           aria-label={title}
           onKeyDown={onMenuKeyDown}
           data-testid={typeof rest['data-testid'] === 'string' ? `${rest['data-testid']}-menu` : undefined}
         >
-          {nodes.map((node, index) => {
-            if (node.kind === 'group') return <div key={`g_${index}`} className="select-group">{node.label}</div>;
-            itemCursor += 1;
-            const active = itemCursor === cursor;
-            const isSelected = node.value === value;
+          {showSearch ? (
+            /* sticky 在菜单顶部：滚动时搜索框不动；不带 data-value，选项枚举逻辑不会误认成选项 */
+            <div className="select-search">
+              <input
+                ref={searchInputRef}
+                className="select-search-input"
+                type="text"
+                placeholder={tr('输入关键词')}
+                aria-label={tr('输入关键词')}
+                value={query}
+                autoFocus
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => setQuery(event.target.value)}
+                // 按键不在这拦：冒泡给菜单的 onMenuKeyDown，方向键直接走选项
+              />
+            </div>
+          ) : null}
+          {segments.map((segment, index) => {
+            const itemsInSegment = segment.items.filter((item) => visibleSet.has(item));
+            if (!itemsInSegment.length) return null;
             return (
-              <button
-                key={`${node.value}_${index}`}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                disabled={node.disabled}
-                data-value={node.value}
-                className={`select-menu-item ${isSelected ? 'active' : ''} ${active ? 'cursor' : ''}`}
-                onClick={() => choose(node.value)}
-              >
-                <span className="select-item-label truncate">{node.label}</span>
-                {isSelected ? <Check size={11} /> : null}
-              </button>
+              <Fragment key={`s_${index}`}>
+                {segment.group !== null ? <div className="select-group">{segment.group}</div> : null}
+                {itemsInSegment.map((node, itemIndex) => {
+                  const isSelected = node.value === value;
+                  const active = focusTarget !== null && node.value === focusTarget;
+                  return (
+                    <button
+                      key={`${node.value}_${index}_${itemIndex}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      disabled={node.disabled}
+                      data-value={node.value}
+                      className={`select-menu-item ${isSelected ? 'active' : ''} ${active ? 'cursor' : ''}`}
+                      // 按下不抢焦点：搜索框失焦后输入法组词、滚动位置都会丢
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => choose(node.value)}
+                    >
+                      <span className="select-item-label truncate">{node.label}</span>
+                      {isSelected ? <Check size={11} /> : null}
+                    </button>
+                  );
+                })}
+              </Fragment>
             );
           })}
+          {!visible.length ? <div className="select-empty">{tr('无结果')}</div> : null}
         </div>
       ) : null}
     </>
