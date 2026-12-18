@@ -58,7 +58,7 @@ type DialectId = 'sqlite' | 'mysql' | 'postgres' | 'mssql' | 'oracle' | 'clickho
 | 搜索 | Elasticsearch | elasticsearch-http | —（DSL） | 索引/mapping 浏览 + `_search` DSL |
 | 搜索 | OpenSearch | elasticsearch-http | —（DSL） | 兼容 Elasticsearch `_search` DSL |
 | 国产 PG 系 | 金仓 KingbaseES | postgres | postgres | 全功能；默认端口 54321 |
-| 国产 PG 系 | openGauss / GaussDB | postgres | postgres | 全功能；注意 sha256 认证 |
+| 国产 PG 系 | openGauss / GaussDB | postgres | postgres | 全功能；sha256 / md5sha256 认证已内置，SM3 见 §11 |
 | 国产 PG 系 | 瀚高 / Vastbase / IvorySQL | postgres | postgres | 全功能 |
 | 国产 MySQL 系 | OceanBase / TiDB / PolarDB / TDSQL / GreatSQL / GoldenDB | mysql | mysql | 全功能；行为差异见 notes |
 | 国产分析型 | GBase 8a / Doris / StarRocks | mysql | mysql | 查询可用；DDL/结构同步关闭 |
@@ -308,12 +308,12 @@ docker run -d --rm --name aidb-ci-redis -p 6379:6379 redis/redis-stack-server:7.
 
 ## 11. 已知限制
 
-- 查询超时：MySQL / PostgreSQL / ClickHouse / SQL Server / Oracle / Redis / FalkorDB / 达梦按 `queryTimeoutMs` 生效（ClickHouse 用 AbortSignal，SQL Server 用 requestTimeout，Oracle 用 callTimeout；Redis / FalkorDB / 达梦超时后主动断开在途连接）。Redis / FalkorDB 另设 300s 连接级安全上限，避免元数据调用永久挂起；SQLite/DuckDB 为同步执行无法中断。
+- 查询超时：MySQL / PostgreSQL / openGauss / GaussDB / ClickHouse / SQL Server / Oracle / Redis / FalkorDB / 达梦按 `queryTimeoutMs` 生效（ClickHouse 用 AbortSignal，SQL Server 用 requestTimeout，Oracle 用 callTimeout；Redis / FalkorDB / 达梦超时后主动断开在途连接）。Redis / FalkorDB 另设 300s 连接级安全上限，避免元数据调用永久挂起；SQLite/DuckDB 为同步执行无法中断。
 
 - MongoDB 结构是采样推断，不能替代模型校验；authSource / replicaSet 可通过在 Host 字段填完整 `mongodb://` URI 传入。
 - Redis 键浏览基于 SCAN 采样，超大键空间只展示当前批次；`SELECT` 被拒绝，请用数据库下拉切换 DB。
 - Neo4j 结果为 JSON 单元格，带节点/关系/路径的结果会切到交互式图视图（力导向布局、缩放平移、拖动节点、属性面板、搜索高亮，超大图退回环形布局）；属性推断基于 30 个样本，复杂图模型请用 `CALL db.labels()` / `db.schema.visualization()` 核对。
-- openGauss/GaussDB 的 sha256 认证与标准 `pg` 驱动不兼容；当前要求实例改用 md5 或使用兼容认证，后续可补 SASL/侧车。
+- openGauss/GaussDB 复用 PG 的 `Authentication'R'` 子码做私有认证（`10`=sha256、`11`=md5sha256、`13`=SM3），标准 `pg` 驱动会把 `10` 当成 SCRAM 而直接报 `SASL: Only mechanism(s) SCRAM-SHA-256 are supported`。gateway 对 `gaussdb` / `opengauss` 改用 `config.stream` 注入的传输层兼容流：TCP（可选 SSLRequest + TLS，认证在 TLS 之内）→ 在报文边界上截获 `R/10`、`R/11` 并按 openGauss 的算法回 `PasswordMessage` → 收到 `R/0` 后整条链路转为原样透传，其余认证（`R/3` cleartext、`R/5` md5、SCRAM）与所有正常报文仍由 `pg` 自己处理。`R/10` 覆盖 80/84/144 三种报文体布局与 plain / md5 / sha256 三种口令存储；迭代次数只接受 1..10000000。注意本兼容流以协议 3.0 握手，服务端实际回带 64 字节 `server_signature` 的 144 字节布局（不校验），PBKDF2 轮数因此恒为默认 2048；84 字节的 3.51 显式迭代分支为前向兼容预留，当前不会触发。**仍未支持 `R/13` SM3**（`password_encryption_type=3`，需要国密 SM3 摘要）：请在服务端改用 sha256（`=2`）或 md5sha256（`=1`）存储口令、重新执行 `ALTER USER ... IDENTIFIED BY ...` 让口令哈希重写，或把 pg_hba 改为 `md5`（openGauss 没有 scram-sha-256 认证方法，pg_hba 写它会导致服务端拒绝加载配置）。另因认证前占用同一条流，gauss 连接的「取消查询」不会发出 CancelRequest，而是通过销毁在途连接实现取消（服务端随连接终止查询，与 MySQL/Redis 等引擎同法）。查询超时按 `queryTimeoutMs` 生效（默认 30 秒、恢复脚本放宽到 600 秒）：以服务端 `statement_timeout` 为主，服务端无响应时由客户端看门狗销毁连接兜底。
 - 国产分析型（Doris/StarRocks/GBase 8a）只保证查询与浏览，DDL 设计器按能力位关闭。
 - 达梦 dmdb 使用 DES-CFB 登录加密，Node 18+ 需要 `--openssl-legacy-provider`；桌面端 Bridge 与 `npm start` 已内置该参数，独立部署请自行添加。DM 方言沿用 Oracle 兼容类型与 `LIMIT` 分页，复杂 PL/SQL、系统表差异仍需按实例验证。
 - DuckDB 使用 sqlite 方言的引号/占位符/LIMIT，DDL 设计器关闭；DuckDB 原生模块已随 gateway 打包，但桌面端优先使用系统 Node，回退到 Electron Node 时需按 ABI 验证二进制。

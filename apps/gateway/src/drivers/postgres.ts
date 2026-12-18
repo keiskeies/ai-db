@@ -5,6 +5,7 @@ import type { Driver, DriverTestResult, RunOptions } from './types';
 import { DbError, estimateValueBytes, MAX_RESULT_BYTES } from './types';
 import { wrapSelectLimit } from './sqlCap';
 import { nodeTlsOptions } from './ssl';
+import { createGaussStreamFactory } from './gauss-sasl';
 import { throwIfAborted } from './timeout';
 
 const { Pool: PgPool } = pg;
@@ -89,13 +90,34 @@ export class PostgresDriver implements Driver {
     const key = database ?? this.opts.database ?? 'postgres';
     let pool = this.pools.get(key);
     if (!pool) {
+      // openGauss/GaussDB 的 sha256/md5sha256 认证走私有协议（复用 Authentication'' 的子码
+      // 10/11/13），pg-protocol 只会 SCRAM。这里换成自造的 stream 工厂在传输层兼容：TLS 与
+      // 认证应答都在流内部完成，所以给 pg 的 ssl 必须是 undefined（不能再走 requestSsl）。
+      const gauss = this.engine === 'gaussdb' || this.engine === 'opengauss';
       pool = new PgPool({
         host: this.opts.host,
         port: this.opts.port,
         user: this.opts.user,
         password: this.opts.password,
         database: key,
-        ssl: nodeTlsOptions(this.opts),
+        ...(gauss
+          ? {
+              // SSL 由兼容流在 PG 协议内自己协商（SSLRequest + TLS），所以这里必须显式
+              // 关掉 pg 的 SSL：ssl 缺省时 pg 会读 PGSSLMODE 环境变量，一旦为 require 等值
+              // pg 会在兼容流外再抢一次 SSLRequest、把首条真实报文当 'S'/'N' 吃掉；
+              // PGSSLNEGOTIATION=direct 还会在外面直接套 TLS。两个键都得钉死。
+              stream: createGaussStreamFactory({
+                host: this.opts.host,
+                port: this.opts.port,
+                user: this.opts.user,
+                password: this.opts.password,
+                ssl: this.opts.ssl,
+                sslInsecure: this.opts.sslInsecure,
+              }),
+              ssl: false,
+              sslnegotiation: 'postgres' as const,
+            }
+          : { ssl: nodeTlsOptions(this.opts) }),
         max: 3,
         connectionTimeoutMillis: 10000,
         // 会话级服务端兜底：内省/test 等直接 pool.query 的路径拿不到 client 句柄，

@@ -726,7 +726,7 @@ export const ENGINES: EngineMeta[] = [
     supportsSsh: true,
     supportsSsl: true,
     description: '华为开源 PostgreSQL 系数据库',
-    notes: '默认 sha256 认证，标准 pg 驱动需实例改为 md5 或使用兼容认证',
+    notes: 'sha256 / md5sha256 认证已内置；SM3（password_encryption_type=3）暂不支持，请改用 sha256 或 md5sha256',
     color: '#0EA5E9',
   },
   {
