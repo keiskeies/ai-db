@@ -11,6 +11,14 @@ export interface DmOptions {
   user?: string;
   password?: string;
   database?: string;
+  /**
+   * 达梦登录加密逃生门（docs/37 WP-B）。对应 dmdb 连接串属性 loginEncrypt——
+   * 上游契约见 dmdb@1.0.52452 index.d.ts L626-629「通信是否加密 @default true」
+   * （https://cdn.jsdelivr.net/npm/dmdb@1.0.52452/index.d.ts）。
+   * 缺省（undefined）与 true 都不下发任何属性，即保持上游缺省的加密登录；
+   * 仅显式 false 才追加 loginEncrypt=false，用于要求非默认加密配置的实例。
+   */
+  dmLoginEncrypt?: boolean;
 }
 
 function metaList(metaData: unknown): dmdb.Metadata[] {
@@ -35,10 +43,18 @@ function normalizeValue(value: unknown): unknown {
   return value;
 }
 
-function dmHint(err: any): string | undefined {
+/** 导出仅为单测钉住分支优先级与正则口径（dm.test.ts）；生产调用方都在本文件内。 */
+export function dmHint(err: any): string | undefined {
   const message = String(err?.message ?? '');
   if (/digital envelope routines|ERR_OSSL_EVP_UNSUPPORTED/i.test(message)) {
     return '达梦驱动使用 DES-CFB 登录加密，需要 Node 启动参数 --openssl-legacy-provider；桌面端 Bridge 已内置，独立部署请添加该参数';
+  }
+  // 加密握手类失败（docs/37 WP-B）：提示显式逃生门，但不自动降级重试——
+  // 静默退回明文登录会把「连上了」掩盖成安全降级，必须由用户在连接设置里确认。
+  // 只匹配 dmdb 的加密类错误文案（error.js 6071/6072/6069 的中英串）与 loginEncrypt 属性名，
+  // 不用裸 encrypt：dmHint 也被查询/事务路径复用，TDE 报错或 SQL 文本里的 encrypt 不该指向本开关。
+  if (/消息加密失败|消息解密失败|不支持的加密类型|Fail to (?:encrypt|decrypt) message|Invalid cipher type|通讯加密|通信加密|loginEncrypt/i.test(message)) {
+    return '实例可能要求非默认的通信加密配置；可在连接设置中关闭「登录加密（DM）」后重试（注意：关闭该开关会降低口令传输保护）';
   }
   return undefined;
 }
@@ -57,7 +73,10 @@ export class DmDriver implements Driver {
     if (!this.connecting) {
       const user = encodeURIComponent(this.opts.user ?? 'SYSDBA');
       const password = encodeURIComponent(this.opts.password ?? '');
-      const connectString = `dm://${user}:${password}@${authorityHost(this.opts.host || '127.0.0.1')}:${this.opts.port || 5236}`;
+      // 达梦登录加密逃生门（docs/37 WP-B）：仅显式 false 才下发 loginEncrypt=false；
+      // true/缺省不下发任何属性，保持 dmdb 上游缺省（加密登录），现行为不变。
+      const encryptParam = this.opts.dmLoginEncrypt === false ? '?loginEncrypt=false' : '';
+      const connectString = `dm://${user}:${password}@${authorityHost(this.opts.host || '127.0.0.1')}:${this.opts.port || 5236}${encryptParam}`;
       this.connecting = dmdb
         .createPool({
           connectString,

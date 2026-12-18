@@ -4615,5 +4615,19 @@
   " 导出": " Dışa aktar",
   " 导入": " İçe aktar",
   "目标写法拆不成单表，未做行数预演": "Hedef tek bir tabloya indirgenemediğinden satır sayısı önizlemesi çalıştırılmadı.",
-  "表内约 ": "Tabloda yaklaşık "
+  "表内约 ": "Tabloda yaklaşık ",
+  "本机 MCP 客户端": "Yerel makine MCP istemcisi",
+  "启用本机 MCP": "Yerel MCP'yi etkinleştir",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "MCP istemcisinin mcpServers bölümüne aşağıdaki bölümü ekleyin; istemci veri okuduğunda, AiDB Studio çalışmaya devam etmelidir.",
+  "复制配置": "Yapılandırmayı kopyala",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Lütfen bu makinenin MCP sunucusu olarak AiDB'yi ekleyin (adı aidb, taşıma yöntemi stdio, komut ve parametreler en son kopyalanan yapılandırmaya göre), mevcut AI istemcisinin MCP yapılandırmasına yazın ve etkin olması için nasıl yeniden yükleneceğini açıklayın.",
+  "复制指令": "Komutu kopyala",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "'Yerel MCP'yi etkinleştirmek için tıklayın ve ardından, Claude Code / Cursor / Cline gibi istemcilere yapılandırmayı kopyalayın. Doğrulama kodu yalnızca mobil üzerinden uzaktan bağlantı için kullanılır.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge henüz hazır değil. Lütfen tekrar denemeden önce uygulamanın yerel ağ geçidini başlattığından emin olun.",
+  "启用本机 MCP 失败": "Yerel MCP etkinleştirilemedi",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "İptal başarısız: Bridge hazır değil ve MCP cihazı hâlâ aktif. Lütfen daha sonra tekrar deneyin veya Ayarlar → Cihazlar bölümünden iptal edin.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "İptal başarısız: MCP cihazı hala aktif. Lütfen daha sonra tekrar deneyin veya Ayarlar → Cihazlar bölümünden iptal edin.",
+  "登录加密（DM）": "Giriş şifrelemesi (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Bunu yalnızca örnek, varsayılan olmayan bir iletişim şifreleme yapılandırması gerektirdiğinde kapatın; kapatmak, parolanızın iletim sırasında korunmasını zayıflatır.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Şifreli giriş müzakeresini kapatır; yalnızca örnek, varsayılan olmayan bir şifreleme yapılandırması gerektirdiğinde kullanın"
 }

@@ -4615,5 +4615,19 @@
   " 导出": " Exportieren",
   " 导入": " Importieren",
   "目标写法拆不成单表，未做行数预演": "Das Ziel kann nicht auf eine einzelne Tabelle reduziert werden, daher wurde keine Vorschau der Zeilenanzahl ausgeführt.",
-  "表内约 ": "Die Tabelle enthält ca "
+  "表内约 ": "Die Tabelle enthält ca ",
+  "本机 MCP 客户端": "Lokaler Rechner MCP-Client",
+  "启用本机 MCP": "Lokales MCP aktivieren",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Fügen Sie den folgenden Abschnitt zu den mcpServers des MCP-Clients hinzu; wenn der Client Daten liest, muss AiDB Studio weiterhin ausgeführt werden.",
+  "复制配置": "Konfiguration kopieren",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Bitte fügen Sie AiDB als den MCP-Server dieser Maschine hinzu (Name aidb, Transportmethode stdio, Befehl und Parameter gemäß der zuletzt kopierten Konfiguration), schreiben Sie es in die MCP-Konfiguration des aktuellen AI-Clients und erklären Sie, wie man sie neu lädt, damit sie wirksam wird.",
+  "复制指令": "Befehl kopieren",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Klicken Sie auf 'Lokales MCP aktivieren', um lokale Anmeldeinformationen zu erstellen, und kopieren Sie dann die Konfiguration zu Clients wie Claude Code / Cursor / Cline. Der Bestätigungscode wird nur für die Fernverbindung über Mobilgeräte verwendet.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge ist noch nicht bereit. Bitte stellen Sie sicher, dass die Anwendung das lokale Gateway gestartet hat, bevor Sie es erneut versuchen.",
+  "启用本机 MCP 失败": "Fehler beim Aktivieren des lokalen MCP",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Widerruf fehlgeschlagen: Bridge ist nicht bereit, und das Gerät MCP ist noch aktiv. Bitte versuchen Sie es später erneut oder widerrufen Sie es in Einstellungen → Geräte.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Widerruf fehlgeschlagen: Das MCP-Gerät ist noch aktiv. Bitte versuchen Sie es später erneut oder widerrufen Sie es in Einstellungen → Geräte.",
+  "登录加密（DM）": "Anmeldeverschlüsselung (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Schalten Sie dies nur aus, wenn die Instanz eine nicht standardmäßige Kommunikationsverschlüsselungskonfiguration erfordert; das Ausschalten schwächt den Schutz Ihres Passworts während der Übertragung.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Deaktiviert die verschlüsselte Anmeldeverhandlung; nur verwenden, wenn die Instanz eine nicht standardmäßige Verschlüsselungskonfiguration erfordert"
 }

@@ -4615,5 +4615,19 @@
   " 导出": " Xuất",
   " 导入": " Nhập",
   "目标写法拆不成单表，未做行数预演": "Không thể giảm mục tiêu xuống một bảng duy nhất, do đó không chạy bản xem trước số hàng.",
-  "表内约 ": "Bảng chứa khoảng "
+  "表内约 ": "Bảng chứa khoảng ",
+  "本机 MCP 客户端": "Máy cục bộ MCP khách",
+  "启用本机 MCP": "Bật MCP cục bộ",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Thêm phần sau vào mcpServers của client MCP; khi client đọc dữ liệu, AiDB Studio cần phải tiếp tục chạy.",
+  "复制配置": "Sao chép cấu hình",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Vui lòng thêm AiDB làm máy chủ MCP của máy này (tên aidb, phương thức truyền stdio, lệnh và các tham số theo cấu hình vừa sao chép), ghi nó vào cấu hình MCP của khách hàng AI hiện tại, và giải thích cách tải lại để có hiệu lực.",
+  "复制指令": "Sao chép lệnh",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Nhấp vào 'Bật Local MCP' để tạo thông tin đăng nhập cục bộ, sau đó sao chép cấu hình này đến các máy khách như Claude Code / Cursor / Cline. Mã xác minh chỉ được sử dụng cho kết nối từ xa qua di động.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge chưa sẵn sàng. Vui lòng đảm bảo ứng dụng đã khởi động cổng kết nối cục bộ trước khi thử lại.",
+  "启用本机 MCP 失败": "Không thể kích hoạt MCP cục bộ",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Thu hồi thất bại: Bridge chưa sẵn sàng, và thiết bị MCP vẫn đang hoạt động. Vui lòng thử lại sau, hoặc thu hồi nó trong Cài đặt → Thiết bị.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Thu hồi thất bại: Thiết bị MCP vẫn đang hoạt động. Vui lòng thử lại sau, hoặc thu hồi nó trong Cài đặt → Thiết bị.",
+  "登录加密（DM）": "Mã hóa đăng nhập (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Chỉ tắt điều này khi phiên bản yêu cầu một cấu hình mã hóa giao tiếp khác với mặc định; tắt nó sẽ làm giảm mức độ bảo vệ mật khẩu của bạn trong quá trình truyền tải.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Tắt việc thương lượng đăng nhập được mã hóa; chỉ sử dụng khi phiên bản yêu cầu một cấu hình mã hóa khác với mặc định"
 }

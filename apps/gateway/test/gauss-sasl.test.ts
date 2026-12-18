@@ -9,10 +9,12 @@ import net from 'node:net';
 import tls from 'node:tls';
 import pg from 'pg';
 import {
+  resolveIteration,
   createGaussStreamFactory,
   gaussMd5Sha256Payload,
   gaussSha256Md5Payload,
   gaussSha256Payload,
+  gaussSm3Payload,
 } from '../src/drivers/gauss-sasl';
 import { PostgresDriver } from '../src/drivers/postgres';
 
@@ -58,6 +60,17 @@ function referenceSha256Md5(user: string, password: string, salt: Buffer): strin
   return 'sha256' + hex(sha(Buffer.concat([md5Hex, salt])));
 }
 
+/** R/13 SM3 的同语言镜像：与 referenceSha256 唯一差异是 storedKey 换成 SM3。 */
+function referenceSm3(password: string, r64: string, token: string, iteration: number): string {
+  const k = crypto.pbkdf2Sync(password, Buffer.from(r64, 'hex'), iteration, 32, 'sha1');
+  const clientKey = hmac(k, 'Client Key');
+  const storedKey = crypto.createHash('sm3').update(clientKey).digest();
+  const sig = hmac(storedKey, Buffer.from(token, 'hex'));
+  const out = Buffer.alloc(sig.length);
+  for (let i = 0; i < out.length; i++) out[i] = (sig[i] as number) ^ (clientKey[i] as number);
+  return hex(out);
+}
+
 /**
  * 外部 KAT：按 openGauss 官方 JDBC MD5Digest 的算法，用 JVM 自带 crypto provider
  * （PBKDF2WithHmacSHA1 / HmacSHA256 / SHA-256 / MD5，与 Node crypto 不同的库）对同一组
@@ -67,9 +80,35 @@ function referenceSha256Md5(user: string, password: string, salt: Buffer): strin
  */
 const KAT = {
   sha256_2048: 'dd176b79cd08713901886d3969bc3b8a0592e31fc299864baef922b8db002b1c',
+  // openGauss GUC auth_iteration_count 默认 10000（docker 真机 SHOW 实证），真机默认迭代下的固化值
+  sha256_10000: '9010e10726d36c08ed92f636d060e6beb3f8dc98a42d0740e5cd52eab73f7d90',
   sha256_4096: '2a5c5789ab5ef43d464f106278c4dae8c7e2fa0051e21fbad77b35eddebbfce1',
   md5sha256: 'md590a49ec49bbf06558cedaf1431b35ffa',
   sha256md5: 'sha2564494326fa69cdc2c66e7d66afd194659f395281e602eeee93a65a6260a08740c',
+};
+
+/**
+ * SM3 侧的外部 KAT（跨语言/跨密码库背书）：
+ * - sm3_abc：GB/T 32905-2016 附录 A.1 示例向量（'abc' 的 SM3 摘要），钉住运行时 sm3 本身。
+ * - proof_go：go-opengauss v0.3.1 TestSM3ProofKnownAnswer 的已知应答（Go 标准库 x/crypto/sm3
+ *   复算），输入与其测试常量逐字节相同，钉住整条 clientProof 推导链与上游实现一致。
+ *   来源：gitee.com/opengauss/openGauss-connector-go-pq sm3_test.go。
+ * - fixed_2048/fixed_4096：与本文件固定输入（PASSWORD/R64/TOKEN）绑定的固化值（真实 Node
+ *   v24.14.0 / OpenSSL 3.5.5 复算），供全链路断言引用；同库复算只作回归钉，不背书跨实现。
+ */
+const KAT_SM3 = {
+  sm3_abc: '66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0',
+  proof_go: '5ac942bc74b003ab3d818ac2bd1ef3fcc40becc45bf393d550e8aa9f7932f7e3',
+  fixed_2048: '4239708502f18378be296a9516cba084eda712590c30bb80f7671ec263beb241',
+  fixed_4096: '6b9a0a47f00f6bcb1037d67b8f41494b9da3c54a809e4d4c2affdfdf8ef0bacc',
+  fixed_10000: '50e8512843e0aaa185afd0e0904e0b1e2f562029e4022d0eaf7c424364280286',
+  // docker openGauss 5.100 真机抓包（u_sm3、password_encryption_type=3 实例）：官方 JDBC
+  // （BouncyCastle）单会话完整挑战-应答对，gaussSm3Payload 推导链与真机逐字节一致的回归钉。
+  live_rand: '6a2e7c1f935b735d1addb4c62a714c59ff554e142be9542ad397afce4a9eaf97',
+  live_token: '73ecbd94',
+  live_iteration: 10_000,
+  live_password: 'Aidb@Sm3_2026x',
+  live_proof: '47dca2f7dd5e08f583db3e41a81e95f715dc75275c8863a95035bcecf248e187',
 };
 
 // ---------------------------------------------------------------------------
@@ -127,18 +166,44 @@ function queryResponse(value: string): Buffer[] {
   return [frame('T', rd), frame('D', dr), frame('C', cstr('SELECT 1')), readyForQuery()];
 }
 
-/** R/10 的三种报文体布局：80（协议 3.0/3.50）、84（3.51 带迭代次数）、144（带 server_signature）。 */
-function sha256Challenge(layout: 80 | 84 | 144): Buffer {
+/** 144 布局尾部 server_signature：hex(HMAC(SHA256, HMAC(SHA256(PBKDF2(pwd,R64,it),label), TOKEN))）。 */
+function serverSignature(password: string, label: string, iteration: number): Buffer {
+  const k = crypto.pbkdf2Sync(password, Buffer.from(R64, 'hex'), iteration, 32, 'sha1');
+  return Buffer.from(hex(hmac(hmac(k, label), Buffer.from(TOKEN, 'hex'))), 'ascii');
+}
+
+/** R/10 的三种报文体布局：80（3.50 无尾部）、84（3.51 尾部 Int32 迭代）、144（3.0 尾部 64 字节签名）。 */
+function sha256Challenge(layout: 80 | 84 | 144, iteration = 10_000): Buffer {
   const method = Buffer.allocUnsafe(4);
   method.writeInt32BE(2, 0); // storedMethod = 2（sha256 存储）
   const head = Buffer.concat([method, Buffer.from(R64, 'ascii'), Buffer.from(TOKEN, 'ascii')]);
   if (layout === 80) return auth(10, head);
   if (layout === 84) {
     const it = Buffer.allocUnsafe(4);
-    it.writeInt32BE(2048, 0);
+    it.writeInt32BE(iteration, 0);
     return auth(10, Buffer.concat([head, it]));
   }
-  return auth(10, Buffer.concat([head, Buffer.alloc(64, 0x7f)]));
+  // 真机 3.0 布局的尾部是真公式签名（sha256 存储用错拼 "Sever Key"，真机抓包对拍证实），
+  // 兼容层靠它反推迭代；填垃圾字节只能测兜底路径（见 sigGarbage 用例）。
+  return auth(10, Buffer.concat([head, serverSignature(PASSWORD, 'Sever Key', iteration)]));
+}
+
+/**
+ * R/13 的三种报文体布局：与 sha256Challenge 逐字段同构，差别只有子码 13 与 storedMethod=3
+ * （服务端 auth.cpp 在 R/13 里恒回 3）。迭代次数在 84 尾部显式给出（测「不可信迭代」分支），
+ * 在 144 尾部编进真公式 server_signature（sm3 存储用正确拼写 "Server Key"，供客户端反推）。
+ */
+function sm3Challenge(layout: 80 | 84 | 144, iteration = 10_000): Buffer {
+  const method = Buffer.allocUnsafe(4);
+  method.writeInt32BE(3, 0); // storedMethod = 3（sm3 存储）
+  const head = Buffer.concat([method, Buffer.from(R64, 'ascii'), Buffer.from(TOKEN, 'ascii')]);
+  if (layout === 80) return auth(13, head);
+  if (layout === 84) {
+    const it = Buffer.allocUnsafe(4);
+    it.writeInt32BE(iteration, 0);
+    return auth(13, Buffer.concat([head, it]));
+  }
+  return auth(13, Buffer.concat([head, serverSignature(PASSWORD, 'Server Key', iteration)]));
 }
 
 /**
@@ -217,6 +282,20 @@ interface FakeServer {
   close(): Promise<void>;
 }
 
+/** 按布局构造挑战；144 布局可用 sigGarbage 换成垃圾签名（测反推失败兜底 10000）。 */
+function challengeFor(
+  mode: 'sha256' | 'sm3',
+  layout: 80 | 84 | 144,
+  iteration: number,
+  sigGarbage?: '7f' | 'short',
+): Buffer {
+  const garbage = sigGarbage === 'short' ? Buffer.alloc(16, 0x7f) : sigGarbage === '7f' ? Buffer.alloc(64, 0x7f) : null;
+  if (layout !== 144 || !garbage) return mode === 'sha256' ? sha256Challenge(layout, iteration) : sm3Challenge(layout, iteration);
+  const method = Buffer.allocUnsafe(4);
+  method.writeInt32BE(mode === 'sha256' ? 2 : 3, 0);
+  return auth(mode === 'sha256' ? 10 : 13, Buffer.concat([method, Buffer.from(R64, 'ascii'), Buffer.from(TOKEN, 'ascii'), garbage]));
+}
+
 function startFakeServer(
   mode: AuthMode,
   seen: Seen,
@@ -227,6 +306,12 @@ function startFakeServer(
     sslStopBeforeAnswer?: boolean;
     /** 收到口令应答后再重放一次同布局挑战：验证客户端的重复挑战守卫。 */
     replayChallenge?: boolean;
+    /** 下发认证挑战后立即断开：模拟「非兼容客户端拿到私有挑战后失败退出」。 */
+    closeAfterChallenge?: boolean;
+    /** 迭代次数：84 写进尾部 Int32，144 编进真公式 server_signature；用于下发不可信迭代值。 */
+    iteration?: number;
+    /** 144 布局尾部改填垃圾字节（测签名反推失败兜底）：7f×64 或 0x7f×16。 */
+    sigGarbage?: '7f' | 'short';
   } = {},
 ): Promise<FakeServer> {
   return new Promise((resolve, reject) => {
@@ -274,15 +359,16 @@ function startFakeServer(
             seen.startup = buf.subarray(4, len).toString('utf8');
             buf = buf.subarray(len);
             state = 'auth';
-            if (mode === 'sha256') io.write(sha256Challenge(opts.layout ?? 80));
+            if (mode === 'sha256') io.write(challengeFor('sha256', opts.layout ?? 80, opts.iteration ?? 10_000, opts.sigGarbage));
             else if (mode === 'sha256-md5') {
               const rest = Buffer.allocUnsafe(8);
               rest.writeInt32BE(1, 0); // storedMethod = 1（md5 存储）
               SALT.copy(rest, 4);
               io.write(auth(10, rest));
             } else if (mode === 'md5sha256') io.write(auth(11, Buffer.concat([Buffer.from(R64, 'ascii'), SALT])));
-            else if (mode === 'sm3') io.write(auth(13, Buffer.concat([Buffer.from(R64, 'ascii'), SALT])));
+            else if (mode === 'sm3') io.write(challengeFor('sm3', opts.layout ?? 80, opts.iteration ?? 10_000, opts.sigGarbage));
             else io.write(auth(5, SALT));
+            if (opts.closeAfterChallenge) io.end();
             continue;
           }
           if (buf.length < 5) return;
@@ -308,7 +394,7 @@ function startFakeServer(
             seen.passwordPayload = Buffer.from(body.subarray(0, body.length - 1));
             if (opts.replayChallenge) {
               // 口令应答后重放同一挑战：正常客户端必须识别为重放并断开（GAUSS_AUTH_REPLAY）。
-              io.write(sha256Challenge(opts.layout ?? 80));
+              io.write(challengeFor('sha256', opts.layout ?? 80, opts.iteration ?? 10_000, opts.sigGarbage));
               continue;
             }
             if (mode === 'pg-md5') {
@@ -356,7 +442,7 @@ const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 
 function makeClient(
   port: number,
-  extra: { user?: string; password?: string | null; ssl?: boolean; sslInsecure?: boolean; connectTimeoutMs?: number } = {},
+  extra: { user?: string; password?: string | null; ssl?: boolean; sslInsecure?: boolean; connectTimeoutMs?: number; engineLabel?: string } = {},
 ): PgClientInstance {
   const user = extra.user ?? USER;
   // password: null 表示「连接设置里没填口令」：pg 与兼容流两侧都不给口令。
@@ -378,6 +464,7 @@ function makeClient(
       sslInsecure: extra.sslInsecure,
       // 仅测试注入更短看门狗以快速验证超时路径；缺省仍是生产的 10 秒。
       connectTimeoutMs: extra.connectTimeoutMs,
+      engineLabel: extra.engineLabel,
     }),
   });
 }
@@ -421,6 +508,25 @@ test('sha256 通道里的 md5 存储载荷是 sha256 + 64 位 hex，共 70 字�
   assert.equal(payload.toString('ascii'), KAT.sha256md5);
 });
 
+test('SM3 载荷：运行时 sm3 摘要、go-opengauss 官方 KAT、与 sha256 链的差异性', () => {
+  // 运行时 sm3 本身必须等于国标示例向量（OpenSSL no-sm3 构建会在 createHash 就抛，这里等于隐式断言可用性）。
+  assert.equal(crypto.createHash('sm3').update('abc').digest('hex'), KAT_SM3.sm3_abc);
+  const payload = gaussSm3Payload(PASSWORD, R64, TOKEN, 2048);
+  assert.equal(payload.length, 64);
+  assert.match(payload.toString('ascii'), /^[0-9a-f]{64}$/);
+  assert.equal(payload.toString('ascii'), referenceSm3(PASSWORD, R64, TOKEN, 2048));
+  assert.equal(payload.toString('ascii'), KAT_SM3.fixed_2048);
+  assert.equal(gaussSm3Payload(PASSWORD, R64, TOKEN, 4096).toString('ascii'), KAT_SM3.fixed_4096);
+  // 跨实现背书：与 go-opengauss v0.3.1 官方已知应答逐字节一致（Go x/crypto/sm3 复算）。
+  assert.equal(
+    gaussSm3Payload('sm3@abc123', '5ae737626add65f8da1b063104a6c4e2dc25b7343d8512a74826dc5b5e3e5188', '01020304', 10000).toString('ascii'),
+    KAT_SM3.proof_go,
+  );
+  // 与 sha256 链唯一差异是 storedKey：结果必须不同，防止复制粘贴漏换摘要。
+  assert.notEqual(payload.toString('ascii'), gaussSha256Payload(PASSWORD, R64, TOKEN, 2048).toString('ascii'));
+  assert.notEqual(gaussSm3Payload(PASSWORD, R64, '11223344', 2048).toString('ascii'), payload.toString('ascii'));
+});
+
 // ---------------------------------------------------------------------------
 // 全链路（真实 pg.Client + 假 openGauss）
 // ---------------------------------------------------------------------------
@@ -443,7 +549,7 @@ test('R/10 sha256：pg.Client 经兼容流完成认证，之后的报文原样�
   assert.equal(seen.sslRequestSeen, false);
   // 服务端收到的 PasswordMessage 载荷必须与算法结果逐字节相同（无 NUL、小写 hex）。
   assert.equal(seen.passwordPayload?.length, 64);
-  assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 2048));
+  assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 10_000));
   assert.deepEqual(seen.queries, ['SELECT 42 AS v']);
 });
 
@@ -457,8 +563,8 @@ test('R/10 的 84/144 布局（显式迭代次数、server_signature）同样通
       await srv.close();
     });
     await client.connect();
-    // 84 尾部是 2048，144 忽略 server_signature，两者结果都与 80 布局一致。
-    assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 2048), 'layout ' + layout);
+    // 84 尾部 Int32 与 144 尾部真签名都指向 10000，与 80 布局的兜底迭代一致。
+    assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 10_000), 'layout ' + layout);
   }
 });
 
@@ -488,18 +594,110 @@ test('R/11 md5sha256：35 字节载荷', async (t) => {
   assert.equal(seen.passwordPayload?.toString('utf8'), referenceMd5Sha256(PASSWORD, R64, SALT));
 });
 
-test('R/13 SM3 抛中文 DbError 并给出可操作的下一步', async (t) => {
+test('R/13 SM3（80 布局）：pg.Client 经兼容流认证成功，载荷与官方 KAT 链一致', async (t) => {
   const seen = newSeen();
-  const srv = await startFakeServer('sm3', seen);
+  const srv = await startFakeServer('sm3', seen, { layout: 80 });
+  const client = makeClient(srv.port);
+  t.after(async () => {
+    await client.end().catch(() => undefined);
+    await srv.close();
+  });
+
+  await client.connect();
+  const res = await client.query('SELECT 42 AS v');
+  assert.deepEqual(res.rows, [{ v: '42' }]);
+  assert.equal(seen.passwordPayload?.length, 64);
+  // 80 布局不带迭代，兜底 DEFAULT_ITERATIONS=10000（真机 GUC 默认值），与 fixed_10000 对齐。
+  assert.equal(seen.passwordPayload?.toString('utf8'), referenceSm3(PASSWORD, R64, TOKEN, 10_000));
+  assert.equal(seen.passwordPayload?.toString('utf8'), KAT_SM3.fixed_10000);
+});
+
+test('R/13 的 84/144 布局：显式迭代次数与 server_signature 反推', async (t) => {
+  // 84 尾部 2048/4096 换值必须换结果（迭代真的参与推导）；144 的尾部签名按 2048 生成，
+  // 客户端必须反推出 2048，结果与 84/2048 一致。
+  const cases = [
+    { layout: 84 as const, iteration: 2048, want: KAT_SM3.fixed_2048 },
+    { layout: 84 as const, iteration: 4096, want: KAT_SM3.fixed_4096 },
+    { layout: 144 as const, iteration: 2048, want: KAT_SM3.fixed_2048 },
+  ];
+  for (const c of cases) {
+    const seen = newSeen();
+    const srv = await startFakeServer('sm3', seen, { layout: c.layout, iteration: c.iteration });
+    const client = makeClient(srv.port);
+    t.after(async () => {
+      await client.end().catch(() => undefined);
+      await srv.close();
+    });
+    await client.connect();
+    assert.equal(seen.passwordPayload?.toString('utf8'), c.want, `layout ${c.layout}/${c.iteration}`);
+  }
+});
+
+test('144 布局用 server_signature 反推迭代次数；签名不认识时兜底 10000', async (t) => {
+  // 真机 3.0 布局（pg 默认就走这条）不带迭代字段，服务端把迭代编进了尾部签名。
+  // 假服务端按 2048 生成真公式签名，兼容层必须反推出 2048 而不是用兜底 10000。
+  const seen = newSeen();
+  const srv = await startFakeServer('sha256', seen, { layout: 144, iteration: 2048 });
+  const client = makeClient(srv.port);
+  t.after(async () => {
+    await client.end().catch(() => undefined);
+    await srv.close();
+  });
+  await client.connect();
+  assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 2048));
+  assert.notEqual(seen.passwordPayload?.toString('utf8'), KAT.sha256_10000);
+
+  // 尾部是垃圾签名（长度仍 144）：反推全不命中，兜底 DEFAULT_ITERATIONS=10000 继续认证，
+  // 不因个别版本改了签名公式而硬失败。
+  const seen2 = newSeen();
+  const srv2 = await startFakeServer('sha256', seen2, { layout: 144, sigGarbage: '7f' });
+  const client2 = makeClient(srv2.port);
+  t.after(async () => {
+    await client2.end().catch(() => undefined);
+    await srv2.close();
+  });
+  await client2.connect();
+  assert.equal(seen2.passwordPayload?.toString('utf8'), KAT.sha256_10000);
+});
+
+test('144 布局尾部长度残缺按非法长度断开（不得静默兜底）', async (t) => {
+  const seen = newSeen();
+  const srv = await startFakeServer('sha256', seen, { layout: 144, sigGarbage: 'short' });
+  t.after(() => srv.close());
+  const client = makeClient(srv.port);
+  await assert.rejects(client.connect(), (err: unknown) => {
+    assert.equal((err as { code?: string }).code, 'GAUSS_AUTH_MALFORMED');
+    return true;
+  });
+  assert.equal(seen.passwordPayload, null);
+});
+
+test('真机向量：docker openGauss 抓包的 R/13 挑战-应答对逐字节复现', () => {
+  // 复现：docker 起 openGauss（password_encryption_type=3），以 sm3 存储账号抓 R/13。
+  // rand/token/iteration/proof 取自官方 JDBC（BouncyCastle）单会话，钉住 gaussSm3Payload
+  // 的推导链（PBKDF2-HMAC-SHA1 + SM3(storedKey)）与 resolveIteration 的签名公式。
+  const { live_rand: r64, live_token: token, live_iteration: it, live_password: pw, live_proof: proof } = KAT_SM3;
+  assert.equal(gaussSm3Payload(pw, r64, token, it).toString('ascii'), proof);
+  const k = crypto.pbkdf2Sync(pw, Buffer.from(r64, 'hex'), it, 32, 'sha1');
+  const sig = Buffer.from(hex(hmac(hmac(k, 'Server Key'), Buffer.from(token, 'hex'))), 'ascii');
+  assert.equal(resolveIteration(pw, 'Server Key', r64, token, sig), it);
+  // 交叉钉：sha256 存储用错拼 label，正确拼写在这里必须反推失败（兜底 10000 恰好等于真机迭代）。
+  const sigWrongLabel = Buffer.from(hex(hmac(hmac(k, 'Sever Key'), Buffer.from(token, 'hex'))), 'ascii');
+  assert.equal(resolveIteration(pw, 'Sever Key', r64, token, sigWrongLabel), 10_000);
+});
+
+test('R/13 下发不可信迭代次数必须断开（与 sha256 分支同一护栏）', async (t) => {
+  const seen = newSeen();
+  const srv = await startFakeServer('sm3', seen, { layout: 84, iteration: 2147483647 });
   t.after(() => srv.close());
   const client = makeClient(srv.port);
   await assert.rejects(client.connect(), (err: unknown) => {
     const e = err as Error & { code?: string };
-    assert.match(e.message, /SM3/);
-    assert.match(e.message, /password_encryption_type/);
-    assert.equal(e.code, 'GAUSS_SM3_UNSUPPORTED');
+    assert.match(e.message, /迭代次数不可信/);
+    assert.equal(e.code, 'GAUSS_AUTH_ITERATIONS');
     return true;
   });
+  // 护栏在算 PBKDF2 之前生效，口令不会发上线。
   assert.equal(seen.passwordPayload, null);
 });
 
@@ -616,7 +814,7 @@ test('ssl:true 勾选不校验证书：SSLRequest→TLS 升级→sha256 认证�
   assert.match(String(res.rows[0]?.v), /openGauss/);
   assert.equal(seen.sslRequestSeen, true);
   // 认证发生在 TLS 之内：服务端解密后拿到的载荷仍与算法结果逐字节一致。
-  assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 2048));
+  assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 10_000));
 });
 
 test('#7 未勾选「不校验证书」时自签证书必须拒绝（GAUSS_SSL_HANDSHAKE 并提示勾选）', async (t) => {
@@ -675,4 +873,68 @@ test('#4 服务端重放认证挑战必须断开（GAUSS_AUTH_REPLAY，不能无
   });
   // 只答过一次挑战：第二次挑战被守卫挡住而不是再写一份 PasswordMessage。
   assert.notEqual(seen.passwordPayload, null);
+});
+
+// ---------------------------------------------------------------------------
+// WP-A（docs/37）：Vastbase 纳入兼容流 + 报错文案按引擎插值
+// ---------------------------------------------------------------------------
+
+test('WP-A#1 vastbase 走兼容流：sha256 认证全链路成功（与 gaussdb 同一路径）', async () => {
+  const seen = newSeen();
+  const srv = await startFakeServer('sha256', seen);
+  const driver = new PostgresDriver(
+    { host: '127.0.0.1', port: srv.port, user: USER, password: PASSWORD, database: 'postgres' },
+    'vastbase',
+  );
+  try {
+    const r = await driver.test();
+    assert.equal(r.ok, true, 'vastbase 必须走兼容流认证成功：' + JSON.stringify(r));
+    assert.match(seen.startup, /user/);
+    assert.equal(seen.passwordPayload?.toString('utf8'), referenceSha256(PASSWORD, R64, TOKEN, 10_000));
+  } finally {
+    await driver.close();
+    await srv.close();
+  }
+});
+
+test('WP-A#2 engineLabel 插值：Vastbase 的报错不得出现 openGauss（跨品牌误导）', async () => {
+  const seen = newSeen();
+  // sslAnswer 'N'：兼容流在 SSL 协商阶段就失败，验证该条报错的品牌名。
+  // 走 PostgresDriver('vastbase') 生产路径而非直连 makeClient：这样断言同时覆盖
+  // engineMeta(this.engine).label → engineLabel 的注入接线（删掉 postgres.ts 的注入会翻红）。
+  const srv = await startFakeServer('sha256', seen, { sslAnswer: 'N' });
+  const driver = new PostgresDriver(
+    { host: '127.0.0.1', port: srv.port, user: USER, password: PASSWORD, database: 'postgres', ssl: true },
+    'vastbase',
+  );
+  try {
+    const r = await driver.test();
+    assert.equal(r.ok, false);
+    assert.match(String(r.message), /Vastbase/, '文案应带用户实际连接的引擎名');
+    assert.doesNotMatch(String(r.message), /openGauss|GaussDB/, '不得出现其它品牌名');
+  } finally {
+    await driver.close();
+    await srv.close();
+  }
+});
+
+test('WP-A#3 highgo 不在兼容集合内：私有挑战不被误接管，也不会发出兼容应答', async () => {
+  const seen = newSeen();
+  // 挑战下发即断开：pg（未接管）只能以连接终止收场；若兼容流越权接管了 highgo，
+  // 它会先把 PasswordMessage 发上线，seen.passwordPayload 就不为 null。
+  const srv = await startFakeServer('sha256', seen, { closeAfterChallenge: true });
+  const driver = new PostgresDriver(
+    { host: '127.0.0.1', port: srv.port, user: USER, password: PASSWORD, database: 'postgres' },
+    'highgo',
+  );
+  try {
+    const r = await driver.test();
+    // 瀚高安全版布局未经真机取证（docs/37 不做清单），故意不接管：pg 直连失败如实上报。
+    // 这条断言把「highgo 不进 GAUSS_COMPAT_ENGINES」的决定固化为回归。
+    assert.equal(r.ok, false);
+    assert.equal(seen.passwordPayload, null, 'highgo 不得被兼容流接管应答');
+  } finally {
+    await driver.close();
+    await srv.close();
+  }
 });

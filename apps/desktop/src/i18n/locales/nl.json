@@ -4615,5 +4615,19 @@
   " 导出": " Exporteren",
   " 导入": " Importeren",
   "目标写法拆不成单表，未做行数预演": "Het doel kan niet worden teruggebracht tot één tabel, dus er is geen voorbeeld van het aantal rijen uitgevoerd.",
-  "表内约 ": "De tabel bevat ongeveer "
+  "表内约 ": "De tabel bevat ongeveer ",
+  "本机 MCP 客户端": "Lokale machine MCP client",
+  "启用本机 MCP": "Schakel lokale MCP in",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Voeg de volgende sectie toe aan de mcpServers van de MCP-client; wanneer de client gegevens leest, moet AiDB Studio actief blijven.",
+  "复制配置": "Configuratie kopiëren",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Voeg AiDB toe als de MCP-server van deze machine (naam aidb, transportmethode stdio, opdracht en parameters volgens de laatst gekopieerde configuratie), schrijf het in de MCP-configuratie van de huidige AI-client, en leg uit hoe het opnieuw te laden om van kracht te worden.",
+  "复制指令": "Kopieer opdracht",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Klik op 'Lokale MCP inschakelen' om lokale referenties te genereren, kopieer vervolgens de configuratie naar clients zoals Claude Code / Cursor / Cline. De verificatiecode wordt alleen gebruikt voor externe verbinding via mobiel.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge is nog niet klaar. Zorg ervoor dat de applicatie de lokale gateway heeft gestart voordat u het opnieuw probeert.",
+  "启用本机 MCP 失败": "Kon lokale MCP niet inschakelen",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Intrekking mislukt: Bridge is niet klaar, en het MCP-apparaat is nog actief. Probeer het later opnieuw, of intrek het in Instellingen → Apparaten.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Intrekking mislukt: MCP-apparaat is nog actief. Probeer het later opnieuw, of intrek het in Instellingen → Apparaten.",
+  "登录加密（DM）": "Login-encryptie (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Schakel dit alleen uit wanneer de instantie een niet-standaard configuratie voor communicatie-encryptie vereist; het uitschakelen ervan verzwakt de bescherming van uw wachtwoord tijdens verzending.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Schakelt versleutelde loginonderhandeling uit; gebruik alleen wanneer de instantie een niet-standaard encryptieconfiguratie vereist"
 }

@@ -1,5 +1,6 @@
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
+import { engineMeta } from '@aidb/core';
 import type { ColumnInfo, Engine, ForeignKeyInfo, IndexInfo, QueryResult, TableInfo } from '@aidb/core';
 import type { Driver, DriverTestResult, RunOptions } from './types';
 import { DbError, estimateValueBytes, MAX_RESULT_BYTES } from './types';
@@ -30,6 +31,18 @@ const DEFAULT_QUERY_TIMEOUT_MS = 30000;
 const METADATA_TIMEOUT_MS = 30000;
 /** 备份恢复整段脚本的服务端上限（与网关 execScript 的 600s 约定对齐）。 */
 const SCRIPT_TIMEOUT_MS = 600000;
+
+/**
+ * 走私有 sha256 认证兼容流的引擎集合（docs/37 WP-A）。
+ * - opengauss/gaussdb：私有协议 R/10、R/11、R/13（docs/37 §2）。
+ * - vastbase：Vastbase G100 衍生活跃于 openGauss，默认口令存储即 sha256，报文布局与
+ *   openGauss 一致（openGauss JDBC/连接器同栈佐证）。
+ * 集合是「尝试接管认证」而非「强制私有认证」：cleartext/md5 等标准认证仍原样透传，
+ * 即便某家发行版布局有出入，失败面也只限私有认证分支，不会伤及标准认证连接。
+ * 刻意不含 highgo：瀚高安全版的扩展认证布局未经真机取证，误接管会把可用连接做坏
+ * （docs/37 §5 不做清单）；将来取证达标后往本集合加一项即可，无需其它改动。
+ */
+const GAUSS_COMPAT_ENGINES: readonly Engine[] = ['opengauss', 'gaussdb', 'vastbase'];
 
 export interface PgOptions {
   host: string;
@@ -90,10 +103,10 @@ export class PostgresDriver implements Driver {
     const key = database ?? this.opts.database ?? 'postgres';
     let pool = this.pools.get(key);
     if (!pool) {
-      // openGauss/GaussDB 的 sha256/md5sha256 认证走私有协议（复用 Authentication'' 的子码
-      // 10/11/13），pg-protocol 只会 SCRAM。这里换成自造的 stream 工厂在传输层兼容：TLS 与
-      // 认证应答都在流内部完成，所以给 pg 的 ssl 必须是 undefined（不能再走 requestSsl）。
-      const gauss = this.engine === 'gaussdb' || this.engine === 'opengauss';
+      // openGauss/GaussDB/Vastbase 的 sha256/md5sha256 认证走私有协议（复用 Authentication'R'
+      // 的子码 10/11/13），pg-protocol 只会 SCRAM。这里换成自造的 stream 工厂在传输层兼容：
+      // TLS 与认证应答都在流内部完成，所以给 pg 的 ssl 必须显式 false（不能再走 requestSsl）。
+      const gauss = GAUSS_COMPAT_ENGINES.includes(this.engine);
       pool = new PgPool({
         host: this.opts.host,
         port: this.opts.port,
@@ -113,6 +126,8 @@ export class PostgresDriver implements Driver {
                 password: this.opts.password,
                 ssl: this.opts.ssl,
                 sslInsecure: this.opts.sslInsecure,
+                // 报错文案按用户实际连接的引擎品牌插值（docs/37 WP-A）。
+                engineLabel: engineMeta(this.engine).label,
               }),
               ssl: false,
               sslnegotiation: 'postgres' as const,

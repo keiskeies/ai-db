@@ -157,6 +157,8 @@ export async function createDriver(config: ConnectionConfig, secret: ConnectionS
         user: config.username ?? 'SYSDBA',
         password: secret.password,
         database: config.database,
+        // 达梦登录加密逃生门（docs/37 WP-B）：透传选项；undefined/true 保持缺省加密行为。
+        dmLoginEncrypt: config.options?.dmLoginEncrypt,
       });
       return { driver, close: () => closeWithTunnel(driver) };
     }

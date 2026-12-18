@@ -4615,5 +4615,19 @@
   " 导出": " Esporta",
   " 导入": " Importa",
   "目标写法拆不成单表，未做行数预演": "La destinazione non può essere ridotta a una singola tabella, quindi non è stata eseguita alcuna anteprima del conteggio delle righe.",
-  "表内约 ": "La tabella contiene circa "
+  "表内约 ": "La tabella contiene circa ",
+  "本机 MCP 客户端": "Macchina locale MCP client",
+  "启用本机 MCP": "Abilita MCP locale",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Aggiungi la seguente sezione ai mcpServers del client MCP; quando il client legge i dati, AiDB Studio deve rimanere in esecuzione.",
+  "复制配置": "Copia configurazione",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Si prega di aggiungere AiDB come server MCP di questa macchina (nome aidb, metodo di trasporto stdio, comando e parametri secondo l'ultima configurazione copiata), scriverlo nella configurazione MCP dell'attuale client AI e spiegare come ricaricarlo per renderlo effettivo.",
+  "复制指令": "Copia comando",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Fai clic su 'Abilita Local MCP' per generare le credenziali locali, quindi copia la configurazione sui client come Claude Code / Cursor / Cline. Il codice di verifica viene utilizzato solo per la connessione remota tramite mobile.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge non è ancora pronto. Assicurati che l'applicazione abbia avviato il gateway locale prima di riprovare.",
+  "启用本机 MCP 失败": "Impossibile abilitare MCP locale",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revoca non riuscita: Bridge non è pronto e il dispositivo MCP è ancora attivo. Si prega di riprovare più tardi o di revocarlo in Impostazioni → Dispositivi.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revoca non riuscita: il dispositivo MCP è ancora attivo. Per favore riprova più tardi, oppure revocalo in Impostazioni → Dispositivi.",
+  "登录加密（DM）": "Crittografia del login (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Spegni questo solo quando l'istanza richiede una configurazione di crittografia della comunicazione non predefinita; spegnerlo indebolisce la protezione della tua password durante il transito.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Disattiva la negoziazione del login crittografato; usalo solo quando l'istanza richiede una configurazione di crittografia non predefinita"
 }

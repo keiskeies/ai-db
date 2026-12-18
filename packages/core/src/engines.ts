@@ -411,7 +411,7 @@ export const ENGINES: EngineMeta[] = [
     supportsSsh: true,
     supportsSsl: false,
     description: '国产关系型数据库，Oracle 兼容语法',
-    notes: '默认端口 5236；系统表与大小写规则需按实例验证',
+    notes: '默认端口 5236；系统表与大小写规则需按实例验证；登录加密默认开启，实例要求非默认加密配置时可在连接设置中关闭（会降低口令传输保护）',
     color: '#B91C1C',
   },
   {
@@ -726,7 +726,7 @@ export const ENGINES: EngineMeta[] = [
     supportsSsh: true,
     supportsSsl: true,
     description: '华为开源 PostgreSQL 系数据库',
-    notes: 'sha256 / md5sha256 认证已内置；SM3（password_encryption_type=3）暂不支持，请改用 sha256 或 md5sha256',
+    notes: 'sha256 / md5sha256 / SM3 认证已内置',
     color: '#0EA5E9',
   },
   {
@@ -899,6 +899,7 @@ export const ENGINES: EngineMeta[] = [
     supportsSsh: true,
     supportsSsl: true,
     description: '海量数据 PostgreSQL 系数据库',
+    notes: '沿用 openGauss 私有 sha256 / SM3 认证，已内置兼容',
     color: '#6366F1',
   },
   {

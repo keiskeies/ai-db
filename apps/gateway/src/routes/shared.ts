@@ -112,6 +112,8 @@ export function connectionOptions(value: unknown): ConnectionConfig['options'] |
   if (typeof raw.authSource === 'string' && raw.authSource.trim()) out.authSource = raw.authSource.trim();
   if (typeof raw.directConnection === 'boolean') out.directConnection = raw.directConnection;
   if (raw.redisMode === 'cluster' || raw.redisMode === 'standalone') out.redisMode = raw.redisMode;
+  // 达梦登录加密逃生门开关（docs/37 WP-B）：只认显式布尔；undefined 保持缺省（加密）行为。
+  if (typeof raw.dmLoginEncrypt === 'boolean') out.dmLoginEncrypt = raw.dmLoginEncrypt;
   return out;
 }
 

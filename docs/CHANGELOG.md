@@ -8,6 +8,10 @@
 - **本机 MCP 直连，装好即用**：MCP 客户端（Claude Code / Claude Desktop / Cursor / Cline / Zed）不再需要 npm——在 **设置 → 本机 MCP 客户端** 点「启用本机 MCP」，把生成的配置复制进客户端即可。凭据仍是受限 `mcp:readonly` 设备（勾选「允许写操作」则为受控 `mcp:write`），可随时在 设置 → 设备 吊销。
 - **MCP 不再发验证码**：`@aidb-studio/aidb-studio` npm 包与 MCP 配对码链路移除，验证码只用于手机远程连接与 `aidb` CLI；本机接入由桌面端主令牌直建设备，令牌只在创建时显示一次。
 - **读取数据时保持软件运行**：MCP 客户端通过本机 AiDB Studio 取数，Studio 未运行时客户端调用会直接报错（而不是挂着等不到结果）。
+- **openGauss / GaussDB 开箱可连**：默认口令存储为 sha256（或 md5sha256）的实例不再报 `SASL: Only mechanism(s) SCRAM-SHA-256 are supported`，直接填写地址与账号密码即可连接，无需把实例改成 md5。
+- **国密 SM3 口令存储开箱可连**：`password_encryption_type=3`（SM3）的 openGauss / GaussDB / Vastbase 实例同样直接连接，无需再改服务端口令存储方式（认证推导链内置国密 SM3 摘要，与官方实现有固定向量互验）。
+- **Vastbase 开箱可连**：Vastbase G100 沿用 openGauss 私有认证，纳入同一兼容流；报错文案按实际连接的引擎名提示，不再让 Vastbase 用户看到 openGauss 字样。
+- **达梦登录加密逃生门**：个别达梦实例要求非默认的通信加密配置导致登录失败时，可在连接设置中关闭「登录加密（DM）」（对应连接串 `loginEncrypt=false`）后重试；缺省行为不变，软件不会自动降级重试，关闭后口令传输保护会降低，请确认场景后再关。
 
 ## v0.0.12（2026-11-30）
 

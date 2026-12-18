@@ -4615,5 +4615,19 @@
   " 导出": " Ekspor",
   " 导入": " Impor",
   "目标写法拆不成单表，未做行数预演": "Target tidak dapat dikurangi menjadi satu tabel, sehingga tidak ada pratinjau jumlah baris yang dijalankan.",
-  "表内约 ": "Tabel berisi sekitar "
+  "表内约 ": "Tabel berisi sekitar ",
+  "本机 MCP 客户端": "Mesin lokal MCP klien",
+  "启用本机 MCP": "Aktifkan MCP lokal",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Tambahkan bagian berikut ke mcpServers dari klien MCP; ketika klien membaca data, AiDB Studio perlu tetap berjalan.",
+  "复制配置": "Salin konfigurasi",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Silakan tambahkan AiDB sebagai server MCP dari mesin ini (nama aidb, metode transportasi stdio, perintah dan parameter sesuai dengan konfigurasi terakhir yang disalin), tuliskan ke dalam konfigurasi MCP dari klien AI saat ini, dan jelaskan bagaimana memuat ulangnya agar berlaku.",
+  "复制指令": "Salin perintah",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Klik 'Enable Local MCP' untuk membuat kredensial lokal, kemudian salin konfigurasi ke klien seperti Claude Code / Cursor / Cline. Kode verifikasi hanya digunakan untuk koneksi jarak jauh melalui ponsel.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge belum siap. Harap pastikan aplikasi telah memulai gateway lokal sebelum mencoba lagi.",
+  "启用本机 MCP 失败": "Gagal mengaktifkan MCP lokal",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Pencabutan gagal: Bridge belum siap, dan perangkat MCP masih aktif. Silakan coba lagi nanti, atau cabut di Pengaturan → Perangkat.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Pencabutan gagal: perangkat MCP masih aktif. Silakan coba lagi nanti, atau cabut di Pengaturan → Perangkat.",
+  "登录加密（DM）": "Enkripsi login (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Matikan ini hanya ketika instance memerlukan konfigurasi enkripsi komunikasi non-standar; mematikannya akan melemahkan perlindungan kata sandi Anda saat dikirim.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Mematikan negosiasi login terenkripsi; gunakan hanya ketika instance memerlukan konfigurasi enkripsi non-standar"
 }

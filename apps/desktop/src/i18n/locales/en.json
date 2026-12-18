@@ -4585,5 +4585,8 @@
   "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "The Bridge isn't ready yet. Make sure the app has started its local gateway, then try again.",
   "启用本机 MCP 失败": "Failed to enable local MCP",
   "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocation failed: the Bridge isn't ready and the MCP device is still active. Retry shortly, or revoke under Settings → Devices.",
-  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocation failed: the MCP device is still active. Retry shortly, or revoke under Settings → Devices."
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocation failed: the MCP device is still active. Retry shortly, or revoke under Settings → Devices.",
+  "登录加密（DM）": "Login encryption (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Turn this off only when the instance requires a non-default communication encryption configuration; turning it off weakens the protection of your password in transit.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Turns off encrypted login negotiation; use only when the instance requires a non-default encryption configuration"
 }

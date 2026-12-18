@@ -4615,5 +4615,19 @@
   " 导出": " Exportar",
   " 导入": " Importar",
   "目标写法拆不成单表，未做行数预演": "El objetivo no se puede reducir a una sola tabla, por lo que no se ejecutó ninguna vista previa del recuento de filas.",
-  "表内约 ": "La tabla contiene aproximadamente "
+  "表内约 ": "La tabla contiene aproximadamente ",
+  "本机 MCP 客户端": "Cliente MCP de la máquina local",
+  "启用本机 MCP": "Habilitar MCP local",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Agrega la siguiente sección a los mcpServers del cliente MCP; cuando el cliente lea datos, AiDB Studio debe seguir ejecutándose.",
+  "复制配置": "Copiar configuración",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Por favor, agregue AiDB como el servidor MCP de esta máquina (nombre aidb, método de transporte stdio, comando y parámetros según la última configuración copiada), escríbalo en la configuración MCP del cliente AI actual, y explique cómo recargarlo para que surta efecto.",
+  "复制指令": "comando copiar",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Haga clic en 'Habilitar MCP local' para generar credenciales locales, luego copie la configuración a clientes como Claude Code / Cursor / Cline. El código de verificación solo se utiliza para la conexión remota a través del móvil.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge aún no está listo. Por favor, asegúrese de que la aplicación haya iniciado la puerta de enlace local antes de intentarlo de nuevo.",
+  "启用本机 MCP 失败": "No se pudo habilitar el MCP local",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocación fallida: Bridge no está listo, y el dispositivo MCP todavía está activo. Por favor, intente de nuevo más tarde, o revóquelo en Configuración → Dispositivos.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revocación fallida: el dispositivo MCP todavía está activo. Por favor, intente de nuevo más tarde o revóquelo en Configuración → Dispositivos.",
+  "登录加密（DM）": "Cifrado de inicio de sesión (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Apague esto solo cuando la instancia requiera una configuración de cifrado de comunicación no predeterminada; apagarlo debilita la protección de su contraseña durante la transmisión.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Desactiva la negociación de inicio de sesión cifrado; úselo solo cuando la instancia requiera una configuración de cifrado no predeterminada"
 }

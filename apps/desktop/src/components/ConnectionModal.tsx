@@ -89,6 +89,8 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
   const [authSource, setAuthSource] = useState(c?.options?.authSource ?? '');
   const [directConnection, setDirectConnection] = useState(Boolean(c?.options?.directConnection));
   const [redisMode, setRedisMode] = useState<'standalone' | 'cluster'>(c?.options?.redisMode ?? 'standalone');
+  // 达梦登录加密（docs/37 WP-B）：勾选 = 加密 = 上游缺省；只有显式保存过 false 才显示为关闭。
+  const [dmLoginEncrypt, setDmLoginEncrypt] = useState(c?.options?.dmLoginEncrypt !== false);
   const [readonly, setReadonly] = useState(Boolean(c?.readonly));
   const [maskColumns, setMaskColumns] = useState((c?.maskColumns ?? []).join(', '));
   const [sshEnabled, setSshEnabled] = useState(Boolean(c?.ssh?.enabled));
@@ -228,7 +230,12 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
             }
           : engine === 'redis'
             ? { redisMode }
-            : undefined,
+            : engine === 'dm'
+              ? // 达梦登录加密（docs/37 WP-B）恒下发显式布尔：若勾选态不下发，
+                // 「关过再勾回来」会走 options 保留原值的路径，库里的 false 清不掉、加密无法恢复。
+                // 行为不变：驱动对 true 与缺省一视同仁，都不向连接串下发 loginEncrypt 属性。
+                { dmLoginEncrypt }
+              : undefined,
       readonly,
       maskColumns: parseMaskColumns(),
       ssh:
@@ -270,7 +277,7 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
 
   // 测试结果只属于发起那一刻的参数：参数一改，旧结果作废、在途请求取消，
   // 否则改了 host 后界面仍会把上一个 host 的结论当成新 host 的。
-  const testSpec = JSON.stringify({ engine, host, port, database, username, password, ssl, sslInsecure, authMode, replicaSet, authSource, directConnection, redisMode, sshEnabled, sshHost, sshPort, sshUser, sshAuth, sshPassword, sshKeyPath });
+  const testSpec = JSON.stringify({ engine, host, port, database, username, password, ssl, sslInsecure, authMode, replicaSet, authSource, directConnection, redisMode, dmLoginEncrypt, sshEnabled, sshHost, sshPort, sshUser, sshAuth, sshPassword, sshKeyPath });
   useEffect(() => {
     setTestResult(null);
     setTesting(false);
@@ -480,6 +487,17 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
                     </label>
                   </div>
                 </>
+              ) : null}
+              {engine === 'dm' ? (
+                <div className="field">
+                  {/* 达梦登录加密逃生门（docs/37 WP-B）：缺省勾选 = dmdb 缺省加密登录；
+                      仅当实例要求非默认加密配置时显式关闭，勾选状态本身不写库。 */}
+                  <label className="checkbox" title={tr("关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景")}>
+                    <input type="checkbox" checked={dmLoginEncrypt} onChange={(e) => setDmLoginEncrypt(e.target.checked)} data-testid="connection-dm-login-encrypt" />
+                    {tr("登录加密（DM）")}
+                  </label>
+                  <span className="hint" style={{ margin: 0 }}>{tr("仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。")}</span>
+                </div>
               ) : null}
               {engine === 'redis' ? (
                 <div className="field">

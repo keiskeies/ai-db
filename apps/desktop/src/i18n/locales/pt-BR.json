@@ -4615,5 +4615,19 @@
   " 导出": " Exportar",
   " 导入": " Importar",
   "目标写法拆不成单表，未做行数预演": "O destino não pode ser reduzido a uma única tabela, portanto, nenhuma visualização da contagem de linhas foi executada.",
-  "表内约 ": "A tabela contém cerca de "
+  "表内约 ": "A tabela contém cerca de ",
+  "本机 MCP 客户端": "Cliente MCP da máquina local",
+  "启用本机 MCP": "Ativar MCP local",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Adicione a seguinte seção aos mcpServers do cliente MCP; quando o cliente lê os dados, o AiDB Studio precisa permanecer em execução.",
+  "复制配置": "Copiar configuração",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Por favor, adicione AiDB como o servidor MCP desta máquina (nome aidb, método de transporte stdio, comando e parâmetros conforme a última configuração copiada), escreva-o na configuração MCP do cliente AI atual e explique como recarregá-lo para que tenha efeito.",
+  "复制指令": "Comando copiar",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Clique em 'Ativar Local MCP' para gerar credenciais locais, depois copie a configuração para clientes como Claude Código / Cursor / Cline. O código de verificação é usado apenas para conexão remota via celular.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge ainda não está pronto. Por favor, certifique-se de que o aplicativo iniciou o gateway local antes de tentar novamente.",
+  "启用本机 MCP 失败": "Falha ao habilitar MCP local",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revogação falhou: Bridge não está pronto, e o dispositivo MCP ainda está ativo. Por favor, tente novamente mais tarde ou revogue-o em Configurações → Dispositivos.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Revogação falhou: o dispositivo MCP ainda está ativo. Por favor, tente novamente mais tarde, ou revogue-o em Configurações → Dispositivos.",
+  "登录加密（DM）": "Criptografia de login (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Desative isto apenas quando a instância exigir uma configuração de criptografia de comunicação não padrão; desativá-lo enfraquece a proteção da sua senha em trânsito.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Desativa a negociação de login criptografado; use apenas quando a instância exigir uma configuração de criptografia não padrão"
 }

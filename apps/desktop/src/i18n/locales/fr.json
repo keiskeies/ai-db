@@ -4615,5 +4615,19 @@
   " 导出": " Exportation",
   " 导入": " Importation",
   "目标写法拆不成单表，未做行数预演": "La cible ne peut pas être réduite à une seule table, aucun aperçu du nombre de lignes n’a donc été exécuté.",
-  "表内约 ": "La table contient environ "
+  "表内约 ": "La table contient environ ",
+  "本机 MCP 客户端": "Client MCP de la machine locale",
+  "启用本机 MCP": "Activer le MCP local",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Ajoutez la section suivante aux mcpServers du client MCP; lorsque le client lit des données, AiDB Studio doit rester en fonctionnement.",
+  "复制配置": "Copier la configuration",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Veuillez ajouter AiDB comme serveur MCP de cette machine (nom aidb, méthode de transport stdio, commande et paramètres selon la dernière configuration copiée), l'écrire dans la configuration MCP du client AI actuel, et expliquer comment la recharger pour qu'elle prenne effet.",
+  "复制指令": "Commande Copier",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Cliquez sur 'Activer Local MCP' pour générer des identifiants locaux, puis copiez la configuration sur des clients tels que Claude Code / Curseur / Cline. Le code de vérification est uniquement utilisé pour la connexion distante via mobile.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge n'est pas encore prêt. Veuillez vous assurer que l'application a démarré la passerelle locale avant de réessayer.",
+  "启用本机 MCP 失败": "Échec de l'activation de MCP local",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Révocation échouée: Bridge n'est pas prêt, et le dispositif MCP est toujours actif. Veuillez réessayer plus tard ou le révoquer dans Paramètres → Appareils.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Révocation échouée: l'appareil MCP est toujours actif. Veuillez réessayer plus tard, ou le révoquer dans Paramètres → Appareils.",
+  "登录加密（DM）": "Chiffrement de la connexion (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Désactivez ceci uniquement lorsque l’instance nécessite une configuration de chiffrement des communications non par défaut; le désactiver affaiblit la protection de votre mot de passe lors de la transmission.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Désactive la négociation de connexion cryptée; utilisez uniquement lorsque l’instance nécessite une configuration de chiffrement non par défaut"
 }

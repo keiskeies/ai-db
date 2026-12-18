@@ -163,6 +163,12 @@ export interface ConnectionOptions {
   directConnection?: boolean;
   /** Redis 部署形态：Cluster 下只有一个逻辑库，键分散在多个主节点。 */
   redisMode?: 'standalone' | 'cluster';
+  /**
+   * 达梦登录通信加密（docs/37 WP-B）：缺省（undefined）与 true 都等于现行为——连接串不带
+   * 加密属性，由 dmdb 按其默认 loginEncrypt=true 加密登录；仅显式 false 时驱动才追加
+   * loginEncrypt=false，供要求非默认通信加密配置的实例作为逃生门（会降低口令传输保护）。
+   */
+  dmLoginEncrypt?: boolean;
 }
 
 export interface ConnectionSecret {

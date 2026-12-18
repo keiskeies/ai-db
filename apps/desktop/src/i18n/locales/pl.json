@@ -4615,5 +4615,19 @@
   " 导出": " Eksport",
   " 导入": " Import",
   "目标写法拆不成单表，未做行数预演": "Wartości docelowej nie można zredukować do pojedynczej tabeli, dlatego nie uruchomiono podglądu liczby wierszy.",
-  "表内约 ": "Tabela zawiera około "
+  "表内约 ": "Tabela zawiera około ",
+  "本机 MCP 客户端": "Lokalna maszyna MCP klient",
+  "启用本机 MCP": "Włącz lokalny MCP",
+  "把下面这段加入 MCP 客户端的 mcpServers；客户端读取数据时 AiDB Studio 需保持运行。": "Dodaj następującą sekcję do mcpServers klienta MCP; gdy klient odczytuje dane, AiDB Studio musi pozostać uruchomione.",
+  "复制配置": "Kopiuj konfigurację",
+  "请把 AiDB 添加为本机的 MCP 服务器（名称 aidb，传输方式 stdio，命令与参数见上次复制的配置），写入当前 AI 客户端的 MCP 配置并说明如何重载生效。": "Proszę dodać AiDB jako serwer MCP tej maszyny (nazwa aidb, metoda transportu stdio, polecenie i parametry zgodnie z ostatnią skopiowaną konfiguracją), zapisać to w konfiguracji MCP bieżącego klienta AI oraz wyjaśnić, jak ją przeładować, aby zaczęła obowiązywać.",
+  "复制指令": "Kopiuj polecenie",
+  "点「启用本机 MCP」生成本机凭据，再复制配置到 Claude Code / Cursor / Cline 等客户端。验证码只用于手机远程连接。": "Kliknij 'Włącz lokalny MCP', aby wygenerować lokalne dane uwierzytelniające, a następnie skopiuj konfigurację do klientów takich jak Claude Code / Cursor / Cline. Kod weryfikacyjny jest używany tylko do zdalnego połączenia przez urządzenie mobilne.",
+  "Bridge 尚未就绪，请确认应用已启动本机网关后再试。": "Bridge nie jest jeszcze gotowy. Upewnij się, że aplikacja uruchomiła lokalną bramę, zanim spróbujesz ponownie.",
+  "启用本机 MCP 失败": "Nie udało się włączyć lokalnego MCP",
+  "吊销失败：Bridge 尚未就绪，MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Wycofanie nie powiodło się: Bridge nie jest gotowy, a urządzenie MCP nadal jest aktywne. Spróbuj ponownie później lub wycofaj je w Ustawienia → Urządzenia.",
+  "吊销失败：MCP 设备仍在生效。请稍候重试，或在 设置 → 设备 吊销。": "Wycofanie nie powiodło się: urządzenie MCP jest nadal aktywne. Spróbuj ponownie później lub wycofaj je w Ustawienia → Urządzenia.",
+  "登录加密（DM）": "Szyfrowanie logowania (DM)",
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Wyłącz to tylko wtedy, gdy instancja wymaga konfiguracji szyfrowania komunikacji innej niż domyślna; wyłączenie tego osłabia ochronę hasła w trakcie przesyłania.",
+  "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Wyłącza szyfrowane negocjowanie logowania; używaj tylko wtedy, gdy instancja wymaga konfiguracji szyfrowania innej niż domyślna"
 }
