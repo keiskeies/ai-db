@@ -8,7 +8,7 @@ import { t as tr } from '../i18n';
  * 分类只影响文案，不改变任何执行语义。
  */
 
-export type FailureKind = 'permission' | 'timeout' | 'connection' | 'arguments' | 'tool_error';
+export type FailureKind = 'permission' | 'readonly' | 'timeout' | 'connection' | 'arguments' | 'tool_error';
 
 export interface ToolErrorLike {
   message?: string;
@@ -19,6 +19,9 @@ export interface ToolErrorLike {
 export function failureKindOf(code?: string): FailureKind {
   if (!code) return 'tool_error';
   if (code === 'PERMISSION_DENIED' || code === 'APPROVAL_DENIED') return 'permission';
+  // §6.5：只读是策略层先 deny（policy.ts 早于模式判定），切权限模式无效，
+  // 必须单独成类——并进 permission 就会给出「切模式重试」这条误导指引。
+  if (code === 'READONLY' || code === 'EXPLAIN_SQL_NOT_READONLY') return 'readonly';
   if (code === 'TIMEOUT' || code === 'PROVIDER_TIMEOUT' || code === 'ABORTED') return 'timeout';
   if (code === 'NO_CONNECTION' || code === 'CONNECTION_NOT_FOUND' || code === 'UNSUPPORTED_ENGINE') return 'connection';
   if (code === 'INVALID_ARGS' || code === 'UNKNOWN_TOOL' || code === 'FEATURE_DISABLED') return 'arguments';
@@ -29,7 +32,12 @@ export function failureKindOf(code?: string): FailureKind {
 export function toolFailureGuidance(error?: ToolErrorLike): string {
   if (!error) return '';
   const kind = failureKindOf(error.code);
-  if (kind === 'permission') return tr('权限或审批拦截：切换权限模式或本次允许后重试。');
+  if (kind === 'permission') {
+    // 老数据 / 服务端直抛的只读错误码可能不是 READONLY，按消息兜底，别再指错路。
+    if (error.message?.includes('只读')) return tr('只读连接拦截：切换权限模式无效，请在「编辑连接」里取消只读后重试。'); // i18n-ignore 匹配字面量，非文案
+    return tr('权限或审批拦截：切换权限模式或本次允许后重试。');
+  }
+  if (kind === 'readonly') return tr('只读连接拦截：切换权限模式无效，请在「编辑连接」里取消只读后重试。');
   if (kind === 'timeout') return tr('等待超时：目标库可能太慢或网络不稳，缩小查询范围后重跑。');
   if (kind === 'connection') return tr('连接问题：先在侧栏确认该连接可用，再重跑这一步。');
   if (kind === 'arguments') return tr('参数问题：改参数重跑，或让 Agent 先检查表结构。');

@@ -14,6 +14,20 @@ export interface ConnectionsChangedEvent {
   at: string;
 }
 
+/**
+ * U-5：Bridge 实时通道（WS）的链路层状态，只描述通道本身，不含业务语义。
+ * - online：socket 处于打开状态，事件可达。
+ * - reconnecting：断了且还会自动重试（指数退避进行中）。
+ * - unreachable：已停止重试的终态，必须靠 reason 告诉用户「为什么停」。
+ */
+export type BridgeLinkStatus = 'online' | 'reconnecting' | 'unreachable';
+
+export interface BridgeLinkEvent {
+  status: BridgeLinkStatus;
+  /** 仅 unreachable 携带：auth=服务端 4401（令牌无效/被吊销）；no-token=本页根本没有令牌。 */
+  reason?: 'auth' | 'no-token';
+}
+
 interface Handlers {
   /** 收到某连接的结构变更。 */
   onChange: (event: SchemaChangedEvent) => void;
@@ -21,6 +35,14 @@ interface Handlers {
   onConnectionsChange: (event: ConnectionsChangedEvent) => void;
   /** 重连成功——用于补偿断线期间丢失的事件。 */
   onReconnect: () => void;
+  /** U-5：链路层状态迁移。只在状态（或 reason）变化时报，重复的同态会被吞掉。 */
+  onStatus?: (event: BridgeLinkEvent) => void;
+}
+
+/** 控制句柄：stop 永久退订；retry 以「用户意图」重新拨号——重置退避、绕过去重。 */
+export interface SchemaEventsHandle {
+  stop: () => void;
+  retry: () => void;
 }
 
 const MAX_BACKOFF_MS = 30000;
@@ -36,8 +58,11 @@ const PONG_TIMEOUT_MS = 10000;
  * 两种"不必再试"的情形必须终态化，否则会变成安静的无限重连：
  * - 没有 token：生产 Web 构建没带 #token= 时就是这样，连了也会被 4401。
  * - 服务端 4401：令牌无效或被吊销，重试多少次都一样。
+ *
+ * U-5：上述两种终态和所有中间态都通过 onStatus 上报给 UI（状态栏据此点亮/置灰），
+ * 并暴露 retry 让用户在换好令牌/网络恢复后立刻重拨，而不是干等下一轮退避。
  */
-export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect }: Handlers): () => void {
+export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect, onStatus }: Handlers): SchemaEventsHandle {
   let disposed = false;
   let socket: WebSocket | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -46,6 +71,14 @@ export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect }
   let attempt = 0;
   // 首次连上不算"断线重连"：启动时本来就会加载，不必多刷一次。
   let connectedOnce = false;
+  // 去重：同态不重复上报，onclose 抖动时 UI 不会被同一条消息反复刷新。
+  let lastLink: BridgeLinkEvent | undefined;
+
+  const reportLink = (event: BridgeLinkEvent) => {
+    if (lastLink && lastLink.status === event.status && (lastLink.reason ?? '') === (event.reason ?? '')) return;
+    lastLink = event;
+    onStatus?.(event);
+  };
 
   const clearHeartbeat = () => {
     if (pingTimer) clearInterval(pingTimer);
@@ -57,7 +90,11 @@ export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect }
   const connect = () => {
     if (disposed) return;
     const token = authToken();
-    if (!token) return; // 终态：没有凭据，不自欺欺人地重试。
+    if (!token) {
+      // 终态：没有凭据，不自欺欺人地重试——但必须把原因交给 UI，否则用户只看到灰点。
+      reportLink({ status: 'unreachable', reason: 'no-token' });
+      return;
+    }
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${location.host}/ws?token=${encodeURIComponent(token)}`);
@@ -65,6 +102,7 @@ export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect }
 
     ws.onopen = () => {
       attempt = 0;
+      reportLink({ status: 'online' });
       if (connectedOnce) onReconnect();
       connectedOnce = true;
       clearHeartbeat();
@@ -119,11 +157,17 @@ export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect }
     };
 
     ws.onclose = (event) => {
+      // 已被 retry 取代的旧 socket：它的余波不能参与排期，也不能覆盖新链路的状态。
+      if (socket !== ws) return;
       clearHeartbeat();
       socket = undefined;
       if (disposed) return;
       // 4401 是服务端明确的"你没资格"，重连只会得到同一个答案。
-      if (event.code === 4401) return;
+      if (event.code === 4401) {
+        reportLink({ status: 'unreachable', reason: 'auth' });
+        return;
+      }
+      reportLink({ status: 'reconnecting' });
       const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** attempt);
       attempt += 1;
       retryTimer = setTimeout(connect, delay);
@@ -135,12 +179,32 @@ export function startSchemaEvents({ onChange, onConnectionsChange, onReconnect }
 
   connect();
 
-  return () => {
-    disposed = true;
-    clearHeartbeat();
-    if (retryTimer) clearTimeout(retryTimer);
-    const current = socket;
-    socket = undefined;
-    current?.close();
+  return {
+    stop: () => {
+      disposed = true;
+      clearHeartbeat();
+      if (retryTimer) clearTimeout(retryTimer);
+      const current = socket;
+      socket = undefined;
+      current?.close();
+    },
+    retry: () => {
+      if (disposed) return;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = undefined;
+      clearHeartbeat();
+      // 手动重试 = 用户的新意图：退避从头计，去重也清零——状态若真没变（如仍无 token），
+      // 要能把同一个结论重新报给 UI，否则点了按钮界面毫无反馈，像是在骗人。
+      lastLink = undefined;
+      attempt = 0;
+      const current = socket;
+      socket = undefined;
+      try {
+        current?.close();
+      } catch {
+        /* ignore */
+      }
+      connect();
+    },
   };
 }

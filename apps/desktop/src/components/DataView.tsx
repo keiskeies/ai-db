@@ -30,6 +30,7 @@ import { askConfirm } from './AskDialog';
 import { LineProtocolPanel } from './LineProtocolPanel';
 import { EmptyState, ErrorState, LoadingState, Modal, Option, Select, Spinner } from './ui';
 import { formatDuration } from '../lib/format';
+import { MAX_SORT_COLUMNS, nextSorts, resolveFormChanges } from '../lib/gridEditing';
 import { jsonToCsv, xmlToCsv } from '../lib/importConvert';
 import { xlsxToCsv } from '../lib/xlsx';
 import { xlsToCsv } from '../lib/biff';
@@ -81,6 +82,54 @@ interface ImportDraft {
   mapping: Record<string, number>;
 }
 
+/**
+ * 表数据页缓存：DataView 在页签切换时整体卸载重挂，
+ * 行数据原本只活在组件局部 state 里，切回就整页 loading 重新查询。
+ * 这个模块级 LRU 让「切回即秒开」：首帧直接渲染缓存，后台用 count=0（跳过全表
+ * COUNT，总数复用已知值）静默 revalidate，成功替换、失败保留缓存并在页脚提示。
+ * 容量 12 页（每页几十到几百行，量级可控），访问即提升为最新。
+ */
+const PAGE_CACHE_LIMIT = 12;
+/** 数据页默认每页行数；必须与组件里 limit 的初值一致，否则首帧缓存键对不上。 */
+const DEFAULT_PAGE_LIMIT = 100;
+const pageCache = new Map<string, DataPage>();
+
+function pageCacheKey(
+  connectionId: string,
+  database: string | undefined,
+  table: string,
+  limit: number,
+  offset: number,
+  sorts: Array<{ column: string; dir: string }>,
+  where: string,
+): string {
+  return [connectionId, database ?? '', table, limit, offset, sorts.map((s) => `${s.column}:${s.dir}`).join(','), where].join('\u0000');
+}
+
+function cacheGet(key: string): DataPage | null {
+  const hit = pageCache.get(key);
+  if (!hit) return null;
+  pageCache.delete(key);
+  pageCache.set(key, hit);
+  return hit;
+}
+
+function cachePut(key: string, value: DataPage): void {
+  pageCache.delete(key);
+  pageCache.set(key, value);
+  while (pageCache.size > PAGE_CACHE_LIMIT) {
+    const oldest = pageCache.keys().next();
+    if (oldest.done) break;
+    pageCache.delete(oldest.value);
+  }
+}
+
+/** 数据变更后作废该表所有页：行数、分页偏移与总数都可能变，下次必须完整重查。 */
+function invalidateTableCache(connectionId: string, database: string | undefined, table: string): void {
+  const prefix = [connectionId, database ?? '', table].join('\u0000');
+  for (const key of [...pageCache.keys()]) if (key.startsWith(prefix)) pageCache.delete(key);
+}
+
 export function DataView({ tab }: { tab: DataTab }) {
   const t = useApp((s) => s.t);
   const schemas = useApp((s) => s.schemas[tab.connectionId]);
@@ -114,10 +163,28 @@ export function DataView({ tab }: { tab: DataTab }) {
   const canLineProtocol = conn ? writesLineProtocol(conn.engine) : false;
   const [lineOpen, setLineOpen] = useState(false);
 
-  const [page, setPage] = useState<DataPage | null>(null);
-  const [loading, setLoading] = useState(false);
+  // 首帧缓存键：limit/offset/sorts 的初值与下面 useState 初值必须一致，否则切回时命不中。
+  const initialCacheKey = pageCacheKey(
+    tab.connectionId,
+    tab.database,
+    tab.table,
+    DEFAULT_PAGE_LIMIT,
+    0,
+    [],
+    useApp.getState().filterStates[columnKey]?.applied ?? '',
+  );
+  // 切表首帧仍展示整页 loading 而非直接甩缓存：加载指示是「已切换并重载」的可见反馈。
+  // 缓存的价值在别处：revalidate 走 count=0 跳过全表 COUNT（loading 因此只闪一下）、
+  // 总数沿用旧值、请求失败时回退旧数据并在页脚标注过期。
+  const [page, setPage] = useState<DataPage | null>(() => cacheGet(initialCacheKey));
+  const [loading, setLoading] = useState(true);
+  // 「切换中」= 本组件挂载后的第一次 load 尚未落地；仅它触发整页 loading 遮蔽网格，
+  // 同表内翻页/排序/写后刷新仍是旧数据原地等待，不闪整页。
+  const [switching, setSwitching] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [limit, setLimit] = useState(100);
+  // 后台 revalidate 失败但缓存仍在展示 → 页脚标注可能过期（不遮蔽表格）。
+  const [stale, setStale] = useState(false);
+  const [limit, setLimit] = useState(DEFAULT_PAGE_LIMIT);
   const [offset, setOffset] = useState(0);
   const [sorts, setSorts] = useState<Array<{ column: string; dir: 'asc' | 'desc' }>>([]);
   const persistFilterState = useApp((s) => s.setFilterState);
@@ -159,6 +226,11 @@ export function DataView({ tab }: { tab: DataTab }) {
   const [importDraft, setImportDraft] = useState<ImportDraft | null>(null);
   const [importing, setImporting] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  /** 写操作后统一走这里：先作废该表缓存，再触发重查（带全表 COUNT 校准总数）。 */
+  const bumpRefresh = () => {
+    invalidateTableCache(tab.connectionId, tab.database, tab.table);
+    bumpRefresh();
+  };
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [replaceDraft, setReplaceDraft] = useState({ column: '', find: '', replace: '', scoped: true });
@@ -175,6 +247,9 @@ export function DataView({ tab }: { tab: DataTab }) {
   const [formRow, setFormRow] = useState(0);
   const [formDraft, setFormDraft] = useState<Record<string, string> | null>(null);
   const [formSaving, setFormSaving] = useState(false);
+  // U-1（docs/36 §5.1）：表单视图里勾选的列 = 显式写回数据库 NULL。
+  // 与「输入框留空」区分开：留空仍是「未编辑」，防止日期/数字列被静默写成 NULL。
+  const [formNulls, setFormNulls] = useState<Record<string, boolean>>({});
   const [printOpen, setPrintOpen] = useState(false);
   const [printRows, setPrintRows] = useState<unknown[][] | null>(null);
   const [printTotal, setPrintTotal] = useState(0);
@@ -196,6 +271,11 @@ export function DataView({ tab }: { tab: DataTab }) {
     setError(null);
     setMoreRows([]);
     cursorRef.current = null;
+    // 命中缓存 = 后台静默 revalidate：带 count=0 让网关跳过全表 COUNT（大表上它是主要
+    // 耗时，docs/28 B4 的同一结论），总数沿用已知值；写操作会作废缓存，下次重新统计。
+    const key = pageCacheKey(tab.connectionId, tab.database, tab.table, limit, offset, sorts, where);
+    const cached = cacheGet(key);
+    const hadCache = cached !== null;
     try {
       const result = await api.data({
         connectionId: tab.connectionId,
@@ -206,19 +286,32 @@ export function DataView({ tab }: { tab: DataTab }) {
         orderBy: sorts.length ? sorts.map((sort) => sort.column).join(',') : undefined,
         orderDir: sorts.length ? sorts.map((sort) => sort.dir).join(',') : undefined,
         where: where || undefined,
+        count: hadCache ? false : undefined,
       });
       if (seq !== loadSeq.current) return;
-      setPage(result);
+      // count=0 时网关回 total:-1（未统计），沿用缓存总数，页脚不会闪成 0。
+      const merged: DataPage = result.total < 0 && cached ? { ...result, total: cached.total } : result;
+      setStale(false);
+      setPage(merged);
+      cachePut(key, merged);
       // 首屏用 OFFSET，但键集深分页前进时改用游标（loadMore）。首屏游标 = 本页末行主键。
       if (result.keyset && result.pkColumns?.length && result.batch.sets[0]?.rows.length) {
         cursorRef.current = pkOfLastRow(result);
       }
     } catch (err: any) {
       if (seq !== loadSeq.current) return;
-      setError(err?.message ?? tr("加载失败"));
-      setPage(null);
+      if (hadCache) {
+        // 手里还有可看的旧数据：不弹整块错误态，只在页脚标注过期风险。
+        setStale(true);
+      } else {
+        setError(err?.message ?? tr("加载失败"));
+        setPage(null);
+      }
     } finally {
-      if (seq === loadSeq.current) setLoading(false);
+      if (seq === loadSeq.current) {
+        setLoading(false);
+        setSwitching(false);
+      }
     }
   }, [tab.connectionId, tab.table, tab.database, limit, offset, sorts, where]);
 
@@ -283,7 +376,9 @@ export function DataView({ tab }: { tab: DataTab }) {
       });
       if (seq !== filterReqSeqRef.current) return;
       setWhere(next);
+      setStale(false);
       setPage(result);
+      cachePut(pageCacheKey(tab.connectionId, tab.database, tab.table, limit, 0, sorts, next), result);
       setMoreRows([]);
       cursorRef.current = result.keyset && result.pkColumns?.length && result.batch.sets[0]?.rows.length ? pkOfLastRow(result) : null;
       setFilterStatus('idle');
@@ -405,6 +500,8 @@ export function DataView({ tab }: { tab: DataTab }) {
       return;
     }
     setFormDraft(draftOfRow(formRow));
+    // 切行即弃上一行的 NULL 勾选：草稿跟着重置，勾选残留会把旧意图写进新行（U-1）。
+    setFormNulls({});
   }, [formMode, formRow, rows, columns]);
 
   useEffect(() => {
@@ -413,13 +510,14 @@ export function DataView({ tab }: { tab: DataTab }) {
     }
   }, [columns, replaceDraft.column]);
 
-  const toggleSort = (column: string) => {
-    setSorts((prev) => {
-      if (prev.length === 1 && prev[0].column === column) {
-        return prev[0].dir === 'asc' ? [{ column, dir: 'desc' }] : [];
-      }
-      return [{ column, dir: 'asc' }];
-    });
+  const toggleSort = (column: string, additive = false) => {
+    const { sorts: next, capped } = nextSorts(sorts, column, additive);
+    if (capped) {
+      // 旧行为是 Shift+点击第 4 列时静默替换第一列，用户以为排了 4 列；现在明说封顶。
+      notify('info', tr("最多按 {0} 列排序，可在排序面板调整", [MAX_SORT_COLUMNS]));
+      return;
+    }
+    setSorts(next);
     setOffset(0);
   };
 
@@ -496,7 +594,7 @@ export function DataView({ tab }: { tab: DataTab }) {
       const { result } = await api.rows({ connectionId: tab.connectionId, database: tab.database, table: tab.table, op: 'insertMany', rows: records });
       notify('success', tr("已复制 {0} 行", [records.length]), tr("影响 {0} 行", [result.affected ?? records.length]));
       setSelected(new Set());
-      setRefreshKey((key) => key + 1);
+      bumpRefresh();
     } catch (err: any) {
       notify('error', tr("复制行失败"), err?.message);
     }
@@ -517,7 +615,7 @@ export function DataView({ tab }: { tab: DataTab }) {
       const { result } = await api.rows({ connectionId: tab.connectionId, database: tab.database, table: tab.table, op: 'deleteMany', keys });
       notify('success', tr("已删除 {0} 行", [result.affected ?? keys.length]));
       setSelected(new Set());
-      setRefreshKey((key) => key + 1);
+      bumpRefresh();
     } catch (err: any) {
       notify('error', tr("批量删除失败"), err?.message);
     }
@@ -553,7 +651,7 @@ export function DataView({ tab }: { tab: DataTab }) {
       notify('success', tr("已粘贴 {0} 行", [result.affected ?? records.length]));
       setPasteOpen(false);
       setPasteText('');
-      setRefreshKey((key) => key + 1);
+      bumpRefresh();
     } catch (err: any) {
       notify('error', tr("粘贴失败"), err?.message);
     }
@@ -584,7 +682,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         notify('success', tr("已替换 {0} 行", [result.affected]));
         setReplaceOpen(false);
         setReplacePreview(null);
-        setRefreshKey((key) => key + 1);
+        bumpRefresh();
       }
     } catch (err: any) {
       notify('error', preview ? tr("预览失败") : tr("替换失败"), err?.message);
@@ -618,7 +716,7 @@ export function DataView({ tab }: { tab: DataTab }) {
     setFilterOpen(false);
   };
 
-  const updateCell = async (rowIndex: number, colIndex: number, value: string): Promise<string | null> => {
+  const updateCell = async (rowIndex: number, colIndex: number, value: string | null): Promise<string | null> => {
     const key = rowKey(rowIndex);
     if (!key) {
       notify('warning', tr("该表没有主键，无法安全更新"));
@@ -626,10 +724,12 @@ export function DataView({ tab }: { tab: DataTab }) {
     }
     const column = columns[colIndex]?.name;
     if (!column) return null;
-    // 空输入框统一视为「不改」：服务端对空串按列类型转换（日期/数字→NULL）会
-    // 静默改写用户数据，抑制掉这张直觉错误。真要清空请用删除/置 NULL 操作。
-    if (value.trim() === '') {
-      notify('info', tr("空值未提交：请用删除操作清空该单元格"));
+    // U-1：value === null 是用户在编辑态显式「置为 NULL」，直写数据库 NULL（可撤销链路同下）。
+    if (value === null) {
+      // 落入下方提交路径
+    } else if (value.trim() === '') {
+      // 兜底拦截（编辑层已就地拦过）：服务端对空串按列类型转换（日期/数字→NULL）会静默改写数据。
+      notify('info', tr("空值未提交：双击单元格后用「置为 NULL」写入 NULL"));
       return null;
     }
     // docs/28 B4.2 单元格撤销：记住写入前的原值（含 null），成功后挂一条 5s 内可点的「撤销」。
@@ -645,7 +745,7 @@ export function DataView({ tab }: { tab: DataTab }) {
           key,
         });
         notify('success', tr("已撤销 {0}", [column]));
-        setRefreshKey((k) => k + 1);
+        bumpRefresh();
       } catch (err: any) {
         notify('error', tr("撤销失败"), err?.message);
       }
@@ -660,7 +760,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         key,
       });
       notify('success', tr("已更新 1 行"), column, { label: tr("撤销更改"), testId: 'cell-undo', onClick: () => void undo() });
-      setRefreshKey((k) => k + 1);
+      bumpRefresh();
       return null;
     } catch (err: any) {
       // docs/28 B4.5：保留原始错误 + 一句列类型/长度建议，交回给 DataGrid 原地显示，不弹全局 toast、不整表刷新。
@@ -679,14 +779,13 @@ export function DataView({ tab }: { tab: DataTab }) {
       notify('warning', tr("该表没有主键，无法安全更新"));
       return;
     }
-    const original = draftOfRow(formRow);
-    const changes: Record<string, unknown> = {};
-    columns.forEach((column) => {
-      if (pkColumns.some((pk) => pk.name === column.name)) return;
-      const next = formDraft[column.name] ?? '';
-      // 空输入框按「未编辑」处理：不提交该列，避免日期/数字列被静默写成 NULL。
-      if (next !== (original[column.name] ?? '') && next.trim() !== '') changes[column.name] = next;
+    // U-1：表单侧改动 diff 走 resolveFormChanges 纯函数（可单测）；勾选「NULL」的列
+    // 写回数据库 NULL，未勾选列沿用「空串按未编辑」规则，主键列永不参与。
+    const rawForDiff: Record<string, unknown> = {};
+    columns.forEach((column, index) => {
+      rawForDiff[column.name] = rows[formRow]?.[index];
     });
+    const changes = resolveFormChanges(rawForDiff, formDraft, formNulls, (name) => pkColumns.some((pk) => pk.name === name));
     if (!Object.keys(changes).length) {
       notify('info', tr("没有改动"));
       return;
@@ -708,7 +807,7 @@ export function DataView({ tab }: { tab: DataTab }) {
           key,
         });
         notify('success', tr("已撤销 {0}", [Object.keys(changes).join(', ')]));
-        setRefreshKey((value) => value + 1);
+        bumpRefresh();
       } catch (err: any) {
         notify('error', tr("撤销失败"), err?.message);
       }
@@ -724,7 +823,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         key,
       });
       notify('success', tr("已更新 1 行"), Object.keys(changes).join(', '), { label: tr("撤销更改"), testId: 'form-undo', onClick: () => void undo() });
-      setRefreshKey((value) => value + 1);
+      bumpRefresh();
     } catch (err: any) {
       notify('error', tr("更新失败"), err?.message);
     } finally {
@@ -742,7 +841,7 @@ export function DataView({ tab }: { tab: DataTab }) {
     try {
       await api.rows({ connectionId: tab.connectionId, database: tab.database, table: tab.table, op: 'delete', key });
       notify('success', tr("已删除 1 行"));
-      setRefreshKey((k) => k + 1);
+      bumpRefresh();
     } catch (err: any) {
       notify('error', tr("删除失败"), err?.message);
     }
@@ -765,7 +864,7 @@ export function DataView({ tab }: { tab: DataTab }) {
     try {
       await api.rows({ connectionId: tab.connectionId, database: tab.database, table: tab.table, op: 'insert', values });
       setNewRow(null);
-      setRefreshKey((k) => k + 1);
+      bumpRefresh();
       notify('success', tr("已插入 1 行"));
     } catch (err: any) {
       notify('error', tr("插入失败"), err?.message);
@@ -887,7 +986,7 @@ export function DataView({ tab }: { tab: DataTab }) {
       });
       notify('success', t('import'), tr("{0} 行 → {1}", [result.inserted, tab.table]));
       setImportDraft(null);
-      setRefreshKey((k) => k + 1);
+      bumpRefresh();
     } catch (err: any) {
       notify('error', t('error'), err?.message);
     } finally {
@@ -898,7 +997,7 @@ export function DataView({ tab }: { tab: DataTab }) {
   return (
     <div className="view">
       <div className="toolbar data-toolbar">
-        <button className="icon-btn" title={t('refresh')} onClick={() => { setRefreshKey((k) => k + 1); void loadSchema(tab.connectionId, true, tab.database); }} data-testid="data-refresh">
+        <button className="icon-btn" title={t('refresh')} onClick={() => { bumpRefresh(); void loadSchema(tab.connectionId, true, tab.database); }} data-testid="data-refresh">
           <RefreshCw size={14} />
         </button>
         {canLineProtocol && conn && !conn.readonly ? (
@@ -1035,6 +1134,8 @@ export function DataView({ tab }: { tab: DataTab }) {
           hint={tr("检查连接是否在线、表结构是否存在，或放宽筛选后重试。")}
           actions={[{ label: t('retry'), onClick: () => void load(), primary: true, icon: <RefreshCw size={12} /> }]}
         />
+      ) : switching && loading ? (
+        <LoadingState label={tr("正在读取这张表的数据…")} />
       ) : page && rows.length ? (
         formMode ? (
           <div style={{ padding: 12, overflow: 'auto' }} data-testid="data-form-view">
@@ -1043,7 +1144,7 @@ export function DataView({ tab }: { tab: DataTab }) {
               <span className="muted">{tr("第 ")}{Math.min(formRow, rows.length - 1) + 1} / {rows.length}{tr(" 行（当前页）")}</span>
               <button className="btn small" disabled={formRow >= rows.length - 1} onClick={() => setFormRow((value) => Math.min(rows.length - 1, value + 1))} data-testid="form-next">›</button>
               <div className="spacer" />
-              <button className="btn small" onClick={() => setFormDraft(draftOfRow(formRow))} data-testid="form-reset">{tr("重置")}</button>
+              <button className="btn small" onClick={() => { setFormDraft(draftOfRow(formRow)); setFormNulls({}); }} data-testid="form-reset">{tr("重置")}</button>
               <button className="btn primary small" onClick={() => void saveForm()} disabled={!canEdit || formSaving} data-testid="form-save">
                 {formSaving ? tr("保存中…") : tr("保存")}
               </button>
@@ -1051,17 +1152,35 @@ export function DataView({ tab }: { tab: DataTab }) {
             <div className="form-grid">
               {columns.map((column) => {
                 const isPk = pkColumns.some((pk) => pk.name === column.name);
+                // U-1：NULL 勾选与输入互斥——勾选即声明「这一列写数据库 NULL」，输入框随之禁用，
+                // 杜绝「勾了 NULL 又改了文本」的两可状态；红线：form-field-<列名> 留在 input 上。
+                const isNull = Boolean(formNulls[column.name]);
                 return (
-                  <label className="field" key={column.name}>
+                  // 外层从 label 降级为 div：内部已有 for=id 的 NULL 复选 label，
+                  // <label> 嵌套 <label> 是非法 HTML 且会把点击抢到第一个控件上。
+                  <div className="field" key={column.name}>
                     <span>{column.name}{isPk ? tr(" · 主键") : ''}{column.type ? <span className="muted" style={{ fontSize: 11 }}> · {column.type}</span> : null}</span>
                     <input
                       className="input mono"
-                      value={formDraft?.[column.name] ?? ''}
-                      disabled={!canEdit || isPk}
+                      value={isNull ? '' : formDraft?.[column.name] ?? ''}
+                      disabled={!canEdit || isPk || isNull}
                       onChange={(event) => setFormDraft((prev) => ({ ...(prev ?? {}), [column.name]: event.target.value }))}
                       data-testid={`form-field-${column.name}`}
                     />
-                  </label>
+                    {!isPk ? (
+                      <span className="form-null-row">
+                        <input
+                          type="checkbox"
+                          id={`form-null-${column.name}`}
+                          checked={isNull}
+                          disabled={!canEdit || !writable}
+                          onChange={(event) => setFormNulls((prev) => ({ ...prev, [column.name]: event.target.checked }))}
+                          data-testid={`form-null-${column.name}`}
+                        />
+                        <label htmlFor={`form-null-${column.name}`} title={tr("保存时把该列写为 NULL；取消勾选恢复编辑文本")}>{tr("置为 NULL")}</label>
+                      </span>
+                    ) : null}
+                  </div>
                 );
               })}
             </div>
@@ -1073,6 +1192,7 @@ export function DataView({ tab }: { tab: DataTab }) {
           rows={rows}
           orderBy={orderBy}
           orderDir={orderDir}
+          sorts={sorts}
           onSort={toggleSort}
           editable={canEdit}
           onCellEdit={updateCell}
@@ -1103,6 +1223,7 @@ export function DataView({ tab }: { tab: DataTab }) {
           {tr("第 {0}-{1} 条，共 {2} 条 · 第 {3}/{4} 页", [total ? offset + 1 : 0, Math.min(offset + rows.length, total), total.toLocaleString(), currentPage, totalPages])}{page?.batch.sets[0] ? ` · ${formatDuration(page.batch.durationMs)}` : ''}
           {selectedIndices.length ? tr(" · 已选 {0} 行", [selectedIndices.length]) : ''}
           {!writable ? tr(" · 只读连接") : !canEdit ? tr(" · 只读（无主键）") : ''}
+          {stale ? <span className="badge write" title={tr("后台刷新失败，当前展示的是缓存数据")}>{tr(" 数据可能已过期 ")}</span> : null}
         </span>
         {page?.batch.sets[0]?.truncated ? <span className="badge write">{tr("结果已截断")}</span> : null}
         <div className="pager">
@@ -1483,7 +1604,7 @@ export function DataView({ tab }: { tab: DataTab }) {
         <LineProtocolPanel
           connection={conn}
           database={tab.database}
-          onDone={() => setRefreshKey((k) => k + 1)}
+          onDone={() => bumpRefresh()}
           onClose={() => setLineOpen(false)}
         />
       ) : null}

@@ -994,6 +994,12 @@ await page.waitForTimeout(200);
       )
       .then(() => true, () => false);
   if (!(await isEmptyActive())) await emptyRow.click();
+  // 标签页持久化（docs/36 §5）后 reload 不再把活动页重置回欢迎页：前面 B3 段开的查询标签
+  // 仍是活动页，点连接行只换活动连接不换页。显式切回欢迎标签，看的才是空库首页。
+  if ((await page.locator('[data-testid="tab-welcome"]').count()) === 0) {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+  }
+  await page.locator('[data-testid="tab-welcome"]').click({ timeout: 15000 });
   await page.waitForSelector('[data-testid="welcome-home"]', { timeout: 15000 });
   // 等首页真正落到「还没有表」说明态：需要结构内省完成（loading 结束）+ 零表两件事同时成立。
   // 用正向等待文案本身，而不是等骨架消失（骨架消失只代表 loading 结束，不代表已解析出零表）。

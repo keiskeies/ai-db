@@ -96,7 +96,7 @@ flowchart LR
 ```
 
 **要点**
-- Electron 不承载业务：启动时在本机随机端口拉起 Bridge（同进程 import），注入一次性 token，再加载渲染层。渲染层始终走 `http://127.0.0.1:<port>`。监听地址由 `apps/desktop/electron/bridge-lan.cjs` 在 spawn 前解析：默认 `127.0.0.1`，设置里的「局域网访问」开关把状态写进 userData（`bridge-lan.json`），下一次 spawn 传 `AIDB_HOST=0.0.0.0`；切换时以同一端口与同一 token 重启 Bridge，渲染层的同源请求与已交付令牌都不受影响。外部显式给出 `AIDB_HOST` 时以 env 为准，界面开关转为只读。开发/验证时 Bridge 可独立启动，用浏览器访问 Vite 页面。
+- Electron 不承载业务：启动时拉起 Bridge 子进程，注入一次性 token，再加载渲染层。渲染层始终走 `http://127.0.0.1:<port>`。端口由 `apps/desktop/electron/gateway-port.cjs` 解析：进程内重启沿用当前端口 → `AIDB_PORT` → 设置里的「固定端口」→ 默认 `28787`；默认即固定端口，手机配对地址与反向代理上游才不会每次启动变化，取值避开 Windows 动态端口区与 Linux 临时端口区，被占用时回退一次随机端口并在设置里提示。监听地址由 `apps/desktop/electron/bridge-lan.cjs` 在 spawn 前解析：默认 `127.0.0.1`，设置里的「局域网访问」开关把状态写进 userData（`bridge-lan.json`，端口与绑定同居一份），下一次 spawn 传 `AIDB_HOST=0.0.0.0`；切换时以同一端口与同一 token 重启 Bridge，渲染层的同源请求与已交付令牌都不受影响。改端口等于换掉渲染层 origin，所以只落盘、下次启动生效。外部显式给出 `AIDB_HOST` / `AIDB_PORT` 时以 env 为准，界面对应项转为只读。开发/验证时 Bridge 可独立启动，用浏览器访问 Vite 页面。
 - Agent 的工具执行与普通查询共用同一执行器与安全策略，保证"AI 能做的 = 用户能做的"，反之亦然。
 - 元数据（连接、历史、会话、记忆、审计）只存在于 Bridge 侧 SQLite，多端天然一致。
 

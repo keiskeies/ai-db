@@ -34,9 +34,29 @@ test('配置文件损坏按回环处理，不写临时残留', () => {
   const home = tempUserData();
   fs.writeFileSync(path.join(home, 'bridge-lan.json'), '{ 不是 JSON');
   assert.equal(bridgeLan.readMode(home), bridgeLan.LOOPBACK);
+  assert.equal(bridgeLan.readPort(home), null);
   bridgeLan.writeMode(home, bridgeLan.LAN);
   const stray = fs.readdirSync(home).filter((name) => name.endsWith('.tmp'));
   assert.deepEqual(stray, []);
+});
+
+// 端口与绑定范围同居一个文件，任一方写入都不能抹掉另一方的状态。
+test('固定端口持久化：读写、恢复默认、与模式互不覆盖', () => {
+  const home = tempUserData();
+  assert.equal(bridgeLan.readPort(home), null);
+  bridgeLan.writePort(home, 40000);
+  assert.equal(bridgeLan.readPort(home), 40000);
+  assert.equal(bridgeLan.resolveBridgeHost(home, undefined).port, 40000);
+  // 改模式保留端口
+  bridgeLan.writeMode(home, bridgeLan.LAN);
+  assert.equal(bridgeLan.readPort(home), 40000);
+  assert.equal(bridgeLan.readMode(home), bridgeLan.LAN);
+  // null = 恢复默认（配置文件里落 null，解析器再落默认端口）
+  bridgeLan.writePort(home, null);
+  assert.equal(bridgeLan.readPort(home), null);
+  // env 指定 AIDB_HOST 时端口照样读得出，界面才能显示设置值
+  bridgeLan.writePort(home, 41000);
+  assert.equal(bridgeLan.resolveBridgeHost(home, '10.1.2.3').port, 41000);
 });
 
 test('env 显式给出 AIDB_HOST 时以 env 为准且标记为不可托管', () => {
@@ -132,13 +152,30 @@ test('主进程接线：spawn 用解析结果，IPC 只接受主窗口且重启�
   assert.doesNotMatch(main, /function bridgeListening[\s\S]{0,400}net\.createServer/);
 });
 
-test('端口接线：keep > AIDB_PORT > 随机，被占回退随机并记录提示', () => {
+test('端口接线：keep > AIDB_PORT > 界面设置 > 默认，被占回退随机并记录提示', () => {
   const main = readFileSync(path.join(__dirname, 'main.cjs'), 'utf8');
-  assert.match(main, /gatewayPort\.resolveGatewayPort\(keep\.port, process\.env\.AIDB_PORT\)/);
+  assert.match(main, /gatewayPort\.resolveGatewayPort\(keep\.port, process\.env\.AIDB_PORT, lan\.port\)/);
+  // AIDB_PORT=0 时解析结果是 random，端口仍要由内核分配，不能落到默认端口。
+  assert.match(main, /let port = resolved\.port \?\? \(await getFreePort\(\)\)/);
   assert.doesNotMatch(main, /AIDB_PORT: String\(port\)/, 'AIDB_PORT 必须按每次尝试的端口注入');
   assert.match(main, /AIDB_PORT: String\(bindPort\)/);
   // 固定端口失败 → 回退 getFreePort 并记录 {requested, port}，不能阻塞启动。
   assert.match(main, /gatewayPortFallback = \{ requested, port: fallbackPort \}/);
+  // 回退适用于一切固定来源（env / 界面设置 / 默认），只有进程内 keep 重启与随机端口不回退。
+  assert.match(main, /if \(resolved\.fallbackOnBusy\) \{/);
+  // 端口解析必须在 lan 解析之后（要读同一份配置里的端口）。
+  assert.ok(main.indexOf('const lan = bridgeLan.resolveBridgeHost(userData') < main.indexOf('gatewayPort.resolveGatewayPort(keep.port'), '端口解析要能拿到已解析的配置端口');
+  // 端口设置：主窗口专用、env 优先只读、非法值拒绝、落盘失败报错。
+  const portAt = main.indexOf("ipcMain.handle('bridge:set-port'");
+  const portBlock = main.slice(portAt, main.indexOf("ipcMain.handle('remote-access:get'"));
+  assert.ok(portAt > 0 && portBlock.length > 100, '缺少 bridge:set-port 处理器');
+  assert.ok(portBlock.includes('event?.sender !== mainWindow.webContents'), '端口设置必须由主窗口发起');
+  assert.match(portBlock, /code: 'BRIDGE_PORT_MANAGED_BY_ENV'/);
+  assert.match(portBlock, /next < 1024/);
+  assert.match(portBlock, /bridgeLan\.writePort\(userData, next\)/);
+  assert.match(portBlock, /code: 'BRIDGE_PORT_PERSIST_FAILED'/);
+  // 换端口等于换掉当前窗口 origin：只落盘，不原地重启。
+  assert.doesNotMatch(portBlock, /restartGatewayForBinding/, '端口设置不能原地重启 Bridge');
   // 启动互斥：崩溃重启与手动重启并发时只跑一轮。
   assert.match(main, /if \(gatewayStartup\) return gatewayStartup;/);
   // 端口被占时网关会快速退出，应立刻失败而不是等满探活超时。

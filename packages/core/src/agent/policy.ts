@@ -411,7 +411,9 @@ export function evaluatePermission(
   const preApproved = risk !== 'destructive' && sig.length > 0 && (ctx.sessionAllowed?.has(sig) || ctx.alwaysAllowed?.has(sig));
 
   // full = 「全权交给 Agent」，包括生产环境的破坏性操作：选了这一档就是不要中间人，
-  // 再弹一次确认等于推翻用户刚做的决定。DROP TABLE 在 prod + full 下同样直接执行。
+  // 再弹一次确认等于推翻用户刚做的决定。仅限未注入环境策略的分支——DROP TABLE
+  // 在 prod + full 下直接执行的前提是没有 environmentPolicy；网关运行时恒注入缺省策略，
+  // 那时 prod 破坏性已被上面的收窄强制 ask（full 也不例外），见 docs/36 §6.5。
   // 兜底不在弹窗上：executor 的 drop 前自动备份、只读连接（上面的 deny）、完整审计日志。
   // 要保护生产又想要自动，用 auto：破坏性操作照常审批。
   // 注：配置了 environmentPolicy 时，prod 破坏性已被上面的收窄强制 ask（full 也不例外）。

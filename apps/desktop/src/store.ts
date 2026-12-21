@@ -26,10 +26,12 @@ import type {
 import { DEFAULT_SETTINGS, engineMeta, normalizeLocale } from '@aidb/core';
 import { ApiError, api, streamTurn, type BootstrapData, type UnavailableEngine } from './lib/api';
 import { NO_APPROVAL, enqueueApproval, settleApproval } from './lib/approvalQueue';
+import { reportApprovalAttention } from './components/approval/approvalAttention';
 import type { LiveClarification, TimelineItem } from './lib/agentTimeline';
-import { startSchemaEvents, type ConnectionsChangedEvent } from './lib/schemaEvents';
+import { startSchemaEvents, type BridgeLinkEvent, type BridgeLinkStatus, type ConnectionsChangedEvent, type SchemaEventsHandle } from './lib/schemaEvents';
 import { getI18nLocale, setI18nLocale, translate, type I18nKey, type I18nVars } from './i18n';
 import { t as tr } from './i18n';
+import { sanitizeRestoredTabs } from './lib/sessionRestore';
 export type Tab =
   | { id: string; kind: 'welcome'; title: string }
   | { id: string; kind: 'data'; title: string; connectionId: string; database?: string; table: string }
@@ -198,6 +200,15 @@ interface UiPrefs {
   layoutChosen?: boolean;
   /** 首次运行 3 步引导（docs/28 A2）：只落本地，不上服务端；dismissed 一键关闭，completed 记录已完成的步骤 */
   onboarding?: { dismissed?: boolean; completed?: number[] };
+  /**
+   * 打开的标签页与激活页（docs/36 §8.1）。docs/28 F1 曾「有意不持久化标签」，
+   * docs/36 复核后翻案：开着六七个查询重启一次全部归零，是商用软件最扎眼的硬伤，
+   * 而持久化通道、版本容错（JSON.parse 兜底 + sanitizeRestoredTabs 逐字段校验）、
+   * 删连接清理（syncConnectionsFromEvent）全都现成，只差把这两个字段写进去。
+   * 恢复保持既有「不自动查询」语义：标签页只是视图描述，数据一律重新加载。
+   */
+  tabs?: Tab[];
+  activeTabId?: string;
 }
 
 function readUiPrefs(): UiPrefs {
@@ -205,6 +216,31 @@ function readUiPrefs(): UiPrefs {
     return JSON.parse(localStorage.getItem(UI_KEY) ?? '{}');
   } catch {
     return {};
+  }
+}
+
+/**
+ * tabs 持久化节流（沿用既有「首写+尾写」模式，同 §9.5(c) homeDatabase 的
+ * LAST_WRITE_THROTTLE_MS 的理由：纯防抖在连续操作下永远不落地，
+ * 崩溃就白丢；纯直写则每次按键都打 localStorage）。5s 是权衡值：
+ * 打字中途最多丢最后 5 秒内的标签结构变化，而 SQL 正文本来就在 query 标签里。
+ */
+const TABS_PERSIST_THROTTLE_MS = 5_000;
+let tabsPersistFirstAt = 0;
+let tabsPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistTabs(tabs: Tab[], activeTabId: string): void {
+  const now = Date.now();
+  const fire = () => {
+    tabsPersistFirstAt = Date.now();
+    if (tabsPersistTimer) { clearTimeout(tabsPersistTimer); tabsPersistTimer = null; }
+    // welcome 不落盘（重启恒有）；全 welcome 时落一条空数组，语义即「没有业务标签」。
+    saveUiPrefs({ tabs: tabs.filter((tab) => 'connectionId' in tab), activeTabId });
+  };
+  if (now - tabsPersistFirstAt >= TABS_PERSIST_THROTTLE_MS) { fire(); return; }
+  // 尾沿合并：窗口内已有一次排队就不再顺延，保证最后一次改动最终一定落盘。
+  if (!tabsPersistTimer) {
+    tabsPersistTimer = setTimeout(() => { tabsPersistTimer = null; fire(); }, TABS_PERSIST_THROTTLE_MS - (now - tabsPersistFirstAt));
   }
 }
 
@@ -235,6 +271,8 @@ interface AppStore {
   connections: ConnectionConfig[];
   /** D1-②：连接列表是否来自主进程缓存（gateway 尚未就绪）。骨架期不允许打开数据等需要网关的操作。 */
   connectionsCacheActive: boolean;
+  /** U-5：Bridge 实时链路（WS）对用户的投影。默认「正在连接」是诚实的——boot 后才拨第一条 WS。 */
+  bridgeConnection: BridgeConnection;
   /** 本机缺原生绑定、不可能连通的引擎；用于在建连接时置灰。 */
   unavailableEngines: UnavailableEngine[];
   settings: AppSettings;
@@ -379,6 +417,8 @@ interface AppStore {
   saveConnection: (body: Record<string, unknown>) => Promise<ConnectionConfig | undefined>;
   deleteConnection: (id: string) => Promise<void>;
 
+  /** U-5：用户手动重拨 WS——重置退避，绕开「已经放弃重试」的终态。 */
+  retryBridgeConnection: () => void;
   setAgentOpen: (open: boolean) => void;
   toggleSidebar: () => void;
   setSidebarWidth: (width: number, persist?: boolean) => void;
@@ -441,6 +481,52 @@ interface AppStore {
   refreshAllSchemas: () => Promise<void>;
   applySchemaChange: (connectionId: string) => void;
   flushSchemaChanges: () => Promise<void>;
+}
+
+/**
+ * U-5：Bridge 实时链路状态在 UI 里的形态。与传输层事件同源，多出的 everConnected
+ * 用来区分「还没连上过」与「断了」：两种情形文案必须不同，否则冷启动时满屏
+ * 「断线重连」是在吓唬用户，永远连不上和暂时连不上也分不清。
+ */
+export interface BridgeConnection {
+  status: BridgeLinkStatus;
+  /** 终态原因：auth=令牌被服务端拒绝（4401）；no-token=本页没有令牌。 */
+  reason?: BridgeLinkEvent['reason'];
+  everConnected: boolean;
+}
+
+export interface BridgeStatusView {
+  /** 状态栏色点类名：''=绿（在线或首次握手中）、warn=黄、off=灰。 */
+  dotClass: '' | 'warn' | 'off';
+  label: string;
+  /** 是否把重试交给用户：只有链路自己不会马上自愈（或已停止重试）时才允许点。 */
+  canRetry: boolean;
+}
+
+/**
+ * 状态栏文案的纯映射：不碰 React，单测直接喂状态断言文案与色点。
+ * 文案都从这里出，App 里不再散落桥状态分支。
+ */
+export function bridgeStatusView(b: BridgeConnection): BridgeStatusView {
+  if (b.status === 'online') return { dotClass: '', label: tr(" Bridge 已连接 "), canRetry: false };
+  if (b.status === 'reconnecting') {
+    // 首连还没成功过：说「正在连接」而不是「已断线」——还没有东西断掉。
+    if (!b.everConnected) return { dotClass: '', label: tr("正在连接…"), canRetry: false };
+    // 曾在线又掉线：黄点 + 既有离线文案。退避虽会自愈，但把「立刻重连」也交给用户——
+    // 长退避期间干等的体验很差，手动重试会把下一次拨号提前到当下。
+    return { dotClass: 'warn', label: tr('offlineNotice'), canRetry: true };
+  }
+  // 以下是 unreachable 的两种终态：重试引擎已经停了，把手动重试交还给用户。
+  if (b.reason === 'auth') return { dotClass: 'off', label: tr("令牌无效，请重新配对"), canRetry: true };
+  return { dotClass: 'off', label: tr("缺少访问令牌"), canRetry: true };
+}
+
+/**
+ * U-0：等待用户审批的操作总数 = 弹窗槽位（0/1）+ 队列。
+ * Agent 面板角标、切换按钮徽标与 ApprovalNotice 共用这一个口径，三处必须一致。
+ */
+export function pendingApprovalCount(s: { approval?: ApprovalState; approvalQueue: ApprovalState[] }): number {
+  return (s.approval ? 1 : 0) + s.approvalQueue.length;
 }
 
 /**
@@ -647,7 +733,7 @@ const SCHEMA_ECHO_WINDOW_MS = 1500;
 // 事件驱动的重拉不应该给 echo 窗口续期：否则重拉一开始就给自己开了一个
 // 1.5s 的"丢事件"窗口，期间真到达的变更会被当成回声丢掉且永不纠正。
 let schemaReloadByEvent = false;
-let schemaEventsStop: (() => void) | undefined;
+let schemaEventsHandle: SchemaEventsHandle | undefined;
 let connectionsEventSeq = 0;
 
 function requestSchemaReload(connectionId: string, immediate = false): void {
@@ -703,6 +789,7 @@ export const useApp = create<AppStore>((set, get) => ({
   booted: false,
   connections: [],
   connectionsCacheActive: false,
+  bridgeConnection: { status: 'reconnecting', everConnected: false },
   unavailableEngines: [],
   settings: { ...DEFAULT_SETTINGS, agent: { ...DEFAULT_SETTINGS.agent, hasApiKey: false } },
   tools: [],
@@ -849,20 +936,51 @@ export const useApp = create<AppStore>((set, get) => ({
           // 重启后首页要停在关闭前看的那个库（§9.5(c)），不能退回连接默认库
           homeDatabase: prefs.homeDatabaseByConnection?.[target.id] ?? '',
         });
+        // §8.1 恢复上次会话的标签页。放在连接校验之后：只恢复连接仍存活的标签，
+        // 失效的整条丢弃并计数告知（数据可能已随连接删除，恢复一个必错的标签更糟）。
+        const restored = sanitizeRestoredTabs(prefs.tabs, new Set(data.connections.map((c) => c.id)));
+        if (restored && restored.tabs.length) {
+          // 欢迎页不持久化但重启恒在（与旧行为一致：关掉它重启会回来），业务标签排其后。
+          const restoredTabs: Tab[] = [WELCOME, ...restored.tabs];
+          const keepActive = restoredTabs.some((tab) => tab.id === prefs.activeTabId) ? (prefs.activeTabId as string) : restoredTabs[0].id;
+          const activeTab = restoredTabs.find((tab) => tab.id === keepActive);
+          set({
+            tabs: restoredTabs,
+            activeTabId: keepActive,
+            ...(activeTab && 'connectionId' in activeTab ? { activeConnectionId: activeTab.connectionId, agentDatabase: rememberedAgentDatabase(activeTab.connectionId) } : {}),
+          });
+          if (activeTab && 'connectionId' in activeTab && !get().schemas[activeTab.connectionId]) void get().loadSchema(activeTab.connectionId);
+        }
+        if (restored && restored.skipped > 0) {
+          get().notify('info', tr("已跳过 {0} 个失效标签页", { 0: restored.skipped }), tr("它们的连接已被删除或配置失效"));
+        }
         await get().loadSchema(target.id);
         // A2：重启时用户已有连接（哪怕是示例库），第 1 步直接判完成，不逼着重复建。
         get().completeOnboardingStep(1);
       }
 
-      if (!schemaEventsStop) {
-        schemaEventsStop = startSchemaEvents({
+      if (!schemaEventsHandle) {
+        schemaEventsHandle = startSchemaEvents({
           onChange: (event) => get().applySchemaChange(event.connectionId),
           onConnectionsChange: (event) => { void get().syncConnectionsFromEvent(event); },
           // 断线期间的事件不会补发，重连后对已知连接各刷一次。
           onReconnect: () => {
             void get().syncConnectionsFromEvent().then(() => {
               for (const conn of get().connections) requestSchemaReload(conn.id, true);
+              // 文案说「已刷新」：放在补偿真的做完之后，不空头承诺。
+              get().notify('success', tr("连接已恢复，已刷新元数据"));
             });
+          },
+          // U-5：链路层状态直通 store；连上一次就把 everConnected 钉死为 true，
+          // 之后掉线才配得上「断线重连」的措辞。
+          onStatus: (event) => {
+            set((s) => ({
+              bridgeConnection: {
+                status: event.status,
+                reason: event.reason,
+                everConnected: event.status === 'online' ? true : s.bridgeConnection.everConnected,
+              },
+            }));
           },
         });
       }
@@ -1320,6 +1438,14 @@ export const useApp = create<AppStore>((set, get) => ({
     }
   },
 
+  retryBridgeConnection: () => {
+    // boot 前没有链路可重试：点空就完了，不假装忙。
+    if (!schemaEventsHandle) return;
+    // 先乐观报「正在重试」给即时反馈，再拨号；拨号若同步失败（如无令牌）
+    // 会经 onStatus 立刻覆盖成 unreachable——顺序反过来会把失败态吃掉。
+    set((s) => ({ bridgeConnection: { status: 'reconnecting', everConnected: s.bridgeConnection.everConnected } }));
+    schemaEventsHandle.retry();
+  },
   setAgentOpen: (open) => set({ agentOpen: open }),
   setAgentFullscreen: (fullscreen) => set({ agentFullscreen: fullscreen }),
   toggleSidebar: () => {
@@ -2308,6 +2434,29 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 }));
 
+// U-0（docs/36 §6.1）：待审批总数变化就上报主进程，由它结合真实窗口焦点决定
+// 任务栏闪烁与徽标计数。订阅放在 store 而不是面板组件里：面板收起时整棵树不
+// 渲染（AgentPanel 的 if (!agentOpen) return null），审批恰恰常在收起期间到达。
+useApp.subscribe((state, previous) => {
+  const next = pendingApprovalCount(state);
+  if (next !== pendingApprovalCount(previous)) reportApprovalAttention(next);
+});
+// §8.1 标签页持久化（docs/36 翻案 docs/28 F1）：tabs 引用变化即节流落盘。
+// 走订阅而不是逐个 open*/close* 手动写：删连接清理（syncConnectionsFromEvent）等
+// 所有改 tabs 的路径自动被覆盖，不会漏。
+useApp.subscribe((state, previous) => {
+  if (state.tabs !== previous.tabs || state.activeTabId !== previous.activeTabId) {
+    schedulePersistTabs(state.tabs, state.activeTabId);
+  }
+});
+// §8.1 标签页持久化（docs/36 翻案 docs/28 F1）：tabs 引用变化即节流落盘。
+// 走订阅而不是逐个 open*/close* 手动写：删连接清理（syncConnectionsFromEvent）等
+// 所有改 tabs 的路径自动被覆盖，不会漏。
+useApp.subscribe((state, previous) => {
+  if (state.tabs !== previous.tabs || state.activeTabId !== previous.activeTabId) {
+    schedulePersistTabs(state.tabs, state.activeTabId);
+  }
+});
 // 连接和库选择属于会话外的 UI 状态：跨刷新记住，避免每次都退回连接默认库。
 useApp.subscribe((state, previous) => {
   if (state.activeConnectionId !== previous.activeConnectionId) {

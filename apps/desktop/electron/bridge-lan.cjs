@@ -19,21 +19,40 @@ function settingsPath(userData) {
   return path.join(userData, SETTINGS_FILE);
 }
 
-function readMode(userData) {
+function readSettings(userData) {
   try {
     const raw = JSON.parse(fs.readFileSync(settingsPath(userData), 'utf8'));
-    return raw && raw.mode === LAN ? LAN : LOOPBACK;
+    return raw && typeof raw === 'object' ? raw : {};
   } catch {
-    // 文件缺失/损坏都按最保守的回环处理，绝不误开放局域网。
-    return LOOPBACK;
+    // 文件缺失/损坏都按默认处理，绝不因为配置读不出来阻塞启动。
+    return {};
   }
 }
 
-function writeMode(userData, mode) {
+// 缺失/损坏都按最保守的回环处理，绝不误开放局域网。
+function readMode(userData) {
+  return readSettings(userData).mode === LAN ? LAN : LOOPBACK;
+}
+
+/** 界面设置的固定端口；未设置过返回 null，由端口解析器落到默认固定端口。 */
+function readPort(userData) {
+  const value = readSettings(userData).port;
+  return value === undefined ? null : value;
+}
+
+function writeSettings(userData, next) {
   const target = settingsPath(userData);
   const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ mode: mode === LAN ? LAN : LOOPBACK })}\n`, { mode: 0o600 });
+  fs.writeFileSync(tmp, `${JSON.stringify(next)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, target);
+}
+
+function writeMode(userData, mode) {
+  writeSettings(userData, { mode: mode === LAN ? LAN : LOOPBACK, port: readPort(userData) });
+}
+
+function writePort(userData, port) {
+  writeSettings(userData, { mode: readMode(userData), port });
 }
 
 /**
@@ -42,9 +61,9 @@ function writeMode(userData, mode) {
  */
 function resolveBridgeHost(userData, envHost) {
   const explicit = typeof envHost === 'string' ? envHost.trim() : '';
-  if (explicit) return { host: explicit, managed: false, mode: readMode(userData) };
+  if (explicit) return { host: explicit, managed: false, mode: readMode(userData), port: readPort(userData) };
   const mode = readMode(userData);
-  return { host: mode === LAN ? WILDCARD_HOST : LOOPBACK_HOST, managed: true, mode };
+  return { host: mode === LAN ? WILDCARD_HOST : LOOPBACK_HOST, managed: true, mode, port: readPort(userData) };
 }
 
 /**
@@ -162,6 +181,8 @@ module.exports = {
   LOOPBACK_HOST,
   readMode,
   writeMode,
+  readPort,
+  writePort,
   resolveBridgeHost,
   hostAddresses,
   hostAddressReport,

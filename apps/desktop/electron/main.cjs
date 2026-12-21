@@ -3,6 +3,7 @@ if (process.argv.includes('--mcp')) {
   require('./mcp/server.cjs').run({ allowWrite: process.argv.includes('--allow-write') });
   return; // CommonJS 模块顶层 return 终止本模块，后续 GUI 逻辑不执行
 }
+
 const { app, BrowserWindow, dialog, ipcMain, shell, session } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -20,6 +21,8 @@ const sshKeyImport = require('./ssh-key-import.cjs');
 const { SshKeyImportError, addPrivateKeyDirectory } = sshKeyImport;
 // 本机 MCP 凭据读写：主进程写本机设备凭据（0600），server.cjs 运行时读它。
 const mcpCredentials = require('./mcp/credentials.cjs');
+// 审批可见性提醒：待审批数 → 任务栏闪烁/徽标数的纯决策（approval-attention.cjs 可单测）。
+const { planAttention } = require('./approval-attention.cjs');
 
 let gatewayProcess = null;
 let mainWindow = null;
@@ -340,6 +343,12 @@ ipcMain.handle('bridge:get-lan', async (event) => {
     addressFallback: addressReport.fallback,
     // 固定端口被占回退随机的记录（{requested, port}），状态卡据此提示。
     portFallback: gatewayPortFallback,
+    // 端口来源：界面展示「设置的端口 / 默认端口 / env 只读」需要区分这三者。
+    settingsPort: lan.port,
+    defaultPort: gatewayPort.DEFAULT_BRIDGE_PORT,
+    envPort: gatewayPort.normalizePort(process.env.AIDB_PORT),
+    // AIDB_PORT 只要表过态（含 =0 的随机端口）端口设置就是只读，否则改了也不生效。
+    envPortManaged: gatewayPort.isEnvPortOwned(process.env.AIDB_PORT),
   };
 });
 
@@ -399,6 +408,34 @@ ipcMain.handle('bridge:set-lan', async (event, payload) => {
     addressFallback: nextReport.fallback,
     portFallback: gatewayPortFallback,
   };
+});
+
+// 固定端口：写进 bridge-lan.json，下次拉起 Bridge 时由端口解析器读取。
+// 只保存、不原地重启 —— 应用页面本身就由 Bridge 提供，换端口等于换掉当前窗口的
+// origin（origin 守卫会拦掉同源请求），所以端口变更统一按「下次启动生效」处理。
+ipcMain.handle('bridge:set-port', async (event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+    return { ok: false, code: 'BRIDGE_PORT_UNAVAILABLE' };
+  }
+  if (gatewayPort.isExplicitZero(process.env.AIDB_PORT) || gatewayPort.normalizePort(process.env.AIDB_PORT)) {
+    return { ok: false, code: 'BRIDGE_PORT_MANAGED_BY_ENV' };
+  }
+  // null = 恢复默认固定端口；其余必须是注册端口以上，避免抢占 1024 以下的系统端口。
+  const raw = payload?.port;
+  const next = raw === null || raw === '' ? null : gatewayPort.normalizePort(raw);
+  if (raw !== null && raw !== '' && (next === null || next < 1024)) {
+    return { ok: false, code: 'BRIDGE_PORT_INVALID' };
+  }
+  const userData = app.getPath('userData');
+  if (bridgeLan.readPort(userData) === next) {
+    return { ok: true, settingsPort: next, port: gatewayInfo?.port ?? null, defaultPort: gatewayPort.DEFAULT_BRIDGE_PORT, envPort: null };
+  }
+  try {
+    bridgeLan.writePort(userData, next);
+  } catch {
+    return { ok: false, code: 'BRIDGE_PORT_PERSIST_FAILED' };
+  }
+  return { ok: true, settingsPort: next, port: gatewayInfo?.port ?? null, defaultPort: gatewayPort.DEFAULT_BRIDGE_PORT, envPort: null };
 });
 
 // 自定义服务器地址（反代/域名映射）：读当前配置（env 优先）、写配置、清空撤销。
@@ -689,6 +726,18 @@ ipcMain.handle('connections:cache:read', () => {
   } catch {
     return { connections: [] };
   }
+});
+
+// 审批可见性（docs/36 §6.6）：渲染层审批队列长度变化时上报；主进程决定是否闪烁
+// 任务栏与设置徽标数。窗口聚焦且未最小化视为「用户在场」，不打扰。
+ipcMain.on('agent:approval-attention', (_event, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const raw = Number((payload && payload.count) ?? 0);
+  const focused = mainWindow.isFocused() && !mainWindow.isMinimized();
+  const plan = planAttention({ pendingCount: raw, focused });
+  mainWindow.flashFrame(plan.flash);
+  // Windows 上 setBadgeCount 返回 false（平台无此 API）属自然退化；macOS/Linux 生效。
+  app.setBadgeCount(plan.badgeCount);
 });
 
 // 图表 PNG、ERD SVG、审计 CSV 这类导出在桌面端一律走原生「另存为」。Electron 不挂
@@ -1009,9 +1058,13 @@ async function startEmbeddedGatewayInner(keep = {}) {
       stale.kill();
     }
   }
+  const userData = app.getPath('userData');
+  // 局域网开关决定 Bridge 绑到回环还是所有网卡；env 显式给了 AIDB_HOST 时以 env 为准。
+  const lan = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
   // 端口优先级：进程内重启沿用 keep（绑定切换/网关重启）→ 外部固定端口 AIDB_PORT
-  // （1..65535，反向代理要稳定上游）→ 内核随机分配。不设 AIDB_PORT 时与旧行为完全一致。
-  const resolved = gatewayPort.resolveGatewayPort(keep.port, process.env.AIDB_PORT);
+  // （1..65535，反向代理要稳定上游）→ 界面设置的固定端口 → 默认固定端口 28787。
+  // 默认固定端口让手机配对地址与反代上游都不会每次启动变化。
+  const resolved = gatewayPort.resolveGatewayPort(keep.port, process.env.AIDB_PORT, lan.port);
   let port = resolved.port ?? (await getFreePort());
   const token = typeof keep.token === 'string' && keep.token ? keep.token : crypto.randomBytes(24).toString('hex');
   const gatewayEntry = app.isPackaged
@@ -1025,9 +1078,6 @@ async function startEmbeddedGatewayInner(keep = {}) {
   // dmdb 需要 --openssl-legacy-provider，而 Electron 内置 Node 不接受该参数；
   // 有系统 Node（>=22.13）时优先用它启动 Bridge，否则回退到 Electron Node（达梦连接会给出明确提示）。
   const nodeBin = await findSystemNode();
-  const userData = app.getPath('userData');
-  // 局域网开关决定 Bridge 绑到回环还是所有网卡；env 显式给了 AIDB_HOST 时以 env 为准。
-  const lan = bridgeLan.resolveBridgeHost(userData, process.env.AIDB_HOST);
   // 导入目录必须先存在且权限受控，网关启动时即可读取后续导入的私钥，无需重启。
   // Windows 同时复核旧版本已生成的 .key，避免升级后继续使用未显式加固的副本。
   const privateKeyDir = await ensurePrivateKeyDirectory(userData);
@@ -1113,7 +1163,7 @@ async function startEmbeddedGatewayInner(keep = {}) {
     // 半启动进程不能继续占用端口或携带未交付的 token 进入下一轮复用。
     discardChild(child);
     // 固定端口被占不能拖垮启动：回退一次随机端口，并在 Bridge 状态卡上明示。
-    if (resolved.source === 'env') {
+    if (resolved.fallbackOnBusy) {
       const requested = port;
       const fallbackPort = await getFreePort();
       console.error(`[desktop] fixed gateway port ${requested} unavailable, falling back to ${fallbackPort}:`, err?.message ?? err);
@@ -1131,7 +1181,7 @@ async function startEmbeddedGatewayInner(keep = {}) {
     }
   }
   // 固定端口这次真正可用时清掉历史回退提示；keep 重启沿用现状。
-  if (resolved.source === 'env' && !gatewayPortFallback) gatewayPortFallback = null;
+  if (resolved.fallbackOnBusy && !gatewayPortFallback) gatewayPortFallback = null;
   // 恢复健康后退避复位：下一次意外崩溃从 1s 重新开始。
   restartDelay = 1000;
   if (app.isPackaged) markVersion(app.getPath('userData'), app.getVersion());
@@ -1203,6 +1253,12 @@ async function createWindow() {
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
+  });
+  // 用户回到窗口即视为已知晓：停止闪烁并清徽标（审批可见性提醒的解除路径，docs/36 §6.6）。
+  mainWindow.on('focus', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    app.setBadgeCount(0);
+    mainWindow.flashFrame(false);
   });
   // 应用首屏加载完成后处理 --open-table 之类的启动参数（shell 页也会触发一次，
   // 但 shell 没有 onOpenTable 监听器，事件被 preload 缓存到真实应用挂载后再投递）。

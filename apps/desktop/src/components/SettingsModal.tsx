@@ -1036,7 +1036,7 @@ export function SettingsModal() {
                     data-testid="settings-approval-preview"
                   />
                   {tr("写操作预演（审批前显示结构 diff、受影响行数与样例行；超过 20 万行只给数量不采样） ")}</label>
-                <p className="desc">{tr("权限策略：只读 → 拒绝写；询问 → 写/DDL 需确认；自动 → 仅破坏性需确认；全自动 → 全部放行（生产环境破坏性操作仍需确认）。所有调用写入审计。")}</p>
+                <p className="desc">{tr("权限策略：只读 → 拒绝写；询问 → 写/DDL 需确认；自动 → 仅破坏性需确认；全自动 → 全部放行。生产环境的收紧独立于模式选择：缺省环境策略下，生产库的写与破坏性操作即使「全自动」也会确认——被这一档放松的是结构变更。所有调用写入审计。")}</p>
                 <div className="settings-section" style={{ marginTop: 12 }}>
                   <h4>{tr("按环境审批策略")}</h4>
                   <p className="desc">{tr("策略只做收窄：只读连接与「拒绝」结局不会被放宽。企业管理连接时可在连接里标记环境（开发 / 预发 / 生产）。")}</p>
@@ -1586,9 +1586,6 @@ function BridgeAccessCard() {
           {info?.addressFallback ? (
             <p className="hint" style={{ color: 'var(--warning)' }}>{tr("只检测到虚拟网卡地址（WSL / Hyper-V / VPN 等），手机通常连不上；请接入真实局域网，或在「自定义服务器地址」里填写域名/反代地址。")}</p>
           ) : null}
-          {info?.portFallback ? (
-            <p className="hint" style={{ color: 'var(--warning)' }}>{tr("已请求固定端口 {0}，但该端口被占用，本次改用 {1}；释放端口后重启应用即可回到固定端口。", { 0: String(info.portFallback.requested), 1: String(info.portFallback.port) })}</p>
-          ) : null}
         </>
       ) : (
         <p className="hint" style={{ marginTop: 8 }}>{tr("当前只监听 127.0.0.1，手机与同网段设备都连不上。开放局域网后 Bridge 会监听 0.0.0.0 并给出可用地址；切换需要重启 Bridge。")}</p>
@@ -1596,6 +1593,103 @@ function BridgeAccessCard() {
       {info?.managed === false ? (
         <p className="hint">{tr("监听地址由环境变量 AIDB_HOST 指定（当前 {0}），此处不可修改。", { 0: info.host ?? '' })}</p>
       ) : null}
+      <BridgePortRow info={info} onSaved={setInfo} />
+    </div>
+  );
+}
+
+/**
+ * 固定端口：Bridge 默认就监听固定端口（28787），端口每次随机会让手机配对地址和
+ * 反代上游每次开机都变。这里只写配置——应用页面本身由 Bridge 提供，换端口等于换掉
+ * 当前窗口的 origin，所以统一「重启应用后生效」，不做原地换端口。
+ */
+function BridgePortRow({ info, onSaved }: { info: BridgeLanInfo | null; onSaved: (next: BridgeLanInfo) => void }) {
+  const notify = useApp((s) => s.notify);
+  const setPort = desktopBridge?.bridgeLan?.setPort;
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const envPort = info?.envPort ?? null;
+  // AIDB_PORT 表过态就只读，含 AIDB_PORT=0（随机端口）——此时 envPort 为 null 但端口仍由 env 定。
+  const envManaged = Boolean(info?.envPortManaged);
+  const defaultPort = info?.defaultPort ?? null;
+  const settingsPort = info?.settingsPort ?? null;
+  // 展示与预填都用「下次启动会用的端口」：env > 设置 > 默认。
+  const configured = envPort ?? settingsPort ?? defaultPort;
+  const effective = info?.port ?? null;
+
+  useEffect(() => {
+    if (configured !== null) setDraft(String(configured));
+  }, [configured]);
+
+  if (!setPort) return null;
+
+  const apply = async (value: number | null) => {
+    if (saving) return;
+    if (value !== null && (!Number.isInteger(value) || value < 1024 || value > 65535)) {
+      setError(tr("端口需在 1024–65535 之间"));
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const result = await setPort(value);
+      if (!result.ok) {
+        setError(result.code === 'BRIDGE_PORT_MANAGED_BY_ENV' ? tr("端口由环境变量 AIDB_PORT 指定，此处不可修改。") : String(result.code ?? ''));
+        return;
+      }
+      onSaved({ ...(info ?? {}), ...result });
+      notify('success', value === null ? tr("已恢复默认端口") : tr("已保存端口 {0}", { 0: String(value) }));
+    } catch {
+      setError(tr("保存失败"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 10 }} data-testid="bridge-port-row">
+      <div className="row gap-6">
+        <strong style={{ fontSize: 12 }}>{tr("固定端口")}</strong>
+        <div className="spacer" />
+        {effective !== null && effective !== configured ? <span className="badge write">{tr("当前 {0}", { 0: String(effective) })}</span> : null}
+      </div>
+      <div className="row" style={{ gap: 6, marginTop: 6 }}>
+        <input
+          className="mono"
+          style={{ width: 110, fontSize: 11.5, padding: '5px 8px', background: 'var(--bg-app)', border: '1px solid var(--border-subtle)', borderRadius: 6, color: 'inherit' }}
+          value={draft}
+          inputMode="numeric"
+          spellCheck={false}
+          disabled={envManaged}
+          onChange={(e) => { setDraft(e.target.value.replace(/[^0-9]/g, '')); setError(''); }}
+          data-testid="bridge-port-input"
+        />
+        <button
+          className="btn small primary"
+          disabled={saving || envManaged || draft === String(configured ?? '')}
+          onClick={() => void apply(Number(draft))}
+          data-testid="bridge-port-save"
+        >
+          {saving ? <Loader2 size={11} className="spin" /> : null} {tr("保存")}
+        </button>
+        {!envManaged && settingsPort !== null ? (
+          <button className="btn small" disabled={saving} onClick={() => void apply(null)} data-testid="bridge-port-reset">
+            {tr("恢复默认")}
+          </button>
+        ) : null}
+      </div>
+      {envManaged ? (
+        <p className="hint" style={{ marginTop: 6 }}>{tr("端口由环境变量 AIDB_PORT 指定，此处不可修改。")}</p>
+      ) : null}
+      {info?.portFallback ? (
+        <p className="hint" style={{ marginTop: 6, color: 'var(--warning)' }} data-testid="bridge-port-fallback">{tr("已请求固定端口 {0}，但该端口被占用，本次改用 {1}；释放端口后重启应用即可回到固定端口。", { 0: String(info.portFallback.requested), 1: String(info.portFallback.port) })}</p>
+      ) : null}
+      {error ? <p className="hint" style={{ marginTop: 6, color: 'var(--warning)' }} data-testid="bridge-port-error">{error}</p> : null}
+      <p className="hint" style={{ marginTop: 6, color: 'var(--text-muted)' }}>
+        {tr("手机配对地址与反向代理上游都依赖这个端口，固定后不必每次开机重扫。改完需重启 AiDB Studio 生效；被其他软件占用时本次会临时改用随机端口并在上方提示。")}
+      </p>
     </div>
   );
 }

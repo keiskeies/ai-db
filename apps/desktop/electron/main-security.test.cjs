@@ -141,9 +141,9 @@ test('Bridge startup and reuse both pass local credentials and discard a half-st
   const block = sourceBetween('async function startEmbeddedGateway', 'async function createWindow');
   assert.equal((block.match(/waitForBridgeReady\(/g) || []).length, 2);
   assert.match(block, /waitForBridgeReady\(gatewayInfo\.port, gatewayInfo\.token\)/);
-  // 每次尝试的端口可能是 keep / 固定 AIDB_PORT / 回退随机，凭据始终配平。
+  // 每次尝试的端口可能是 keep / 固定 AIDB_PORT / 界面设置 / 默认固定端口 / 回退随机，凭据始终配平。
   assert.match(block, /waitForBridgeReady\(bindPort, token\)/);
-  assert.match(block, /gatewayPort\.resolveGatewayPort\(keep\.port, process\.env\.AIDB_PORT\)/);
+  assert.match(block, /gatewayPort\.resolveGatewayPort\(keep\.port, process\.env\.AIDB_PORT, lan\.port\)/);
   assert.doesNotMatch(block, /waitForHealth\(|\/api\/health[`'"]/);
   assert.match(block, /gatewayProcess = null;\s*gatewayInfo = null;\s*child\.kill\(\)/);
   assert.doesNotMatch(sourceBetween('function waitForBridgeReady', '// spawnSync'), /console\.(?:log|error|warn)/);

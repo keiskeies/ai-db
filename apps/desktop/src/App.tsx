@@ -31,11 +31,12 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useApp } from './store';
+import { bridgeStatusView, pendingApprovalCount, useApp } from './store';
 import { AskHost } from './components/AskDialog';
 import { ContextMenuHost } from './components/ContextMenu';
 import { PaneSplitter } from './components/PaneSplitter';
 import { Sidebar } from './components/Sidebar';
+import { ApprovalNotice } from './components/ApprovalNotice';
 import { Toasts } from './components/ui';
 import { Workspace } from './components/Workspace';
 import { t as tr } from './i18n';
@@ -305,6 +306,13 @@ export default function App() {
   const toggleConnection = useApp((s) => s.toggleConnection);
   const saveSettings = useApp((s) => s.saveSettings);
   const loadSchema = useApp((s) => s.loadSchema);
+  // U-5：选原始状态对象（引用稳定），文案映射放在渲染体内做——
+  // 直接把 bridgeStatusView 写进选择器会每次返回新对象，触发 zustand 的快照抖动。
+  const bridgeConnection = useApp((s) => s.bridgeConnection);
+  const retryBridgeConnection = useApp((s) => s.retryBridgeConnection);
+  // U-0：待审批数取派生数字做选择器：Object.is 比较稳定，不引发多余渲染。
+  const pendingApprovals = useApp((s) => pendingApprovalCount(s));
+  const bridgeView = bridgeStatusView(bridgeConnection);
   useEffect(() => {
     void boot();
   }, [boot]);
@@ -504,8 +512,17 @@ export default function App() {
       >
         <PanelLeft size={15} />
       </button>
-      <button data-testid="agent-toggle" className="icon-btn" title={t('agent')} onClick={() => setAgentOpen(!agentOpen)} style={agentOpen ? { color: 'var(--agent)', background: 'var(--agent-soft)' } : undefined}>
+      <button
+        data-testid="agent-toggle"
+        className="icon-btn agent-toggle"
+        title={t('agent')}
+        // 有积压时给读屏用户一条完整说明；title 保留作视觉提示，aria-label 覆盖其简写作无障碍名。
+        aria-label={pendingApprovals > 0 ? tr("AI 助手（{0} 项待审批）", [pendingApprovals]) : undefined}
+        onClick={() => setAgentOpen(!agentOpen)}
+        style={agentOpen ? { color: 'var(--agent)', background: 'var(--agent-soft)' } : undefined}
+      >
         <Bot size={15} />
+        {pendingApprovals > 0 ? <span className="agent-badge" aria-hidden="true">{pendingApprovals > 9 ? '9+' : pendingApprovals}</span> : null}
       </button>
       <button data-testid="theme-toggle" className="icon-btn" title={tr("切换主题")} onClick={() => void saveSettings({ theme: dark ? 'light' : 'dark' })}>
         {dark ? <Sun size={15} /> : <Moon size={15} />}
@@ -666,8 +683,21 @@ export default function App() {
       </div>
 
       <div className="statusbar">
-        <span className="item">
-          <span className="dot" /> {tr(" Bridge 已连接 ")}</span>
+        {bridgeView.canRetry ? (
+          <button
+            type="button"
+            className="item bridge-status"
+            data-testid="bridge-status"
+            title={t('retry')}
+            onClick={retryBridgeConnection}
+          >
+            <span className={bridgeView.dotClass ? `dot ${bridgeView.dotClass}` : 'dot'} /> {bridgeView.label}
+          </button>
+        ) : (
+          <span className="item">
+            <span className={bridgeView.dotClass ? `dot ${bridgeView.dotClass}` : 'dot'} /> {bridgeView.label}
+          </span>
+        )}
         <span className="sep" />
         <span className="item">
           <Network size={10} /> {crumbConn?.name ?? tr("未选择连接")}
@@ -690,6 +720,7 @@ export default function App() {
       </Suspense>
       <ContextMenuHost />
       <AskHost />
+      <ApprovalNotice />
       <Toasts />
     </div>
   );

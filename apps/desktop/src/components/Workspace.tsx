@@ -1,6 +1,7 @@
 import { FileCode2, LayoutDashboard, Network, Plus, Table2, TerminalSquare, Wrench, X } from 'lucide-react';
 import { lazy, Suspense } from 'react';
 import { useApp } from '../store';
+import ErrorBoundary from './ErrorBoundary';
 import { PaneSplitter } from './PaneSplitter';
 import { PANE } from '../lib/layout';
 import { Welcome } from './Welcome';
@@ -64,7 +65,10 @@ export function Workspace({
       <main className="workspace">
         <div className="tabs">
           {tabs.map((tab) => (
-            <button
+            // §8.2：标签外层改 div，切换/关闭各是真 button——原来 button 里套
+            // span onClick，键盘既到不了关闭按钮也读不出它是按钮。e2e 依赖的
+            // .tab/.tab-close/data-testid 类名全部原样保留在外层 div 上。
+            <div
               key={tab.id}
               className={`tab ${tab.id === active?.id ? 'active' : ''}`}
               onClick={() => setActiveTab(tab.id)}
@@ -81,19 +85,30 @@ export function Workspace({
               data-testid={`tab-${tab.kind}`}
             >
               <TabIcon kind={tab.kind} />
-              <span className="truncate" style={{ maxWidth: 150 }}>{tab.title}</span>
+              <button
+                type="button"
+                className="tab-label"
+                // 点击冒泡到外层 div 统一 setActiveTab，这里只管焦点与键盘语义。
+                aria-label={tab.title}
+              >
+                <span className="truncate" style={{ maxWidth: 150 }}>{tab.title}</span>
+              </button>
               {tab.kind !== 'welcome' ? (
-                <span
+                <button
+                  type="button"
                   className="tab-close"
+                  // 关闭的是哪个标签要说出来——一排同名「关闭」按钮对读屏等于摆设。
+                  aria-label={tr("关闭 {0}", { 0: tab.title })}
+                  title={tr("关闭")}
                   onClick={(e) => {
                     e.stopPropagation();
                     closeTab(tab.id);
                   }}
                 >
                   <X size={11} />
-                </span>
+                </button>
               ) : null}
-            </button>
+            </div>
           ))}
           <button className="tab-add" title={t('newQuery')} onClick={() => openQuery()}>
             <Plus size={14} />
@@ -101,14 +116,19 @@ export function Workspace({
           <div className="tab-spacer" />
         </div>
         <OnboardingStrip />
-        <Suspense fallback={<ViewFallback fill />}>
-          {active?.kind === 'welcome' || !active ? <Welcome /> : null}
-          {active?.kind === 'data' ? <DataView tab={active} /> : null}
-          {active?.kind === 'query' ? <QueryView tab={active} /> : null}
-          {active?.kind === 'design' ? <DesignView tab={active} /> : null}
-          {active?.kind === 'relations' ? <RelationsView tab={active} /> : null}
-          {active?.kind === 'dashboard' ? <DashboardView tab={active} /> : null}
-        </Suspense>
+        {/* docs/36 §4.1 U-4：每个标签页一层错误边界，崩的只是这一页。
+            key 绑 tab id：崩溃后「重试」只重挂本页子树；切换标签页本身就是
+            换边界实例，天然从上一页的崩溃态里出来。 */}
+        <ErrorBoundary key={active?.id ?? 'none'} label={active?.title} onCloseTab={active && active.kind !== 'welcome' ? () => closeTab(active.id) : undefined}>
+          <Suspense fallback={<ViewFallback fill />}>
+            {active?.kind === 'welcome' || !active ? <Welcome /> : null}
+            {active?.kind === 'data' ? <DataView tab={active} /> : null}
+            {active?.kind === 'query' ? <QueryView tab={active} /> : null}
+            {active?.kind === 'design' ? <DesignView tab={active} /> : null}
+            {active?.kind === 'relations' ? <RelationsView tab={active} /> : null}
+            {active?.kind === 'dashboard' ? <DashboardView tab={active} /> : null}
+          </Suspense>
+        </ErrorBoundary>
       </main>
       {agentOpen ? (
         <>

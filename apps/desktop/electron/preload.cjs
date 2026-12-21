@@ -58,6 +58,8 @@ contextBridge.exposeInMainWorld('aidbDesktop', {
   bridgeLan: {
     get: () => ipcRenderer.invoke('bridge:get-lan'),
     set: (mode) => ipcRenderer.invoke('bridge:set-lan', { mode }),
+    // 固定端口（下次启动生效）：null = 恢复默认端口。
+    setPort: (port) => ipcRenderer.invoke('bridge:set-port', { port }),
   },
   // 自定义服务器地址（反代/域名映射）：读写持久化配置走主进程，渲染层不直接碰 env 或文件。
   remoteAccess: {
@@ -77,6 +79,9 @@ contextBridge.exposeInMainWorld('aidbDesktop', {
   connectionsCache: {
     read: () => ipcRenderer.invoke('connections:cache:read'),
   },
+  // U-0 审批提醒：渲染层把「待审批数量」单向报给主进程（fire-and-forget），
+  // 主进程据此决定是否 flashFrame / setBadgeCount。渲染层不感知窗口焦点，焦点以主进程为准。
+  approvalAttention: (count) => ipcRenderer.send('agent:approval-attention', { count }),
   // 本机 MCP 一键接入：主进程用 admin 主令牌直建设备、落盘 0600 凭据并返回可复制的客户端配置。
   mcp: {
     enableLocal: (payload) => ipcRenderer.invoke('mcp:enable-local', payload),

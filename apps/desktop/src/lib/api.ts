@@ -865,12 +865,13 @@ export const api = {
     ),
   feedbackDelete: (body: { connectionId: string; database?: string; ids: string[] }) =>
     request<{ deleted: number; feedback: AnswerFeedback[]; unconverted: number }>('/feedback/delete', { method: 'POST', body: JSON.stringify(body) }),
-  data: (params: { connectionId: string; table: string; database?: string; limit?: number; offset?: number; orderBy?: string; orderDir?: string; where?: string; after?: Record<string, unknown> }) => {
+  data: (params: { connectionId: string; table: string; database?: string; limit?: number; offset?: number; orderBy?: string; orderDir?: string; where?: string; after?: Record<string, unknown>; count?: boolean }) => {
     const q = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === null || value === '') continue;
-      // after 游标是对象，网关按 JSON 解析；其余是标量直接字符串化。
+      // after 游标是对象，网关按 JSON 解析；count=false 翻成 count=0（跳过全表 COUNT）；其余标量直接字符串化。
       if (key === 'after') q.set(key, JSON.stringify(value));
+      else if (key === 'count') { if (value === false) q.set('count', '0'); }
       else q.set(key, String(value));
     }
     return request<DataPage>(`/data?${q.toString()}`);

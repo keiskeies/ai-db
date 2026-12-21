@@ -145,5 +145,7 @@
   "宽列": "Wide column (database model)",
   "节点": "Node (graph node)",
   "边": "Edge (graph edge)",
-  "表内约 ": "Table holds about (number of rows in the database table, not the affected-row count)"
+  "表内约 ": "Table holds about (number of rows in the database table, not the affected-row count)",
+  "Fixed port": "Fixed port (the TCP port number the app listens on, not a harbor or a seaport)",
+  "Reset to default": "Reset to default (restore this value to its default, not factory-reset the app)"
 }

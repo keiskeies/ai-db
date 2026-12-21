@@ -74,11 +74,17 @@ import { DatabaseSelect } from './DatabaseSelect';
 import { CopyButton, Markdown, Option, RiskBadge, Select } from './ui';
 import { t as tr } from '../i18n';
 
-const MODE_OPTIONS: Array<{ value: PermissionMode; zh: string; en: string }> = [
-  { value: 'readonly', zh: tr("只读"), en: 'Read-only' },
-  { value: 'ask', zh: tr("询问"), en: 'Ask' },
-  { value: 'auto', zh: tr("自动"), en: 'Auto' },
-  { value: 'full', zh: tr("全自动"), en: 'Full auto' },
+/**
+ * §6.5：每项带一行「切过去会发生什么」的副标题，写具体后果而不是照抄模式名。
+ * 措辞对齐 policy.ts 的实际判定顺序（连接/模式只读 deny → 环境策略收窄 → 模式默认）：
+ * 网关运行时恒注入环境策略，生产库的写与破坏性连「全自动」也会确认，
+ * 被这一档真正放松的是生产库的结构变更——不写清楚，用户就会对最要紧的差别一无所知。
+ */
+const MODE_OPTIONS: Array<{ value: PermissionMode; zh: string; en: string; hint: string }> = [
+  { value: 'readonly', zh: tr("只读"), en: 'Read-only', hint: tr("写与结构变更一律拒绝") },
+  { value: 'ask', zh: tr("询问"), en: 'Ask', hint: tr("写 / DDL / 破坏性都逐次确认") },
+  { value: 'auto', zh: tr("自动"), en: 'Auto', hint: tr("仅破坏性操作需确认，写入与 DDL 放行") },
+  { value: 'full', zh: tr("全自动"), en: 'Full auto', hint: tr("生产库结构变更也不再询问；写与破坏性仍会被拦") },
 ];
 
 /** 与 Bridge 每轮最多 4 张的限制保持一致。 */
@@ -1996,6 +2002,9 @@ export function AgentPanel() {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
+  // §6.6 草稿历史（仅内存、本面板实例存活期间）：↑/↓ 像终端一样翻上一条输入。
+  const draftHistoryRef = useRef<string[]>([]);
+  const historyIndexRef = useRef(-1);
   const sendRequestRef = useRef<AbortController | undefined>(undefined);
   const sendOperationSeq = useRef(0);
   const [popover, setPopover] = useState<'none' | 'mention' | 'slash'>('none');
@@ -2034,6 +2043,28 @@ export function AgentPanel() {
   };
   const pillBarRef = useRef<HTMLDivElement>(null);
   const renameSession = useApp((s) => s.renameAgentSession);
+
+  // §6.6 键盘基线：审批弹窗出现即聚焦「允许一次」，让用户直接回车批准。
+  // 按 approvalId 去重：只在每条审批第一次出现时抢一次焦点，用户之后把焦点挪走
+  // 就不再抢回（弹窗内切换审批除外——那是新的 approvalId，理应重新聚焦）。
+  const allowOnceRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const focusedApprovalId = useRef<string | null>(null);
+  useEffect(() => {
+    const id = approval?.approvalId;
+    // 按 id 记账：这条审批真正聚焦过一次就不再动它（用户之后挪走焦点不抢回）。
+    if (!id || focusedApprovalId.current === id) return;
+    // 面板收起时弹窗没渲染，ref 是空的；此刻记账会把这条审批的聚焦机会一次性
+    // 烧掉——从 ApprovalNotice「查看」展开面板后就再也进不了键盘流。
+    // agentOpen 进依赖，面板展开时补上这次聚焦。
+    if (!allowOnceRef.current) return;
+    // 焦点已在面板内 = 用户正在这里做事（最常见是光标停在输入框里），不抢。
+    // 这也是 e2e 审批键盘流的前提：用例自己先 focus 输入框再敲回车批准，
+    // 抢焦点会把那次按键送进弹窗；放行后它按自己的节奏 focus「允许一次」。
+    if (panelRef.current?.contains(document.activeElement)) return;
+    focusedApprovalId.current = id;
+    allowOnceRef.current.focus();
+  }, [approval?.approvalId, agentOpen]);
 
   // 点卡片外面或按 Esc 收起胶囊弹层；模型选择仍沿用原生的切换与设置跳转逻辑
   useEffect(() => {
@@ -2282,6 +2313,34 @@ export function AgentPanel() {
     return () => cancelAnimationFrame(frame);
   }, [agentSessionId]);
 
+  // docs/36 §4.3：回合结束对读屏用户完全不可见（正文在画布里悄悄不再长）。
+  // 收尾时把最终正文写进一次性 sr-only live region；按 startedAt 记账保证一回合
+  // 只播一次——收尾后面板还会因工具卡/用量条重渲染多次，不能每渲染都重念。
+  const announcedTurn = useRef(0);
+  const announceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [turnAnnouncement, setTurnAnnouncement] = useState('');
+  useEffect(() => {
+    if (!live) return;
+    if (live.status !== 'done' && live.status !== 'error' && live.status !== 'aborted') return;
+    if (!live.startedAt || announcedTurn.current === live.startedAt) return;
+    announcedTurn.current = live.startedAt;
+    // 播报截断到 400 字符：live region 播的是「说了什么」的开头结论，全文本动辄数千字，
+    // 整段朗读会把读屏用户钉在原地；正文仍在画布里，可自行阅读。
+    const body = live.text.trim().slice(0, 400);
+    setTurnAnnouncement(body || tr('AI 助手本轮已结束'));
+    // 一次性：播报窗口过后清空。清空定时器刻意不挂在 effect cleanup 上——live 在
+    // 收尾后还会因用量等字段变化触发本 effect，cleanup 每次重跑会让清空一直顺延；
+    // 清空不执行的话，收起面板再展开会把旧播报当新消息重念一遍。
+    if (announceTimer.current) clearTimeout(announceTimer.current);
+    // 8 秒 ≈ 400 字符的朗读上限：读屏语速约 3~5 字/秒，取中偏上限保证念得完。
+    announceTimer.current = setTimeout(() => setTurnAnnouncement(''), 8_000);
+  }, [live]);
+  // 切换会话立即收回未播完的播报：旧回合不属于新会话，留着就是陈旧播报。
+  useEffect(() => {
+    setTurnAnnouncement('');
+    if (announceTimer.current) clearTimeout(announceTimer.current);
+  }, [agentSessionId]);
+
   const onTranscriptScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
@@ -2359,6 +2418,14 @@ export function AgentPanel() {
           setInput((current) => (current === draftValue ? '' : current));
           setPending((current) => current.filter((item) => !images.includes(item.id)));
           setPopover('none');
+          // 只记用户真正敲的东西：斜杠命令展开出的长 prompt 回翻毫无意义。
+          const typed = draftValue.trim();
+          if (typed && !typed.startsWith('/')) {
+            const hist = draftHistoryRef.current;
+            if (hist[hist.length - 1] !== typed) hist.push(typed);
+            if (hist.length > 50) hist.shift(); // 50 条：够翻一整天，又不必为更久远的需求付内存
+          }
+          historyIndexRef.current = -1;
           markAccepted();
         }, controller.signal),
         accepted,
@@ -2415,6 +2482,8 @@ export function AgentPanel() {
   const onInput = (value: string) => {
     setInput(value);
     setSlashIndex(0);
+    // 用户手工改过草稿，历史游标归位，下一次 ↑ 从最近一条重新翻。
+    historyIndexRef.current = -1;
     const mention = value.match(/@([A-Za-z_][A-Za-z0-9_]*)?$/);
     if (mention) {
       setMentionQuery(mention[1] ?? '');
@@ -2507,7 +2576,9 @@ export function AgentPanel() {
   };
 
   return (
-    <aside className={`agent-panel ${fullscreen ? 'fullscreen' : ''}`} data-testid="agent-panel">
+    <aside ref={panelRef} className={`agent-panel ${fullscreen ? 'fullscreen' : ''}`} data-testid="agent-panel">
+      {/* docs/36 §4.3：AI 回合结束的最终正文对读屏用户的一次性播报（写入逻辑见 turnAnnouncement）。 */}
+      <span className="sr-only" role="status" aria-live="polite" data-testid="agent-turn-live">{turnAnnouncement}</span>
       <div className="agent-head">
         <div className="agent-title">
           <span className="agent-dot">AI</span>
@@ -2819,7 +2890,42 @@ export function AgentPanel() {
                 e.preventDefault();
                 send();
               }
-              if (e.key === 'Escape') setPopover('none');
+              if (e.key === 'Escape') {
+                setPopover('none');
+                historyIndexRef.current = -1; // 翻历史途中 Esc 回到「正在写新东西」
+                return;
+              }
+              // §6.6：光标在首行才翻历史——否则多行草稿里把光标挪出首行会 Impossible。
+              if (e.key === 'ArrowUp' && popover === 'none' && pillMenu === 'none' && e.currentTarget.selectionStart === 0) {
+                const hist = draftHistoryRef.current;
+                if (!hist.length) return;
+                const next = historyIndexRef.current < 0 ? hist.length - 1 : Math.max(0, historyIndexRef.current - 1);
+                historyIndexRef.current = next;
+                setInput(hist[next]);
+                requestAnimationFrame(() => {
+                  const el = textareaRef.current;
+                  if (el) { el.setSelectionRange(0, 0); }
+                });
+                e.preventDefault();
+                return;
+              }
+              if (e.key === 'ArrowDown' && historyIndexRef.current >= 0 && e.currentTarget.selectionStart === e.currentTarget.value.length) {
+                const hist = draftHistoryRef.current;
+                const next = historyIndexRef.current + 1;
+                if (next >= hist.length) {
+                  historyIndexRef.current = -1;
+                  setInput('');
+                } else {
+                  historyIndexRef.current = next;
+                  setInput(hist[next]);
+                }
+                requestAnimationFrame(() => {
+                  const el = textareaRef.current;
+                  if (el) { el.setSelectionRange(el.value.length, el.value.length); }
+                });
+                e.preventDefault();
+                return;
+              }
             }}
             data-testid="agent-input"
           />
@@ -2905,20 +3011,35 @@ export function AgentPanel() {
             )}
 
             {pillMenu === 'permission' ? (
-              <div className="pill-menu" role="menu" data-testid="agent-mode-menu">
+              <div className="pill-menu pill-menu-mode" role="menu" data-testid="agent-mode-menu">
+                {/* 常驻提示（不只在选「全自动」时出现）：四种模式的差别一次看全，不用靠试。 */}
+                <div className="pill-menu-hint" data-testid="agent-mode-hint">{tr("切到「全自动」：生产库上的 CREATE/ALTER 这类结构变更不再询问（默认环境策略下，写与破坏性仍会确认）。")}</div>
                 {MODE_OPTIONS.map((m) => (
                   <button
                     key={m.value}
                     role="menuitemradio"
                     aria-checked={agentMode === m.value}
-                    className={`pill-menu-item ${agentMode === m.value ? 'active' : ''}`}
+                    className={`pill-menu-item pill-menu-mode-item ${agentMode === m.value ? 'active' : ''}${m.value === 'full' ? ' mode-danger' : ''}`}
                     onClick={() => {
-                      setAgentMode(m.value);
-                      setPillMenu('none');
-                      textareaRef.current?.focus();
+                      const apply = () => {
+                        setAgentMode(m.value);
+                        setPillMenu('none');
+                        textareaRef.current?.focus();
+                      };
+                      // 「全自动」是唯一一刀撤掉防护档，误触代价不对称，确认一次（同 stop 未确认不加超时）。
+                      if (m.value === 'full' && agentMode !== 'full') {
+                        void (async () => {
+                          if (await askConfirm({ message: tr("切换到「全自动」权限模式？"), detail: tr("此后结构变更不再询问；生产库上的写与破坏性操作仍由环境策略强制确认。"), danger: true, confirmLabel: tr("切换到「全自动」") })) apply();
+                        })();
+                        return;
+                      }
+                      apply();
                     }}
                   >
-                    <span>{tr(m.zh)}</span>
+                    <span className="pill-mode-text">
+                      <span>{tr(m.zh)}</span>
+                      <span className="mode-hint">{tr(m.hint)}</span>
+                    </span>
                     {agentMode === m.value ? <Check size={11} /> : null}
                   </button>
                 ))}
@@ -3238,7 +3359,13 @@ export function AgentPanel() {
         const isBudgetApproval = approval.tool === BUDGET_APPROVAL_TOOL;
         return (
           <div className="overlay" style={{ zIndex: 70 }}>
-            <div className={`approval-modal${isBudgetApproval ? ' budget-modal' : ''}`} role="dialog" aria-modal="true">
+            <div
+              className={`approval-modal${isBudgetApproval ? ' budget-modal' : ''}`}
+              role="dialog"
+              aria-modal="true"
+              aria-label={isBudgetApproval ? tr("token 预算审批") : t('approval')}
+              aria-live="polite"
+            >
       <div className="modal-head">
         <h2>
           {isBudgetApproval ? <Gauge size={15} style={{ color: 'var(--warning)' }} /> : <ShieldAlert size={15} style={{ color: 'var(--warning)' }} />}
@@ -3327,7 +3454,7 @@ export function AgentPanel() {
             {tr("批准本计划中的非破坏性步骤")}
           </button>
         ) : null}
-        <button className="btn" onClick={() => void resolveApproval('allow', 'once')} data-testid="approval-allow-once">
+        <button className="btn" ref={allowOnceRef} onClick={() => void resolveApproval('allow', 'once')} data-testid="approval-allow-once">
           {isBudgetApproval ? tr("继续本回合") : t('allowOnce')}
         </button>
         {isBudgetApproval ? (

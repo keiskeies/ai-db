@@ -369,9 +369,9 @@ type ToolResult = {
 
 ### 5.2 覆盖规则（优先级从高到低）
 1. 连接 `readonly=true` → 所有写/DDL/破坏性拒绝（UI 与 Agent 一致）。
-2. `environment=prod` → 破坏性操作强制审批；`full` 除外——该档语义就是「全权委托、不要中间人」，
-   prod 也不再打断（DROP TABLE 直接执行）。兜底是 drop 前自动备份 + 只读连接 + 完整审计；
-   要「生产受保护 + 其余自动」请用 `auto`。
+2. `environment=prod` → 网关运行时恒注入环境策略（缺省 `prod.destructiveRequiresConfirm` +
+   `askAllWrites`），生产库的破坏性操作与写操作一律确认，`full` 也不例外；
+   只有显式清空环境策略才会退化为「全权直通」。要「生产受保护 + 其余自动」请用 `auto`。
 3. 会话级 Allow 规则（用户点"本会话允许"）→ 匹配工具签名（工具+连接+表）；不匹配破坏性。
 4. 连接级 Always Allow 规则（设置中可撤销）。
 5. 模式默认。

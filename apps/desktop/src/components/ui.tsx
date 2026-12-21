@@ -708,11 +708,38 @@ export const Markdown = memo(function Markdown({ children }: { children: string 
   );
 });
 
+/**
+ * 「最后一条 toast」的读屏播报状态（docs/36 §4.3）。
+ *
+ * toast 容器是 fixed 布局、按到达顺序在列尾追加，读屏对「新出现的节点」播报最可靠；
+ * 容器整体挂 aria-live 会把重排/删除也念出来。所以播报走两个 sr-only 区，只呈现
+ * 「当前最后一条」：错误级进 assertive、其余进 polite，同一时刻至多一个区非空（互斥
+ * 即去重，不会同句双声道）。按 id 记录防止计数合并（×N）等原地更新触发重播。
+ */
+function useToastAnnouncements(): { assertive: string; polite: string } {
+  const toasts = useApp((s) => s.toasts);
+  const last = toasts[toasts.length - 1];
+  const announced = useRef<{ id: string; text: string } | null>(null);
+  if (last && announced.current?.id !== last.id) {
+    announced.current = { id: last.id, text: [last.message, last.detail].filter(Boolean).join('，') };
+  }
+  // last 为空时两边 id 同为 undefined 会误判相等，ref 还是 null 就 .text 崩溃（首帧零 toast 必现）。
+  const current = last && announced.current?.id === last.id ? announced.current.text : '';
+  const isError = last?.kind === 'error';
+  return { assertive: isError ? current : '', polite: isError ? '' : current };
+}
+
 export function Toasts() {
   const toasts = useApp((s) => s.toasts);
   const dismiss = useApp((s) => s.dismissToast);
+  const { assertive, polite } = useToastAnnouncements();
   return (
+    // 容器本身不挂 aria-live（见 useToastAnnouncements 注释），播报走下面两个 sr-only 区。
     <div className="toasts">
+      {/* docs/36 §4.3：错误级 assertive 打断读屏，其余 polite 排队——此前 toasts 无任何
+          aria 语义，「保存成功/更新失败」对读屏用户完全不存在。 */}
+      <span className="sr-only" role="status" aria-live="polite" data-testid="toast-live-polite">{polite}</span>
+      <span className="sr-only" role="alert" aria-live="assertive" data-testid="toast-live-assertive">{assertive}</span>
       {toasts.map((t) => (
         <div key={t.id} className={`toast ${t.kind}`}>
           <span className="t-icon">{t.kind === 'success' ? <Check size={15} /> : t.kind === 'error' ? <X size={15} /> : <Info size={15} />}</span>

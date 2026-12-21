@@ -141,8 +141,21 @@ export interface BridgeLanInfo {
   addressFallback?: boolean;
   /** 固定端口（AIDB_PORT）被占用后回退随机的记录，界面据此提示实际端口。 */
   portFallback?: { requested: number; port: number } | null;
+  /** 界面设置的固定端口；null = 未单独设置，当前用默认固定端口。 */
+  settingsPort?: number | null;
+  /** 产品默认固定端口（未设置端口时的实际取值）。 */
+  defaultPort?: number;
+  /** 来自环境变量 AIDB_PORT 的端口（部署方指定，此时端口设置只读）。 */
+  envPort?: number | null;
+  /** 环境变量 AIDB_PORT 是否表过态（含 =0 的随机端口）——为真时端口设置只读。 */
+  envPortManaged?: boolean;
   code?: string;
 }
+
+/** 保存固定端口：只落盘，实际生效要等下次启动（换端口等于换掉当前窗口 origin）。 */
+export type BridgePortResult =
+  | { ok: true; settingsPort: number | null; port: number | null; defaultPort?: number; envPort?: number | null }
+  | { ok: false; code: string };
 
 export interface DesktopBridge {
   platform: string;
@@ -155,6 +168,7 @@ export interface DesktopBridge {
   bridgeLan?: {
     get: () => Promise<BridgeLanInfo>;
     set: (mode: BridgeBindMode) => Promise<BridgeLanInfo>;
+    setPort?: (port: number | null) => Promise<BridgePortResult>;
   };
   /** 自定义服务器地址（反代/域名映射）：读写持久化 publicUrl，由主进程注入 AIDB_PUBLIC_URL。 */
   remoteAccess?: {
@@ -196,7 +210,10 @@ export type RemoteAccessSetResult =
   | { ok: true; publicUrl: string | null }
   | { ok: false; code: string; message?: string };
 
-export const desktopBridge: DesktopBridge | undefined = (window as unknown as { aidbDesktop?: DesktopBridge }).aidbDesktop;
+// typeof 守卫：本模块的纯逻辑消费方（如 errorConsole）会被 node 单测直接导入，
+// 那里没有 window——浏览器语义不变（有 window 时照常取桥）。
+export const desktopBridge: DesktopBridge | undefined =
+  typeof window === 'undefined' ? undefined : (window as unknown as { aidbDesktop?: DesktopBridge }).aidbDesktop;
 
 export function desktopDialogUi(): DesktopDialogUi {
   return {

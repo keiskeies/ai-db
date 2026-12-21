@@ -251,14 +251,21 @@ export function createQueryRouter(deps: ApiDeps): Router {
         actor: 'user',
         timeoutMs: store.getSettings().queryTimeoutMs,
       });
-      const countSql = buildCount(conn.engine, table.name, engineUsesSchema(conn.engine) ? table.schema : undefined, str(req.query.where));
-      const countBatch = await manager.query(connectionId, countSql, { database, maxRows: 1, allowMulti: false, autoLimit: false, actor: 'user' });
+      // 客户端带缓存 revalidate 时传 count=0：全表 COUNT 在大表上是本接口的主要耗时，
+      // 跳过它并回 total=-1（未统计），由前端沿用已知总数；不带该参数时行为不变。
+      const skipCount = str(req.query.count) === '0';
+      let total = -1;
+      if (!skipCount) {
+        const countSql = buildCount(conn.engine, table.name, engineUsesSchema(conn.engine) ? table.schema : undefined, str(req.query.where));
+        const countBatch = await manager.query(connectionId, countSql, { database, maxRows: 1, allowMulti: false, autoLimit: false, actor: 'user' });
+        total = Number(countBatch.sets[0]?.rows?.[0]?.[0] ?? 0);
+      }
       const dataRows = batch.sets[0]?.rows ?? [];
       // B4.3：敏感列在返回前脱敏，网格看到的值与导出、Agent 结果一致。
       res.json({
         batch: maskBatch(conn, batch),
         table: table.name,
-        total: Number(countBatch.sets[0]?.rows?.[0]?.[0] ?? 0),
+        total,
         limit,
         offset,
         sql,
