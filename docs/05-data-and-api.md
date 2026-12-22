@@ -465,15 +465,18 @@ type TransferEvent =
   | { type: 'table-start'; table: string; index: number; total: number }
   | { type: 'phase-start'; table: string; phase: 'create'|'read'|'truncate'|'write' }
   | { type: 'phase-done'; table: string; phase: 'create'|'read'|'truncate'|'write'; durationMs: number;
-      rows?: number; columns?: number; skippedColumns?: number; batches?: number; limitReached?: boolean; ddl?: string }
+      rows?: number; columns?: number; skippedColumns?: number; batches?: number; limitReached?: boolean; ddl?: string
+      truncatedBy?: 'rows'|'bytes'|null }
   | { type: 'progress'; table: string; rows: number; totalRows: number }
-  | { type: 'table-done'; table: string; result: TransferTableResult; durationMs: number; columns: number; skippedColumns: number; batches: number; limitReached: boolean }
+  | { type: 'cancelling'; table: string }
+  | { type: 'table-done'; table: string; result: TransferTableResult; durationMs: number; columns: number; skippedColumns: number; batches: number; limitReached: boolean
+      truncatedBy?: 'rows'|'bytes'|null }
   | { type: 'table-error'; table: string; error: string; phase: 'create'|'read'|'truncate'|'write'; durationMs: number; rows: number }
   | { type: 'error'; code: string; message: string }
-  | { type: 'done'; result: { results: TransferTableResult[]; totalRows: number; createdTables: number }; durationMs: number };
+  | { type: 'done'; result: { results: TransferTableResult[]; totalRows: number; createdTables: number; truncatedTables: number }; durationMs: number };
 ```
 
-逐表顺序执行，单表失败不阻断后续表；`progress` 每批 200 行且节流到约 80ms。读取阶段最多 100,000 行，命中上限时以 `limitReached` 标记。断开连接会中止尚未发送的批次，审计仍记录已执行部分。
+逐表顺序执行，单表失败不阻断后续表；`progress` 每批 200 行且节流到约 80ms。读取阶段最多 100,000 行（`limit` 超过 100000 返回 400 `LIMIT_OUT_OF_RANGE`）：命中行数上限以 `limitReached` + `truncatedBy: rows` 标记（部分成功）；驱动字节预算先触发时以 `truncatedBy: bytes` 标记且该表置 `error`（`TRANSFER_SOURCE_TRUNCATED`——数据不完整必须显性失败，设计见 ./38-transfer-timeout-fixes-2026-12-21.md）。`cancelling` 在取消请求已到达但当前语句尚未 settle 时发出，UI 据此显示「正在取消…」。断开连接会中止尚未发送的批次，审计仍记录已执行部分（含 `truncatedTables`）。
 
 ## 5. 权限与审批的持久化
 - 会话级 Allow 规则保存在 Bridge 内存（会话结束清除），并镜像到 `settings` 中的 `agent.sessionRules.<sessionId>`（进程重启可恢复 24h）。

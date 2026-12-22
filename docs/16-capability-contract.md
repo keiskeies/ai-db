@@ -313,8 +313,8 @@ export interface Capability {
         { "value": "replace", "label": { "zh": "清空后写入", "en": "Replace" }, "risk": "destructive" }
       ] },
     { "key": "createMissing", "type": "boolean", "label": { "zh": "自动建表", "en": "Create missing" }, "default": true },
-    { "key": "limit", "type": "number", "label": { "zh": "每表行数上限", "en": "Row limit" }, "min": 1, "advanced": true,
-      "hint": "用于试跑；不填表示全量" }
+    { "key": "limit", "type": "number", "label": { "zh": "每表行数上限", "en": "Row limit" }, "min": 1, "max": 100000, "advanced": true,
+      "hint": "用于试跑；不填表示全量；超过上限会被拒绝" }
   ],
   "states": [
     { "id": "running", "label": { "zh": "进行中", "en": "Running" }, "phrase": "正在传输 {current}/{total} 张表" },

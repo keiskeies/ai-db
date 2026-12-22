@@ -342,6 +342,8 @@ export interface TransferTableResult {
   rows: number;
   created: boolean;
   truncated: boolean;
+  /** 截断来源（docs/38 T5/T8）：rows=行数闸仍算 ok；bytes=字节闸，网关已置 error。旧网关不带此字段。 */
+  truncatedBy?: 'rows' | 'bytes' | null;
   error?: string;
 }
 
@@ -359,9 +361,12 @@ export type TransferEvent =
       skippedColumns?: number;
       batches?: number;
       limitReached?: boolean;
+      truncatedBy?: 'rows' | 'bytes' | null;
       ddl?: string;
     }
   | { type: 'progress'; table: string; rows: number; totalRows: number }
+  /** 取消请求已到但当前批/事务尚未 settle（docs/38 T12/T13），UI 据此显示「正在取消…」。 */
+  | { type: 'cancelling'; table: string }
   | {
       type: 'table-done';
       table: string;
@@ -371,10 +376,11 @@ export type TransferEvent =
       skippedColumns: number;
       batches: number;
       limitReached: boolean;
+      truncatedBy?: 'rows' | 'bytes' | null;
     }
   | { type: 'table-error'; table: string; error: string; phase: TransferPhase; durationMs: number; rows: number }
   | { type: 'error'; code: string; message: string }
-  | { type: 'done'; result: { results: TransferTableResult[]; totalRows: number; createdTables: number }; durationMs: number };
+  | { type: 'done'; result: { results: TransferTableResult[]; totalRows: number; createdTables: number; truncatedTables?: number }; durationMs: number };
 
 /**
  * command/skill 执行期可能长时间没有任何事件（跑一个大脚本/等外部进程），
@@ -382,6 +388,13 @@ export type TransferEvent =
  * 免得把「这一步真的很慢」误杀成「通道死了」。
  */
 const WORKER_IDLE_CEILING_MS = 120_000;
+
+/**
+ * 事件层静默上限（docs/38 T10）：网关每条 SSE 路由都有 15s 的 `: ping` 心跳，
+ * 45s = 3 个心跳周期，容忍连续丢 2 帧仍不误杀。transfer/pipeline 启用后，
+ * 半开连接从「等字节层 600s 才发现」缩短到 45s 内报错并释放 reader。
+ */
+export const SSE_EVENT_IDLE_MS = 45_000;
 
 /**
  * 共享的 SSE 读取循环：复用 streamTurn 的字节/事件双层 idle 看门狗。
@@ -392,9 +405,17 @@ async function readSseStream(res: Response, onEvent: (event: unknown) => void, o
   await sharedReadSseStream(res, onEvent, opts, desktopDeps, TURN_IDLE_CEILING_MS);
 }
 
-async function readSse(res: Response, onEvent: (event: unknown) => void, signal?: AbortSignal): Promise<void> {
+/** 各流按需叠加的事件层看门狗参数；不传时维持纯字节层兜底的老行为。 */
+type SseStreamExtra = Pick<SseIdleOptions, 'eventIdleMs' | 'eventIdleCode' | 'eventIdleMessage' | 'expectTerminal' | 'isTerminal'>;
+
+async function readSse(res: Response, onEvent: (event: unknown) => void, signal?: AbortSignal, extra?: SseStreamExtra): Promise<void> {
   // transfer/pipeline 可能长时间静默地搬数据，字节层沿用回合的宽松上限兜半开连接。
-  await readSseStream(res, onEvent, { signal, idleCode: 'SSE_CHANNEL_IDLE', idleMessage: tr("与服务端的连接连续 {0} 秒没有任何响应，已断开。", [Math.round(TURN_IDLE_CEILING_MS / 1000)]) });
+  await readSseStream(res, onEvent, {
+    signal,
+    idleCode: 'SSE_CHANNEL_IDLE',
+    idleMessage: tr("与服务端的连接连续 {0} 秒没有任何响应，已断开。", [Math.round(TURN_IDLE_CEILING_MS / 1000)]),
+    ...extra,
+  });
 }
 
 export async function streamTransfer(
@@ -422,7 +443,13 @@ export async function streamTransfer(
     }
     throw new ApiError(message, { code, status: res.status });
   }
-  await readSse(res, (event) => onEvent(event as TransferEvent), signal);
+  await readSse(res, (event) => onEvent(event as TransferEvent), signal, {
+    eventIdleMs: SSE_EVENT_IDLE_MS,
+    eventIdleCode: 'TRANSFER_EVENT_IDLE',
+    eventIdleMessage: tr("与服务端的连接连续 {0} 秒没有任何响应，已断开。", [Math.round(SSE_EVENT_IDLE_MS / 1000)]),
+    expectTerminal: true,
+    isTerminal: (e) => (e as { type?: string })?.type === 'done',
+  });
 }
 
 /** 数据流按步骤推进，事件里带每步行数与样本，界面据此画进度条。 */
@@ -452,7 +479,13 @@ export async function streamPipelineRun(
     }
     throw new ApiError(message, { code, status: res.status });
   }
-  await readSse(res, (event) => onEvent(event as PipelineEvent), signal);
+  await readSse(res, (event) => onEvent(event as PipelineEvent), signal, {
+    eventIdleMs: SSE_EVENT_IDLE_MS,
+    eventIdleCode: 'PIPELINE_EVENT_IDLE',
+    eventIdleMessage: tr("与服务端的连接连续 {0} 秒没有任何响应，已断开。", [Math.round(SSE_EVENT_IDLE_MS / 1000)]),
+    expectTerminal: true,
+    isTerminal: (e) => (e as { type?: string })?.type === 'done',
+  });
 }
 
 export interface StoredAttachment {
@@ -1015,7 +1048,10 @@ export const api = {
     request<{ diff: any }>('/schema/compare', { method: 'POST', body: JSON.stringify(body) }),
   syncSchema: (body: { connectionId: string; database?: string; statements: string[] }) =>
     request<{ batch: QueryBatchResult }>('/schema/sync', { method: 'POST', body: JSON.stringify(body) }, QUERY_REQUEST_TIMEOUT_MS),
-  transfer: (body: Record<string, unknown>) => request<{ result: any }>('/transfer', { method: 'POST', body: JSON.stringify(body) }),
+  // 数据对比页的整表同步走这条非流式通道，大表可达分钟级：给到与流式请求同档的 300s 上限，
+  // 并接受 signal 让「取消」能真正掐掉 HTTP（docs/38 T9）。
+  transfer: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    request<{ result: any }>('/transfer', { method: 'POST', body: JSON.stringify(body), signal }, TRANSFER_REQUEST_TIMEOUT_MS),
   generateData: (body: Record<string, unknown>) => request<{ result: any }>('/generate', { method: 'POST', body: JSON.stringify(body) }),
   monitor: (connectionId: string) => request<{ monitor: any }>(`/monitor?connectionId=${encodeURIComponent(connectionId)}`),
   killSession: (body: { connectionId: string; sessionId: string }) => request<{ result: any }>('/monitor/kill', { method: 'POST', body: JSON.stringify(body) }),

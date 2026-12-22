@@ -5590,6 +5590,62 @@ const draggedConn = (await api('/connections')).body.connections.find((item) => 
 check('dragging a connection onto a group moves it', draggedConn?.groupName === '示例', draggedConn?.groupName ?? 'missing');
 await api(`/connections/${groupConn.body.connection.id}`, { method: 'DELETE' });
 
+// ---------------- 数据传输可靠性（docs/38 T5/T6）：纯 API 精简场景 ----------------
+// 只验三件事，全部可在 demo 之外的两个临时 SQLite 库上完成，不依赖外部引擎：
+//   1) limit 越界直接 400 拒绝（T6，不再静默夹逼到上限）；
+//   2) 行数上限命中的截断走 SSE 全链路可见：table-done 带 limitReached + truncatedBy=rows，
+//      done.result.truncatedTables 计入该表（T5「预期截断=部分成功」而非静默少拷）；
+//   3) done 是流的最后一个事件（前端 expectTerminal 看门狗的契约前提）。
+{
+  const txSrcFile = join(home, `tx-src-${Date.now().toString(36)}.sqlite`);
+  const txTgtFile = join(home, `tx-tgt-${Date.now().toString(36)}.sqlite`);
+  writeFileSync(txSrcFile, Buffer.alloc(0));
+  writeFileSync(txTgtFile, Buffer.alloc(0));
+  const txSrc = await api('/connections', { method: 'POST', body: JSON.stringify({ name: 'TX Source DB', engine: 'sqlite', database: txSrcFile, readonly: false }) });
+  const txTgt = await api('/connections', { method: 'POST', body: JSON.stringify({ name: 'TX Target DB', engine: 'sqlite', database: txTgtFile, readonly: false }) });
+  check('transfer fixture connections created', txSrc.status === 201 && txTgt.status === 201, `${txSrc.status}/${txTgt.status}`);
+  const txSrcId = txSrc.body.connection.id;
+  const txTgtId = txTgt.body.connection.id;
+  const seedTx = await api('/query', {
+    method: 'POST',
+    body: JSON.stringify({ connectionId: txSrcId, sql: 'CREATE TABLE tx_probe (id INTEGER PRIMARY KEY, note TEXT)' }),
+  });
+  check('transfer fixture table created', seedTx.status === 200, JSON.stringify(seedTx.body?.error ?? ''));
+  for (let i = 1; i <= 5; i += 1) {
+    await api('/query', { method: 'POST', body: JSON.stringify({ connectionId: txSrcId, sql: `INSERT INTO tx_probe (id, note) VALUES (${i}, 'row-${i}')` }) });
+  }
+
+  const overLimit = await api('/transfer', {
+    method: 'POST',
+    body: JSON.stringify({ sourceConnectionId: txSrcId, targetConnectionId: txTgtId, tables: ['tx_probe'], limit: 100001 }),
+  });
+  check('transfer rejects out-of-range row limit', overLimit.status === 400, `${overLimit.status} ${JSON.stringify(overLimit.body?.code ?? overLimit.body ?? '')}`);
+
+  const streamRes = await fetch(`${bridge}/api/transfer/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ sourceConnectionId: txSrcId, targetConnectionId: txTgtId, tables: ['tx_probe'], mode: 'append', limit: 3 }),
+  });
+  check('transfer stream responds 200 event-stream', streamRes.status === 200 && String(streamRes.headers.get('content-type') ?? '').includes('event-stream'), `${streamRes.status} ${streamRes.headers.get('content-type')}`);
+  const rawEvents = await streamRes.text();
+  const events = rawEvents
+    .split('\n\n')
+    .map((frame) => frame.split('\n').filter((line) => line.startsWith('data: ')).join('').slice(6))
+    .filter(Boolean)
+    .map((data) => { try { return JSON.parse(data); } catch { return null; } })
+    .filter(Boolean);
+  const tableDone = events.find((event) => event.type === 'table-done');
+  const done = events[events.length - 1];
+  check('transfer stream emits table-done with row truncation', tableDone?.limitReached === true && tableDone?.truncatedBy === 'rows', JSON.stringify({ limitReached: tableDone?.limitReached, truncatedBy: tableDone?.truncatedBy }));
+  check('transfer stream done counts truncated tables', done?.type === 'done' && done?.result?.truncatedTables === 1 && done?.result?.totalRows === 3, JSON.stringify({ type: done?.type, truncatedTables: done?.result?.truncatedTables, totalRows: done?.result?.totalRows }));
+  check('transfer stream ends with done terminal event', done?.type === 'done', events.map((event) => event.type).join(','));
+  const txCount = await api('/query', { method: 'POST', body: JSON.stringify({ connectionId: txTgtId, sql: 'SELECT COUNT(*) AS c FROM tx_probe' }) });
+  check('truncated transfer wrote exactly the limited rows', Number(txCount.body?.batch?.sets?.[0]?.rows?.[0]?.[0]) === 3, JSON.stringify(txCount.body?.batch?.sets?.[0]?.rows ?? txCount.body?.error ?? ''));
+
+  await api(`/connections/${txSrcId}`, { method: 'DELETE' });
+  await api(`/connections/${txTgtId}`, { method: 'DELETE' });
+}
+
 // B6 可访问性扫描放在前文 A1 之后（见 641 行附近），避免被仪表盘 AI 生成段的偶发挂起挡住。
 
 // ---------------- 只读连接：UI 收口写入入口 ----------------

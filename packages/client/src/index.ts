@@ -204,6 +204,17 @@ export interface SseIdleOptions {
   /** 静默超时的错误码与文案，按流类型贴合场景。 */
   idleCode?: string;
   idleMessage?: string;
+  /** 事件层静默的独立错误码与文案（阈值与字节层不同，文案里的秒数也必须不同）。 */
+  eventIdleCode?: string;
+  eventIdleMessage?: string;
+  /**
+   * 本流是否有终止事件（如 done）。开启后若流自然结束、出现过解析失败的帧、
+   * 却一个终止事件都没收到，判定为「结束帧被截坏」而非「服务端忘了发」，抛错而非静默成功。
+   * 默认关闭：回合/命令/技能等流行为逐字节不变。
+   */
+  expectTerminal?: boolean;
+  /** 判定一个事件是否为终止事件；配合 expectTerminal 使用。 */
+  isTerminal?: (event: unknown) => boolean;
 }
 
 /**
@@ -226,25 +237,73 @@ export async function readSseStream(
   const idle = { code: opts.idleCode, message: opts.idleMessage };
   let buffer = '';
   let lastActivityAt = Date.now();
+  // T11（docs/38）：坏帧不再只静默丢弃——计数用于「流结束了却没收到终止事件」时的归因。
+  let frames = 0;
+  let parseFailures = 0;
+  let sawTerminal = false;
+  const eventIdleError = () =>
+    deps.makeError(
+      opts.eventIdleMessage ?? opts.idleMessage ?? tr('与服务端的连接连续 {0} 秒没有任何响应，已断开。', [Math.round((opts.eventIdleMs ?? 0) / 1000)]),
+      { code: opts.eventIdleCode ?? opts.idleCode ?? 'SSE_CHANNEL_IDLE' },
+    );
   while (true) {
-    if (opts.eventIdleMs && Date.now() - lastActivityAt > opts.eventIdleMs) {
-      void reader.cancel().catch(() => undefined);
-      throw deps.makeError(
-        opts.idleMessage ?? tr('与服务端的连接连续 {0} 秒没有任何响应，已断开。', [Math.round(opts.eventIdleMs / 1000)]),
-        { code: opts.idleCode ?? 'SSE_CHANNEL_IDLE' },
-      );
+    let waitMs = byteIdleMs;
+    let usedEventBudget = false;
+    if (opts.eventIdleMs) {
+      const remaining = opts.eventIdleMs - (Date.now() - lastActivityAt);
+      if (remaining <= 0) {
+        void reader.cancel().catch(() => undefined);
+        throw eventIdleError();
+      }
+      // 静默判定不能只在循环顶部看一眼：await 期间没有任何东西在检查，
+      // 事件层预算必须折算进这一次等待的超时里，否则半开连接要等字节层
+      // 上限（默认 600s）才暴露，事件层形同虚设（docs/38 T10 验收：45±5s）。
+      if (remaining < waitMs) {
+        waitMs = remaining;
+        usedEventBudget = true;
+      }
     }
-    const chunk = await readWithIdleCeiling(reader, opts.signal, byteIdleMs, idle, deps);
+    let chunk: Uint8Array | undefined;
+    try {
+      chunk = await readWithIdleCeiling(reader, opts.signal, waitMs, idle, deps);
+    } catch (err) {
+      // 超时归因只认字节层看门狗造的那颗错（带 idleCode）：用户中止的 reason 即便
+      // 被调用方改过 name 也原样放行，绝不被事件层文案盖掉。
+      const byteCode = opts.idleCode ?? 'TURN_CHANNEL_IDLE';
+      if (usedEventBudget && (err as { code?: string })?.code === byteCode && Date.now() - lastActivityAt >= (opts.eventIdleMs ?? Infinity)) {
+        throw eventIdleError();
+      }
+      throw err;
+    }
     if (chunk === undefined) break;
     // 任何一帧（哪怕只有心跳）到达都算通道还活着，在解码/解析之前就更新活动时间。
     lastActivityAt = Date.now();
     buffer = drainSseFrames((buffer + decoder.decode(chunk, { stream: true })).replace(/\r\n/g, '\n'), (data) => {
+      frames += 1;
+      let event: unknown;
       try {
-        onEvent(JSON.parse(data));
+        event = JSON.parse(data);
       } catch {
-        /* ignore malformed frame */
+        // 代理截断/中间盒注入会让帧体残缺。解析失败仍不中断流（后面的帧可能是好的），
+        // 但要计数——若终止帧正是被截坏的，收尾处靠它区分「服务端没发 done」和「帧烂了」。
+        parseFailures += 1;
+        return;
+      }
+      try {
+        if (opts.isTerminal?.(event)) sawTerminal = true;
+        onEvent(event);
+      } catch {
+        /* 回调抛错不中断读取，与旧行为一致 */
       }
     });
+  }
+  // 只有「自然结束 + 出现过坏帧 + 没等到终止帧」才报帧损坏：用户中止/静默超时在那之前
+  // 就以 AbortError/超时错误抛出，走不到这里；未开 expectTerminal 的流维持原行为。
+  if (opts.expectTerminal && !sawTerminal && parseFailures > 0) {
+    throw deps.makeError(
+      tr("连接已断开：收到 {0} 帧，其中 {1} 帧无法解析，且未收到结束事件，结果可能不完整。", [frames, parseFailures]),
+      { code: 'SSE_FRAME_UNPARSEABLE' },
+    );
   }
 }
 

@@ -953,5 +953,6 @@
   "手机配对地址与反向代理上游都依赖这个端口，固定后不必每次开机重扫。改完需重启 AiDB Studio 生效；被其他软件占用时本次会临时改用随机端口并在上方提示。": "Phone pairing and any reverse-proxy upstream depend on this port, so fixing it means no re-pairing after each boot. Restart AiDB Studio to apply it; if another app holds the port, this run falls back to a random port and warns you above.",
   "登录加密（DM）": "Login encryption (DM)",
   "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Turns off encrypted login negotiation; use only when the instance requires a non-default encryption configuration",
-  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Turn this off only when the instance requires a non-default communication encryption configuration; turning it off weakens the protection of your password in transit."
+  "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Turn this off only when the instance requires a non-default communication encryption configuration; turning it off weakens the protection of your password in transit.",
+  "正在取消…": "Canceling…"
 }

@@ -107,8 +107,9 @@
         "en": "Row limit"
       },
       "min": 1,
+      "max": 100000,
       "advanced": true,
-      "hint": "用于试跑；不填表示全量"
+      "hint": "用于试跑；不填表示全量；超过上限会被拒绝"
     }
   ],
   "states": [

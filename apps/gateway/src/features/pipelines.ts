@@ -17,7 +17,7 @@ import type { Store } from '../store';
 import { runPipeline } from '../pipeline/runner';
 import { checkPython } from '../pipeline/script';
 import { PipelineAbortedError, PipelineError } from '../pipeline/types';
-import { requestExecution } from '../routes/shared';
+import { requestExecution, sseWrite } from '../routes/shared';
 
 /**
  * 数据流处理的 REST 层。
@@ -247,7 +247,7 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
     let finished = false;
     const controller = new AbortController();
     const heartbeat = setInterval(() => {
-      if (!finished && !closed && !res.writableEnded) res.write(': ping\n\n');
+      if (!finished && !closed && !res.writableEnded) sseWrite(res, ': ping\n\n');
     }, 15000);
     res.on('close', () => {
       if (!res.writableEnded) {
@@ -255,9 +255,11 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
         controller.abort();
       }
     });
+    // sseWrite 护栏（docs/38 T7 同型）：慢客户端积压 >1MB 时 destroy；destroy 触发的 close
+    // 置 closed 并 abort，走既有 shouldAbort 收敛，不新增清理路径。
     const send = (event: PipelineEvent) => {
       if (finished || closed || res.writableEnded) return;
-      res.write(encodeSse(event));
+      sseWrite(res, encodeSse(event));
     };
     try {
       await execute(pipeline, {

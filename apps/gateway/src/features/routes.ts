@@ -21,7 +21,7 @@ import { compareData } from './compareData';
 import { runTableOp, type TableOp } from './tableOps';
 import { runDatabaseOp, type DatabaseOp } from './databaseOps';
 import { replaceData } from './replace';
-import { requestExecution } from '../routes/shared';
+import { requestExecution, sseWrite } from '../routes/shared';
 
 export interface FeatureDeps {
   store: Store;
@@ -60,6 +60,50 @@ function obj(value: unknown, name: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${name} 必须是对象`);
   return value as Record<string, unknown>;
 }
+
+/**
+ * /transfer/stream 的 SSE 写入器（docs/38 T7），从 handler 内联闭包提取为独立函数以便 fake res
+ * 直测；行为与提取前一致：stop 条件短路 → writableEnded 守护 → sseWrite 护栏（慢客户端积压
+ * >1MB 时 destroy，后续帧因 destroyed 短路；destroy 触发的 close 置 closed，走既有
+ * shouldAbort/requestExecution 取消链路，不新增清理路径）。
+ */
+export function createTransferSseWriter(
+  res: Response,
+  stopped: () => boolean,
+): { ping: () => void; send: (event: TransferEvent) => void } {
+  const write = (chunk: string): void => {
+    if (stopped() || res.writableEnded) return;
+    sseWrite(res, chunk);
+  };
+  return {
+    ping: () => write(': ping\n\n'),
+    send: (event) => write(encodeSse(event)),
+  };
+}
+
+/**
+ * /transfer/stream 审计 meta 组装（docs/38 T8），纯函数便于直测。
+ * truncatedTables 读传输结果的每表截断计数；实现并行落地中，字段缺失时按 0 fail-safe。
+ */
+export function transferStreamAuditMeta(input: {
+  sourceId: string;
+  requestedTables: unknown;
+  result?: Pick<TransferResult, 'results' | 'totalRows' | 'truncatedTables'> | undefined;
+  failure?: string | undefined;
+  aborted: boolean;
+}): Record<string, unknown> {
+  const result = input.result;
+  return {
+    sourceId: input.sourceId,
+    tables: result?.results.length ?? (Array.isArray(input.requestedTables) ? input.requestedTables.length : 0),
+    rows: result?.totalRows ?? 0,
+    failed: result?.results.filter((item) => item.status === 'error').length ?? 0,
+    truncatedTables: result?.truncatedTables ?? 0,
+    aborted: input.aborted,
+    error: input.failure,
+  };
+}
+
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.length ? value : undefined;
 }
@@ -279,7 +323,8 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
         approval: 'manual',
         status: result.results.some((item) => item.status === 'error') ? 'error' : 'ok',
         durationMs: Date.now() - started,
-        meta: { sourceId, tables: result.results.length, rows: result.totalRows },
+        // truncatedTables：传输实现并行落地中（docs/38 T5/T8），字段缺失时按 0 fail-safe。
+        meta: { sourceId, tables: result.results.length, rows: result.totalRows, truncatedTables: result.truncatedTables ?? 0 },
       });
         res.json({ result });
       } finally {
@@ -301,13 +346,9 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       res.flushHeaders?.();
       let finished = false;
       let closed = false;
-      const heartbeat = setInterval(() => {
-        if (!finished && !closed && !res.writableEnded) res.write(': ping\n\n');
-      }, 15000);
-      const send = (event: TransferEvent) => {
-        if (finished || closed || res.writableEnded) return;
-        res.write(encodeSse(event));
-      };
+      const writer = createTransferSseWriter(res, () => finished || closed);
+      const heartbeat = setInterval(() => writer.ping(), 15000);
+      const send = (event: TransferEvent) => writer.send(event);
       res.on('close', () => {
         if (!res.writableEnded) closed = true;
       });
@@ -346,14 +387,13 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
           approval: 'manual',
           status: result && !result.results.some((item) => item.status === 'error') ? 'ok' : 'error',
           durationMs: Date.now() - started,
-          meta: {
+          meta: transferStreamAuditMeta({
             sourceId,
-            tables: result?.results.length ?? (Array.isArray(input.tables) ? input.tables.length : 0),
-            rows: result?.totalRows ?? 0,
-            failed: result?.results.filter((item) => item.status === 'error').length ?? 0,
+            requestedTables: input.tables,
+            result,
+            failure,
             aborted: closed,
-            error: failure,
-          },
+          }),
         });
         execution.release();
         if (!res.writableEnded) res.end();

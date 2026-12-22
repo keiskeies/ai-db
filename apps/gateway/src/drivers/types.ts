@@ -26,6 +26,14 @@ export interface Driver {
   runParams(sql: string, params: unknown[], opts?: RunOptions): Promise<QueryResult>;
   /** 一次性执行多语句脚本（备份恢复等大脚本），避免逐条语句的往返开销。 */
   execScript?(sql: string, database?: string, opts?: RunOptions): Promise<void>;
+  /**
+   * 取消点名销毁（T14）：只断开本次执行（executionId）当前正占用的底层连接，
+   * 不触碰同连接池上其它会话的连接。返回销毁的连接数；0 = 驱动未登记该执行
+   * （无在途查询、事务固定连接、或引擎暂不支持，如 PostgreSQL 本期未实现）。
+   * 调用方约定：>0 → 跳过整池销毁；0/未实现/抛错 → 回落整池 destroy + close
+   * （fail-safe：宁可误伤也不留挂死查询，与不实现本方法时的今日行为一致）。
+   */
+  destroyExecutionConnections?(executionId: string): number;
   close(): Promise<void>;
 }
 

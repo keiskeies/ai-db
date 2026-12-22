@@ -2,8 +2,8 @@ import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
 import { engineMeta } from '@aidb/core';
 import type { ColumnInfo, Engine, ForeignKeyInfo, IndexInfo, QueryResult, TableInfo } from '@aidb/core';
-import type { Driver, DriverTestResult, RunOptions } from './types';
-import { DbError, estimateValueBytes, MAX_RESULT_BYTES } from './types';
+import type { Driver, DriverTestResult, RowBatch, RowStreamDriver, RunOptions } from './types';
+import { DbError, estimateRowBytes, estimateValueBytes, MAX_RESULT_BYTES } from './types';
 import { wrapSelectLimit } from './sqlCap';
 import { nodeTlsOptions } from './ssl';
 import { createGaussStreamFactory } from './gauss-sasl';
@@ -29,6 +29,16 @@ const PgQuery = (pg as unknown as { Query: new (config: { text: string; values?:
 /** 查询默认超时；内省/test 等 pool.query 路径靠池级 statement_timeout 在服务端兜底。 */
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
 const METADATA_TIMEOUT_MS = 30000;
+/**
+ * 全保真流式读取（备份/迁移）的批预算：与 mysql.ts 的同名常量同源对齐——
+ * 按字节切批为主（大字段宽表 4MB 就该交给消费方），行数是窄表的辅助上限。
+ */
+const ROW_BATCH_BYTES = 4 * 1024 * 1024;
+const ROW_BATCH_ROWS = 2000;
+/** 待 yield 队列里最多暂存几个「已满批」；满则暂停 socket，消费方取走一批才放行。 */
+const ROW_QUEUE_BATCHES = 2;
+/** 池签出连接上限（排队与建连共用）；pg-pool 超时裸抛 Error，驱动侧包装成 POOL_TIMEOUT。 */
+const POOL_CONNECTION_TIMEOUT_MS = 10000;
 /** 备份恢复整段脚本的服务端上限（与网关 execScript 的 600s 约定对齐）。 */
 const SCRIPT_TIMEOUT_MS = 600000;
 
@@ -89,7 +99,7 @@ function indexKeyColumns(indkey: unknown): number[] {
     .filter((value) => Number.isFinite(value) && value > 0);
 }
 
-export class PostgresDriver implements Driver {
+export class PostgresDriver implements RowStreamDriver {
   engine: Engine;
   private pools = new Map<string, Pool>();
   /** 跨请求事务：会话 id → 被固定的池内 client。 */
@@ -134,7 +144,7 @@ export class PostgresDriver implements Driver {
             }
           : { ssl: nodeTlsOptions(this.opts) }),
         max: 3,
-        connectionTimeoutMillis: 10000,
+        connectionTimeoutMillis: POOL_CONNECTION_TIMEOUT_MS,
         // 会话级服务端兜底：内省/test 等直接 pool.query 的路径拿不到 client 句柄，
         // 无法逐句 SET/RESET，靠启动参数让服务端 30s 自动取消（57014）。
         // 用户查询在 runOnClient 里按 opts 覆盖，结束后 RESET 回落到这个默认值。
@@ -358,9 +368,29 @@ export class PostgresDriver implements Driver {
 
   async runParams(sql: string, params: unknown[], opts: RunOptions = {}): Promise<QueryResult> {
     const started = Date.now();
-    // pg-pool 的 connectionTimeoutMillis 已覆盖排队等待；这里签出独占 client 才能 SET/RESET。
-    const client = await this.pool(opts.database).connect();
+    // 这里签出独占 client 才能 SET/RESET；排队/建连超时在 acquireClient 里包装成 POOL_TIMEOUT。
+    const client = await this.acquireClient(opts.database);
     return this.runOnClient(client, sql, params, opts, started, false);
+  }
+
+  /**
+   * 签出池内 client。pg-pool 对排队超时与建连超时都裸抛 Error，包装成 POOL_TIMEOUT，
+   * 与 mysql.ts 的池排队超时同码同语义——长传输占满池子时用户能看到可操作的下一步。
+   */
+  private async acquireClient(database?: string): Promise<PoolClient> {
+    try {
+      return await this.pool(database).connect();
+    } catch (err: any) {
+      const msg = String(err?.message ?? '');
+      if (/timeout exceeded when trying to connect|Connection terminated due to connection timeout/i.test(msg)) {
+        throw new DbError(`PostgreSQL 连接池获取连接超时（${POOL_CONNECTION_TIMEOUT_MS}ms）`, {
+          code: 'POOL_TIMEOUT',
+          status: 504,
+          hint: `同连接并发任务过多或建连缓慢，等待 ${Math.round(POOL_CONNECTION_TIMEOUT_MS / 1000)} 秒未获得连接；数据传输进行中请错峰执行其它查询。`,
+        });
+      }
+      throw err;
+    }
   }
 
   /**
@@ -517,6 +547,183 @@ export class PostgresDriver implements Driver {
     });
   }
 
+  /**
+   * 全保真逐批读取（备份/迁移）：与 mysql.ts iterateRows 同语义——不截断、不整表进堆，
+   * 消费方拉一批才继续。与 run/streamCollect 路径的差异：
+   * - SET statement_timeout = 0：池默认 30s 的服务端总时长上限会掐断合法的大表全量读，
+   *   改用「逐行空闲」看门狗——服务端停止吐行才判超时，销毁连接终止查询。
+   * - 事件→生成器桥接：满批进有界队列，队列积压达到上限就暂停 socket，消费方取走一批
+   *   才放行；峰值内存 ≈ (ROW_QUEUE_BATCHES + 1) 个批。
+   * - 每条路径恰好 release 一次（pg-pool 双 release 会 throw）：正常读完 RESET 后回池；
+   *   其余（取消/超时/maxRows 截断/出错/消费方提前退出）销毁，服务端查询随连接终止。
+   * iterateRows 不参与跨请求事务（不碰 txClients），释放无需考虑事务态。
+   * 空表也 yield 一个带 columns 的空批，调用方据此拿列信息；达到 maxRows 即隐式截断
+   * （RowBatch 不表达截断，调用方按累计行数自行判断）。
+   */
+  async *iterateRows(sql: string, params: unknown[] = [], opts: RunOptions = {}): AsyncGenerator<RowBatch> {
+    if (opts.signal?.aborted) throw new DbError('工具执行已取消', { code: 'ABORTED' });
+    const client = await this.acquireClient(opts.database);
+    if (opts.signal?.aborted) {
+      client.release(true);
+      throw new DbError('工具执行已取消', { code: 'ABORTED' });
+    }
+    let released = false;
+    const destroy = () => {
+      if (released) return;
+      released = true;
+      client.release(true);
+    };
+    try {
+      // 关掉服务端总时长上限必须成功——否则首版行为仍被池默认 30s 掐断；失败即销毁返回。
+      await client.query('SET statement_timeout = 0');
+    } catch (err: any) {
+      destroy();
+      throw err instanceof DbError ? err : new DbError(err?.message ?? 'PostgreSQL 执行失败', { code: err?.code ?? 'PG_ERROR' });
+    }
+    const idleMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_QUERY_TIMEOUT_MS;
+    const maxRows = opts.maxRows && opts.maxRows > 0 ? opts.maxRows : Number.POSITIVE_INFINITY;
+
+    type QueueItem = { batch?: RowBatch; err?: DbError; done?: boolean };
+    const pending: QueueItem[] = [];
+    let wake: ((item: QueueItem) => void) | null = null;
+    // 单消费者：有等待者时批直接投递（天然背压，不占队列），没有才排队。
+    const pushItem = (item: QueueItem) => {
+      if (!wake) {
+        pending.push(item);
+        return;
+      }
+      const w = wake;
+      wake = null;
+      w(item);
+    };
+    const nextItem = (): Promise<QueueItem> =>
+      pending.length ? Promise.resolve(pending.shift() as QueueItem) : new Promise<QueueItem>((r) => { wake = r; });
+
+    const columns: Array<{ name: string; type: string }> = [];
+    const pushFields = (fields: PgField[]) => {
+      for (const f of fields) columns.push({ name: f.name, type: OIDS[f.dataTypeID] ?? String(f.dataTypeID) });
+    };
+    let batch: unknown[][] = [];
+    let batchBytes = 0;
+    let rowCount = 0;
+    let settled = false; // 终态（done 或 err）已入队，生产侧关闭
+    let drained = false; // 服务端正常发完，finally 才可安全回池
+    let paused = false;
+    const socket = (client.connection as unknown as { stream?: { pause?: () => void; resume?: () => void } } | undefined)?.stream;
+    const pauseSocket = () => {
+      if (paused) return;
+      paused = true;
+      socket?.pause?.();
+    };
+    const flushBatch = () => {
+      if (!batch.length) return;
+      pushItem({ batch: { columns, rows: batch } });
+      batch = [];
+      batchBytes = 0;
+      if (pending.length >= ROW_QUEUE_BATCHES) pauseSocket();
+    };
+    const finishDone = () => {
+      if (settled) return;
+      settled = true;
+      flushBatch();
+      pushItem({ done: true });
+    };
+    const fail = (err: DbError) => {
+      if (settled) return;
+      settled = true;
+      // 超时/取消立刻销毁：服务端查询随连接终止；未交付的批一并丢弃——连接已不可信。
+      destroy();
+      pending.length = 0;
+      pushItem({ err });
+    };
+
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        fail(new DbError(`PostgreSQL 流式读取超时（${idleMs}ms 无数据返回）`, { code: 'PG_TIMEOUT', status: 504 }));
+      }, idleMs);
+    };
+    const onAbort = () => fail(new DbError('工具执行已取消', { code: 'ABORTED' }));
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    armIdle();
+
+    const query = new PgQuery({ text: sql, values: params });
+    query.on('row', (row, result) => {
+      if (settled) return;
+      armIdle();
+      if (!columns.length && result?.fields?.length) pushFields(result.fields);
+      const arrayRow = columns.map((c) => row[c.name]);
+      batch.push(arrayRow);
+      batchBytes += estimateRowBytes(arrayRow);
+      rowCount += 1;
+      if (batch.length >= ROW_BATCH_ROWS || batchBytes >= ROW_BATCH_BYTES) flushBatch();
+      if (rowCount >= maxRows) {
+        // 隐式截断即停：暂停 socket 防剩余行白读，残批照常交付；连接最终随 finally 销毁。
+        pauseSocket();
+        finishDone();
+      }
+    });
+    query.on('error', (err: any) => {
+      // 57014 = 服务端取消（管理员 pg_cancel_backend、idle_in_transaction_session_timeout 等），
+      // 沿用 runOnClient 的超时语义而不是普通执行错误。
+      if (err?.code === '57014') {
+        fail(new DbError('PostgreSQL 查询超时（服务端取消）', { code: 'PG_TIMEOUT', status: 504 }));
+        return;
+      }
+      fail(new DbError(err?.message ?? 'PostgreSQL 流式读取失败', { code: err?.code ?? 'PG_ERROR' }));
+    });
+    query.on('end', (result) => {
+      if (settled) return;
+      drained = true;
+      if (!columns.length && result?.fields?.length) pushFields(result.fields);
+      finishDone();
+    });
+
+    let yielded = false;
+    try {
+      try {
+        (client.query as (q: PgStreamQuery) => unknown)(query);
+      } catch (err: any) {
+        throw new DbError(err?.message ?? 'PostgreSQL 执行失败', { code: err?.code ?? 'PG_ERROR' });
+      }
+      for (;;) {
+        const item = await nextItem();
+        if (item.err) throw item.err;
+        if (item.done) break;
+        yielded = true;
+        yield item.batch as RowBatch;
+        // 终态（maxRows 截断等）的暂停不复通：后面没有行需要再消费。
+        if (paused && !settled) {
+          paused = false;
+          socket?.resume?.();
+        }
+      }
+      if (opts.signal?.aborted) throw new DbError('工具执行已取消', { code: 'ABORTED' });
+      if (!yielded) yield { columns, rows: [] };
+    } catch (err: any) {
+      throw err instanceof DbError ? err : new DbError(err?.message ?? 'PostgreSQL 流式读取失败', { code: err?.code ?? 'PG_ERROR' });
+    } finally {
+      // 先关闭生产侧：消费方提前 return 时 socket 上可能还压着几行报文，
+      // 不让它们继续进队（连接马上销毁，批已无人认领）。
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (drained && !released) {
+        try {
+          await client.query('RESET statement_timeout');
+          released = true;
+          client.release();
+        } catch {
+          // RESET 失败说明 client 状态不可信，销毁不回池，避免把 statement_timeout=0
+          // 泄漏给下一个使用者（与 runOnClient 同理）。
+          destroy();
+        }
+      } else {
+        destroy();
+      }
+    }
+  }
   /** 开启跨请求事务：从连接池签出一条 client 固定住，后续语句都走它。 */
   async beginTransaction(sessionId: string, database?: string): Promise<void> {
     if (this.txClients.has(sessionId)) throw new DbError('该会话已有进行中的事务', { code: 'TX_ACTIVE' });

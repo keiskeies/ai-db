@@ -23,6 +23,9 @@ const thickMode = { attempted: false, ready: false };
 /** 内省/连接测试的 callTimeout：catalog 查询也可能被锁/慢 IO 挂住，不能无限等。 */
 const METADATA_TIMEOUT_MS = 30000;
 
+/** 执行语句缺省 callTimeout（docs/38 T2）：与 mysql/postgres/duckdb 同名同值；省略 timeoutMs 不再等于不限时。 */
+const DEFAULT_QUERY_TIMEOUT_MS = 30000;
+
 /** thin 模式最低支持 12.1；给了 Instant Client 目录就切到 thick 模式，11g 也能连。 */
 function ensureThickMode(): void {
   if (thickMode.attempted) return;
@@ -60,6 +63,20 @@ export function oracleBindingHint(err: any): string | undefined {
     return 'node-oracledb 26 未提供 macOS Intel（darwin-x64）的预编译绑定，Intel Mac 上无法使用 Oracle 驱动：请改用 Apple Silicon 安装包，或从 node-oracledb 源码自行编译该绑定后替换';
   }
   return `当前安装包缺少 ${platform} 的 node-oracledb 原生绑定：请确认安装包完整后重试，或从源码编译该绑定`;
+}
+
+/**
+ * callTimeout 到期错误归一（docs/38 T2 验收）：thin 模式到期抛 NJS-123（消息「call timeout of %d ms
+ * exceeded」并经 OOB break 取消服务端语句），消息匹配同时覆盖 thick 模式的同类文案。
+ * 映射为 ORACLE_TIMEOUT + 504，与 CLICKHOUSE/DUCKDB/DM 的 *_TIMEOUT 约定一致；非超时返回
+ * null，原有 code 透出语义不变。
+ */
+function oracleCallTimeout(err: any): { code: string; status: number } | null {
+  const msg = String(err?.message ?? '');
+  if (String(err?.code ?? '') === 'NJS-123' || /call timeout of \d+ ms exceeded/i.test(msg)) {
+    return { code: 'ORACLE_TIMEOUT', status: 504 };
+  }
+  return null;
 }
 
 export class OracleDriver implements Driver {
@@ -291,7 +308,9 @@ export class OracleDriver implements Driver {
     const pool = await this.pool(opts.database);
     const connection = await pool.getConnection();
     try {
-      if (opts.timeoutMs && opts.timeoutMs > 0) connection.callTimeout = opts.timeoutMs;
+      // 省略或非正的 timeoutMs 回落到缺省值：0 只允许出现在显式声明不限时的路径，
+      // 池内语句漏传超时不再等于无限等待（docs/38 T2）。
+      connection.callTimeout = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_QUERY_TIMEOUT_MS;
       const result = await connection.execute(sql, params as any[], {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
         autoCommit: true,
@@ -299,11 +318,14 @@ export class OracleDriver implements Driver {
       });
       return this.toResult(result, started, sql, opts.maxRows);
     } catch (err: any) {
+      const timeout = oracleCallTimeout(err);
       throw new DbError(err.message ?? 'Oracle 执行失败', {
-        code: err.code ?? 'ORACLE_ERROR',
+        code: timeout?.code ?? err.code ?? 'ORACLE_ERROR',
+        status: timeout?.status,
         hint: oracleBindingHint(err),
       });
     } finally {
+      // 0 只是池内连接归还前的「语句间中性态」，不作任何语句的执行超时——每条语句执行前都会重新赋值。
       connection.callTimeout = 0;
       await connection.close().catch(() => undefined);
     }
@@ -340,7 +362,8 @@ export class OracleDriver implements Driver {
     if (!connection) throw new DbError('事务会话不存在或已结束', { code: 'TX_NOT_FOUND', status: 404 });
     const started = Date.now();
     try {
-      if (opts.timeoutMs && opts.timeoutMs > 0) connection.callTimeout = opts.timeoutMs;
+      // 同 runParams：事务内语句同样受缺省 callTimeout 保护（docs/38 T2）。
+      connection.callTimeout = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_QUERY_TIMEOUT_MS;
       const result = await connection.execute(sql, params as any[], {
         outFormat: oracledb.OUT_FORMAT_OBJECT,
         autoCommit: false,
@@ -348,12 +371,15 @@ export class OracleDriver implements Driver {
       });
       return this.toResult(result, started, sql, opts.maxRows);
     } catch (err: any) {
+      const timeout = oracleCallTimeout(err);
       throw new DbError(err.message ?? 'Oracle 事务执行失败', {
-        code: err.code ?? 'ORACLE_ERROR',
+        code: timeout?.code ?? err.code ?? 'ORACLE_ERROR',
+        status: timeout?.status,
         hint: oracleBindingHint(err),
       });
     } finally {
       // 失败路径也要清零，否则上一条语句的 callTimeout 会残留给事务内后续语句。
+      // 清零是复位为中性态，不是把后续语句放开为不限时（下一条执行前会再赋值）。
       connection.callTimeout = 0;
     }
   }

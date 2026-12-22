@@ -333,6 +333,8 @@ export function TransferTool() {
   const [targetDb, setTargetDb] = useState('');
   const [tables, setTables] = useState<Array<{ name: string; columns?: number; rows?: number }>>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  // T12：取消点击到流 settle 之间显示「正在取消…」，覆盖服务端等当前批 settle 的窗口，杜绝连点。
+  const [cancelling, setCancelling] = useState(false);
   const [mode, setMode] = useState<'append' | 'replace'>('append');
   const [run, dispatch] = useReducer(reducer, null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -349,7 +351,7 @@ export function TransferTool() {
           .filter((table) => table.type === 'table')
           .map((table) => ({ name: table.name, columns: table.columns?.length ?? 0, rows: table.rowEstimate }));
         setTables(list);
-        setSelected(new Set(list.slice(0, 3).map((table) => table.name)));
+        // T12：不再自动勾选前 3 张表——replace 模式下误勾选有破坏性，选表必须是显式动作（表头有「全选」）。
       })
       .catch(() => setTables([]));
   }, [sourceId, sourceDb]);
@@ -376,6 +378,7 @@ export function TransferTool() {
 
   const startTransfer = async () => {
     if (!sourceId || !targetId || !selected.size || targetReadonly) return;
+    setCancelling(false);
     if (sourceId === targetId && sourceDb === targetDb && mode === 'replace') {
       if (!(await askConfirm({ message: tr("源与目标是同一库，替换模式会清空目标表后再从自身复制。继续？"), danger: true }))) return;
     }
@@ -435,6 +438,7 @@ export function TransferTool() {
       }
     } finally {
       controllerRef.current = null;
+      setCancelling(false);
       await loadSchema(targetId, true, targetDb || undefined);
     }
   };
@@ -550,8 +554,16 @@ export function TransferTool() {
               </button>
             ) : null}
             {running ? (
-              <button className="btn ghost small" data-testid="transfer-cancel" onClick={() => controllerRef.current?.abort()}>
-                <Square size={10} /> {tr(" 取消 ")}</button>
+              <button
+                className="btn ghost small"
+                data-testid="transfer-cancel"
+                disabled={cancelling}
+                onClick={() => {
+                  setCancelling(true);
+                  controllerRef.current?.abort();
+                }}
+              >
+                <Square size={10} /> {cancelling ? tr("正在取消…") : tr(" 取消 ")}</button>
             ) : null}
             <button
               className="btn primary small"

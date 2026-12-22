@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { ArrowLeftRight, Loader2, RefreshCw } from 'lucide-react';
-import { api } from '../../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeftRight, Loader2, RefreshCw, Square } from 'lucide-react';
+import { api, streamTransfer } from '../../lib/api';
 import { useApp } from '../../store';
 import { DatabaseSelect } from '../DatabaseSelect';
 import { askConfirm } from '../AskDialog';
@@ -18,6 +18,10 @@ export function DataCompareTool() {
   const [result, setResult] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const controllerRef = useRef<AbortController | null>(null);
+
+  // 组件卸载时中止在途的替换同步：否则网关继续写目标库而界面已消失。
+  useEffect(() => () => controllerRef.current?.abort(), []);
 
   const compare = async () => {
     setLoading(true);
@@ -34,18 +38,45 @@ export function DataCompareTool() {
     }
   };
 
+  // T9（docs/38）：走 SSE 流式传输而非裸 POST——30s 默认超时曾把大表同步腰斩成
+  // 「同步失败」而网关还在后台写；流式带来取消能力与真实终止态归因。
   const sync = async () => {
     if (!selected.size) return;
     if (!(await askConfirm({ title: tr("替换目标数据"), message: tr("将用源数据替换目标中 {0} 张表。", [selected.size]), detail: tr("目标表会先清空再写入，原数据不可恢复。"), danger: true, confirmLabel: tr("替换") }))) return;
     setLoading(true);
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    let done = false;
+    let totalRows = 0;
+    let failedTables = 0;
     try {
-      const { result: transferred } = await api.transfer({ sourceId, sourceDatabase: sourceDb || undefined, targetId, targetDatabase: targetDb || undefined, tables: [...selected], mode: 'replace', createMissing: true });
-      notify('success', tr("数据同步完成"), tr("{0} 行", [transferred.totalRows]));
-      await compare();
+      await streamTransfer(
+        { sourceId, sourceDatabase: sourceDb || undefined, targetId, targetDatabase: targetDb || undefined, tables: [...selected], mode: 'replace', createMissing: true },
+        (event) => {
+          if (event.type === 'table-error') failedTables += 1;
+          if (event.type === 'done') {
+            done = true;
+            totalRows = event.result.totalRows;
+            failedTables = event.result.results.filter((item) => item.status === 'error').length;
+          }
+        },
+        controller.signal,
+      );
+      if (done && failedTables) notify('warning', tr("部分失败"), tr("{0} 张表失败 · {1} 行已写入", [failedTables, totalRows]));
+      else if (done) notify('success', tr("数据同步完成"), tr("{0} 行", [totalRows]));
+      else if (controller.signal.aborted) notify('warning', tr("已取消数据传输"), tr("已写入的数据保留，未执行的表不再开始"));
+      // 流自然结束但没收到 done 且没坏帧（如网关被硬杀）：结果不可信，明确报中断。
+      else notify('error', tr("同步失败"), tr("连接已中断，传输结果可能不完整"));
     } catch (err: any) {
-      notify('error', tr("同步失败"), err?.message);
+      if (controller.signal.aborted && !done) notify('warning', tr("已取消数据传输"), tr("已写入的数据保留，未执行的表不再开始"));
+      else if (!done) notify('error', tr("同步失败"), err?.message);
+      // done 之后才断开的异常不影响已完成的事实，下面照常刷新对比。
+      else notify('success', tr("数据同步完成"), tr("{0} 行", [totalRows]));
     } finally {
-      setLoading(false);
+      controllerRef.current = null;
+      // done 后刷新对比看真实差异；compare 自己管 loading，别提前置 false 打架。
+      if (done) await compare();
+      else setLoading(false);
     }
   };
 
@@ -112,6 +143,12 @@ export function DataCompareTool() {
               </div>
             </div>
             <div className="row" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
+              {/* controllerRef 只在 sync 期间非空；对比中 loading 但无可取消的流，不显示。 */}
+              {loading && controllerRef.current ? (
+                <button className="btn ghost" data-testid="compare-sync-cancel" onClick={() => controllerRef.current?.abort()}>
+                  <Square size={10} /> {tr(" 取消 ")}
+                </button>
+              ) : null}
               <button className="btn primary" onClick={() => void sync()} disabled={!selected.size || loading}>
                 <ArrowLeftRight size={12} /> {tr(" 替换同步所选（")}{selected.size}）
               </button>

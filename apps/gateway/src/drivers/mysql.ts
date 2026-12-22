@@ -80,11 +80,88 @@ function isResultSetHeader(row: unknown): row is ResultSetHeader {
   return typeof row === 'object' && row !== null && !Array.isArray(row) && 'affectedRows' in row && 'insertId' in row;
 }
 
+/**
+ * 执行 → 在途连接的登记表（T14 取消点名销毁）。
+ * 取舍：用「acquire 登记 / release 反登记」的强引用而不是 WeakRef——
+ * mysql2 池连接在归还前必然一直被查询方持有，WeakRef 并不会少钉住任何
+ * 活连接，反而让「取消时刻已登记但尚未归还」的连接因 GC 竞态漏杀（漏杀 =
+ * 挂死查询残留，比多杀严重）。泄漏防线是配对反登记：register 返回的 release
+ * 挂在语句/流生成的 finally 里，任何 settle 路径（含超时销毁、提前退出）都会
+ * 执行；即便漏挂，条目也只钉住「本应已归还」的单条连接，不会波及整池。
+ * 销毁连接时会同步清掉它的全部登记条目（destroyed 计数即点名命中数）。
+ */
+export class ExecutionConnectionRegistry {
+  private byExecution = new Map<string, Set<PoolConnection>>();
+  private byConnection = new WeakMap<PoolConnection, Set<string>>();
+
+  /** 登记连接并返回幂等的反登记函数（重复调用安全）。 */
+  register(executionId: string, connection: PoolConnection): () => void {
+    let conns = this.byExecution.get(executionId);
+    if (!conns) {
+      conns = new Set();
+      this.byExecution.set(executionId, conns);
+    }
+    conns.add(connection);
+    let executions = this.byConnection.get(connection);
+    if (!executions) {
+      executions = new Set();
+      this.byConnection.set(connection, executions);
+    }
+    executions.add(executionId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.unregister(executionId, connection);
+    };
+  }
+
+  private unregister(executionId: string, connection: PoolConnection): void {
+    const conns = this.byExecution.get(executionId);
+    if (conns) {
+      conns.delete(connection);
+      if (!conns.size) this.byExecution.delete(executionId);
+    }
+    const executions = this.byConnection.get(connection);
+    if (executions) {
+      executions.delete(executionId);
+      if (!executions.size) this.byConnection.delete(connection);
+    }
+  }
+
+  /** 点名销毁该执行当前占用的连接；返回销毁数，0 = 未登记（调用方据此回落整池）。 */
+  destroy(executionId: string): number {
+    const conns = this.byExecution.get(executionId);
+    if (!conns || !conns.size) return 0;
+    let destroyed = 0;
+    for (const connection of [...conns]) {
+      const executions = this.byConnection.get(connection);
+      // 事务固定连接绝不因点名而销毁（会中止用户整个事务）；正常路径下
+      // 它们根本不登记，这里的防御是给未来的调用点兜底。
+      if (!executions || !executions.has(executionId)) continue;
+      this.byExecution.delete(executionId);
+      if (executions.size) {
+        for (const other of executions) this.unregister(other, connection);
+        this.byConnection.delete(connection);
+      }
+      try {
+        connection.destroy();
+        destroyed += 1;
+      } catch {
+        /* 单条销毁失败不阻断其余；close() + 超时看门狗兜底 */
+      }
+    }
+    return destroyed;
+  }
+}
+
 export class MysqlDriver implements RowStreamDriver {
   engine: Engine;
   private pools = new Map<string, Pool>();
   /** 跨请求事务：会话 id → 被固定的连接。 */
   private txConnections = new Map<string, PoolConnection>();
+  /** 取消点名销毁登记表：只登记普通池路径（事务固定连接不参与，见 registry 注释）。 */
+  private execConnections = new ExecutionConnectionRegistry();
 
   constructor(private opts: MysqlOptions, engine: Engine = 'mysql') {
     this.engine = engine;
@@ -243,7 +320,15 @@ export class MysqlDriver implements RowStreamDriver {
         pending,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new DbError(`MySQL 连接池排队超时（${this.acquireTimeoutMs}ms）`, { code: 'POOL_TIMEOUT', status: 504 })),
+            () =>
+              reject(
+                new DbError(`MySQL 连接池排队超时（${this.acquireTimeoutMs}ms）`, {
+                  code: 'POOL_TIMEOUT',
+                  status: 504,
+                  // 排队超时的用户可见原因多半是传输占满了连接池，给出可操作的下一步。
+                  hint: `同连接并发任务过多，等待 ${Math.round(this.acquireTimeoutMs / 1000)} 秒未获得连接；数据传输进行中请错峰执行其它查询。`,
+                }),
+              ),
             this.acquireTimeoutMs,
           );
         }),
@@ -475,14 +560,23 @@ export class MysqlDriver implements RowStreamDriver {
     } catch (err: any) {
       throw err instanceof DbError ? err : new DbError(err?.message ?? 'MySQL 连接失败', { code: err?.code ?? 'MYSQL_ERROR' });
     }
+    // 取消点名销毁登记：登记发生在 acquire 成功之后，排队超时「迟到连接 release 归还」
+    // 路径根本不经过登记，两条逻辑无交集。
+    const unregister = opts.executionId ? this.execConnections.register(opts.executionId, connection) : undefined;
     try {
       return await this.streamCollect(connection, sql, params, opts, started, false);
     } catch (err: any) {
       throw err instanceof DbError ? err : new DbError(err?.message ?? 'MySQL 执行失败', { code: err?.code ?? 'MYSQL_ERROR' });
     } finally {
+      unregister?.();
       // 被截断销毁的连接 _pool 已置空，release 是空操作；正常连接归还池子。
       connection.release();
     }
+  }
+
+  /** 取消点名销毁（T14）：只断开该执行在途登记的连接；0 = 未登记，调用方回落整池。 */
+  destroyExecutionConnections(executionId: string): number {
+    return this.execConnections.destroy(executionId);
   }
 
   /**
@@ -504,6 +598,10 @@ export class MysqlDriver implements RowStreamDriver {
       columns = fields.map((f) => ({ name: f.name, type: MYSQL_TYPES[f.type ?? -1] ?? String(f.type ?? '') }));
     });
     const maxRows = opts.maxRows && opts.maxRows > 0 ? opts.maxRows : Number.POSITIVE_INFINITY;
+    // 取消点名销毁：长读连接同样登记，取消时能直接掐断源端 SELECT。反登记挂在
+    // 下方 finally——提前退出（break/return/throw）会关闭生成器并执行 finally；
+    // 消费方从不关闭生成器时连接本来也被闭包钉住，登记不比现状更糟。
+    const unregister = opts.executionId ? this.execConnections.register(opts.executionId, connection) : undefined;
     // 全保真读取不能用总时长看门狗（大表备份合法地跑很久）：用「逐行空闲」计时，
     // 服务端停止吐行才判超时，销毁连接终止查询。
     const idleMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_QUERY_TIMEOUT_MS;
@@ -551,6 +649,7 @@ export class MysqlDriver implements RowStreamDriver {
     } catch (err: any) {
       throw err instanceof DbError ? err : new DbError(err?.message ?? 'MySQL 流式读取失败', { code: err?.code ?? 'MYSQL_ERROR' });
     } finally {
+      unregister?.();
       if (idleTimer) clearTimeout(idleTimer);
       opts.signal?.removeEventListener('abort', onAbort);
       stream.destroy();

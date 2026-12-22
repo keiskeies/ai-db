@@ -16,12 +16,82 @@ export function insertBatchSize(engine: Engine, columnCount: number): number {
   return 200;
 }
 
+/**
+ * 传输链路专用超时（docs/38 超时数值设计）。传输是全站唯一的长批量任务路径，交互查询的
+ * 15~30s 驱动缺省不适用。数值依据——批超时 120s：200 行含 TEXT/BLOB 的 INSERT 在带索引/
+ * 触发器的目标端典型 <30s，取 4 倍余量，与导出任务同量级；语句超时 300s：大表 DELETE 与
+ * 含索引建表合法地慢；读取超时 600s：仅用于拿不到逐行空闲语义的非流式退化路径，与脚本
+ * 执行超时同量级。三者只经 QueryOptions.timeoutMs 交给各驱动既有看门狗消费，不引入新机制。
+ */
+export const TRANSFER_BATCH_TIMEOUT_MS = 120_000;
+export const TRANSFER_STATEMENT_TIMEOUT_MS = 300_000;
+export const TRANSFER_READ_TIMEOUT_MS = 600_000;
+
+/**
+ * 单表搬运行数硬上限。依据：非流式整读受 64MB 字节预算约束（drivers/types.ts MAX_RESULT_BYTES），
+ * 100000 行对应平均每行 ≥640B 的保留预算——大字段表会先触发字节闸（docs/38 T5 使其显性失败），
+ * 窄表以行数闸封顶内存。HTTP 契约与 Agent 工具共用此值（capabilities/transfer.json 的 limit.max）。
+ */
+export const TRANSFER_MAX_LIMIT = 100_000;
+
+// docs/38 T15：连接/池/网络族错误码，连续命中视为「连接疑似不可用」。成员均为仓库内实际
+// 存在的码：POOL_TIMEOUT=mysql.ts 池等待；*_TIMEOUT=各驱动看门狗（sqlite.ts:267、dm.ts:121 等）；
+// *_NETWORK=HTTP 系驱动网络失败；Node syscall 码判定先例见 connectionProvisioner.ts:158。
+// PROTOCOL_CONNECTION_LOST 是 mysql2 原生码，经 mysql.ts:271 的 err.code 透传成立。
+// 故意不含 ABORTED——取消是用户意图，不是链路故障。
+const CONNECTION_ERROR_CODES = new Set([
+  'POOL_TIMEOUT',
+  'MYSQL_TIMEOUT',
+  'PG_TIMEOUT',
+  'DM_TIMEOUT',
+  'CLICKHOUSE_TIMEOUT',
+  'SQLITE_TIMEOUT',
+  'GAUSS_CONNECT_TIMEOUT',
+  'GAUSS_SSL_TIMEOUT',
+  'GAUSS_STREAM_CLOSED',
+  'GAUSS_SSL_REFUSED',
+  'ARANGO_NETWORK',
+  'CLICKHOUSE_NETWORK',
+  'INFLUXDB_NETWORK',
+  'MILVUS_NETWORK',
+  'QDRANT_NETWORK',
+  'WEAVIATE_NETWORK',
+  'PROTOCOL_CONNECTION_LOST',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
+
+// MSSQL_ERROR 是 mssql 失败的兜底码，覆盖面过宽，只有消息含超时文案时才计入熔断。
+function isConnectionFamilyError(err: any): boolean {
+  const code = typeof err?.code === 'string' ? err.code : '';
+  if (!code || code === 'ABORTED') return false;
+  if (CONNECTION_ERROR_CODES.has(code)) return true;
+  return code === 'MSSQL_ERROR' && /timeout|timed out|超时/i.test(String(err?.message ?? ''));
+}
+
+// 熔断阈值：连续命中张数。单表内部已有完整超时保护，3 连击基本排除偶发（docs/38 T15）。
+const CIRCUIT_BREAK_STREAK = 3;
+
+// 空串归一保留空串的目标列类型族。clob：Oracle/达梦大文本不在 char|text 覆盖内；
+// numeric：空串转 NULL，防止驱动把空串推成字符串写进数值列（docs/38 T1 顺带项）。
+const EMPTY_STRING_TEXT_TYPES = /char|text|json|uuid|blob|clob|numeric/;
+
+/** 截断来源：rows=行数上限（部分成功，UI 提示）；bytes=字节预算（数据不完整，置 error，docs/38 T5）。 */
+export type TransferTruncatedBy = 'rows' | 'bytes';
+
 export interface TransferTableResult {
   table: string;
   status: 'ok' | 'error' | 'skipped';
   rows: number;
   created: boolean;
   truncated: boolean;
+  /** 截断来源；rows 截断仍为 ok（由 limitReached 提示），bytes 截断必须置 error（防静默丢数据，docs/38 T5）。 */
+  truncatedBy?: TransferTruncatedBy | null;
   error?: string;
   code?: string;
 }
@@ -30,6 +100,8 @@ export interface TransferResult {
   results: TransferTableResult[];
   totalRows: number;
   createdTables: number;
+  /** 发生截断（行数或字节闸）的表数；审计与 UI 汇总用（docs/38 T8）。 */
+  truncatedTables: number;
 }
 
 export type TransferPhase = 'create' | 'read' | 'truncate' | 'write';
@@ -48,9 +120,12 @@ export type TransferEvent =
       skippedColumns?: number;
       batches?: number;
       limitReached?: boolean;
+      truncatedBy?: TransferTruncatedBy | null;
       ddl?: string;
     }
   | { type: 'progress'; table: string; rows: number; totalRows: number }
+  /** 取消请求到达但当前批/当前事务尚未 settle 时发出（docs/38 T13），UI 据此显示「正在取消…」。 */
+  | { type: 'cancelling'; table: string }
   | {
       type: 'table-done';
       table: string;
@@ -60,6 +135,7 @@ export type TransferEvent =
       skippedColumns: number;
       batches: number;
       limitReached: boolean;
+      truncatedBy?: TransferTruncatedBy | null;
     }
   | { type: 'table-error'; table: string; error: string; phase: TransferPhase; durationMs: number; rows: number }
   | { type: 'error'; code: string; message: string }
@@ -143,18 +219,66 @@ export async function transferData(
   const sourceTables = sourceSchemas.flatMap((schema) => schema.tables).filter((table) => table.type === 'table');
   const selected = opts.tables?.length ? sourceTables.filter((table) => opts.tables!.includes(table.name)) : sourceTables;
   if (!selected.length) throw new Error('没有可传输的表');
-  const maxRows = Math.min(100000, Math.max(1, opts.limit ?? 100000));
+  // docs/38 T6：显式越界不再静默夹逼——status/code 由 server 侧 httpErrorBody 透传为 400。
+  if (opts.limit !== undefined && opts.limit > TRANSFER_MAX_LIMIT) {
+    throw Object.assign(new Error(`每表行数上限最大为 ${TRANSFER_MAX_LIMIT}，当前传入 ${opts.limit}`), { code: 'LIMIT_OUT_OF_RANGE', status: 400 });
+  }
+  // 未传 = 全量语义：仍由行数闸（TRANSFER_MAX_LIMIT）与 T5 字节闸双重封顶。
+  const maxRows = Math.min(TRANSFER_MAX_LIMIT, Math.max(1, opts.limit ?? TRANSFER_MAX_LIMIT));
   const mode = opts.mode === 'replace' ? 'replace' : 'append';
   const results: TransferTableResult[] = [];
   const started = Date.now();
+  // docs/38 T15：连接族失败跨表熔断计数。连接已死时逐表硬试会空转到数十分钟。
+  let connErrStreak = 0;
+  let circuitBroken = false;
+  let circuitSkipMessage = '';
+  const noteConnFailure = (err: any, tableIndex: number) => {
+    if (!isConnectionFamilyError(err)) {
+      connErrStreak = 0;
+      return;
+    }
+    connErrStreak += 1;
+    if (connErrStreak >= CIRCUIT_BREAK_STREAK && !circuitBroken) {
+      circuitBroken = true;
+      circuitSkipMessage = `源/目标连接疑似不可用，已跳过剩余 ${selected.length - tableIndex - 1} 张表`;
+    }
+  };
   await emit({ type: 'start', mode, tables: selected.map((table) => table.name) });
 
   for (let index = 0; index < selected.length; index += 1) {
     checkAbort();
     const srcTable = selected[index];
+    // docs/38 T15：熔断打开后剩余表不再执行，统一置 skipped（状态枚举与 UI 计数已就绪）。
+    if (circuitBroken) {
+      results.push({
+        table: srcTable.name,
+        status: 'skipped',
+        rows: 0,
+        created: false,
+        truncated: false,
+        truncatedBy: null,
+        error: circuitSkipMessage,
+        code: 'CIRCUIT_SKIPPED',
+      });
+      continue;
+    }
     const tableStarted = Date.now();
     let created = false;
     let truncated = false;
+    // docs/38 契约#2：截断来源描述源端读取，目标回滚不回置它。
+    let truncatedBy: TransferTruncatedBy | null = null;
+    // docs/38 T13：每张表至多发一次 cancelling，让 UI 在回滚 settle 前就进入取消态。
+    let cancellingEmitted = false;
+    const emitCancelling = () => {
+      if (cancellingEmitted) return;
+      cancellingEmitted = true;
+      try {
+        // 绕过 emit()：它前后的 checkAbort 在取消已触发时会先抛出，事件永远发不出去。
+        opts.onEvent?.({ type: 'cancelling', table: srcTable.name });
+      } catch {
+        // 进度通道故障不能反噬取消/回滚主流程。
+      }
+    };
     let inserted = 0;
     let phase: TransferPhase = 'read';
     let batches: AsyncGenerator<RowBatch> | undefined;
@@ -162,6 +286,9 @@ export async function transferData(
     let txId = `transfer-${Date.now()}-${index}-${srcTable.name}`;
     const runOpts = (extra: Record<string, unknown> = {}) => ({
       database: opts.targetDatabase,
+      // docs/38 T1：传输批/事务语句默认 120s；DDL/DELETE/IDENTITY_INSERT 调用点用 extra 覆盖为 300s。
+      // 缺省值必须放在 ...extra 之前，否则调用点的覆盖会失效。
+      timeoutMs: TRANSFER_BATCH_TIMEOUT_MS,
       actor: 'user' as const,
       executionId: opts.executionId,
       signal: opts.signal,
@@ -216,7 +343,8 @@ export async function transferData(
           schema: connectionSchema(target),
           comment: srcTable.comment,
         });
-        await manager.query(opts.targetId, ddl, runOpts({ allowMulti: true, autoLimit: false }));
+        // docs/38 T1：DDL 与 DELETE 是单发大语句，放宽到 300s；批写走 runOpts 默认 120s。
+        await manager.query(opts.targetId, ddl, runOpts({ allowMulti: true, autoLimit: false, timeoutMs: TRANSFER_STATEMENT_TIMEOUT_MS }));
         checkAbort();
         created = true;
         await emit({
@@ -230,6 +358,8 @@ export async function transferData(
         if (createsIdentityTable) {
           targetTable = { ...srcTable, schema: connectionSchema(target) };
         } else {
+          // docs/38 T15 顺带项：建表后定向单表确认可得时可替代全量重刷；manager/驱动
+          // 当前没有 describeTable 级 API（schema 走缓存），保持全量重刷，失败路径行为不变。
           const refreshed = await manager.schema(opts.targetId, opts.targetDatabase, true);
           checkAbort();
           targetTable = refreshed.flatMap((schema) => schema.tables).find((table) => table.name.toLowerCase() === srcTable.name.toLowerCase());
@@ -248,11 +378,16 @@ export async function transferData(
       const sourceDriver = await manager.rawDriver(opts.sourceId);
       const streamed = supportsRowStream(sourceDriver);
       batches = streamed
-        ? sourceDriver.iterateRows(sourceSql, [], { database: opts.sourceDatabase, maxRows, signal: opts.signal })
+        // 流式读不传 timeoutMs：驱动把 iterateRows 的 timeoutMs 当逐行空闲看门狗
+        // （mysql.ts:607 缺省即 30s 空闲），流式路径要的就是这个语义，READ 总时长预算
+        // 只约束非流式整读。executionId 透传供取消点名掐断源端长读连接（T14 接线）。
+        ? sourceDriver.iterateRows(sourceSql, [], { database: opts.sourceDatabase, maxRows, executionId: opts.executionId, signal: opts.signal })
         : (async function* (): AsyncGenerator<RowBatch> {
             const sourceBatch = await manager.query(opts.sourceId, sourceSql, {
               database: opts.sourceDatabase,
               maxRows,
+              // docs/38 T1：非流式整读给 600s；此前缺省被 timeout.ts 的 30s 兜底腰斩。
+              timeoutMs: TRANSFER_READ_TIMEOUT_MS,
               allowMulti: false,
               autoLimit: false,
               actor: 'user',
@@ -262,6 +397,18 @@ export async function transferData(
             checkAbort();
             const set = sourceBatch.sets[0];
             if (!set) throw new Error('源表没有返回结果');
+            // docs/38 T5：truncated 来自驱动内部双闸（行数 maxRows / 64MB 字节预算，
+            // mysql.ts:255、postgres.ts:495、sqlite.ts:137 同构；transfer 传 autoLimit:false，
+            // 此处不会是 autoLimit 改写）。QueryResult 不带截断原因，按行数区分两闸：
+            // 行数读满=行数闸；未满=字节闸先触发，数据不完整——append 是少拷、replace
+            // 是先清后少拷，都必须显性失败，宁可报错不可静默丢数据。
+            if (set.truncated) {
+              if (set.rows.length >= maxRows) truncatedBy = 'rows';
+              else {
+                truncatedBy = 'bytes';
+                throw Object.assign(new Error('源表超过单次整读上限（64MB/10 万行），请缩小 limit 或改用支持流式的源引擎（MySQL/PostgreSQL）'), { code: 'TRANSFER_SOURCE_TRUNCATED' });
+              }
+            }
             yield { columns: set.columns, rows: set.rows };
           })();
       const activeBatches = batches;
@@ -280,6 +427,7 @@ export async function transferData(
           columns: sourceColumns.length,
           // 流式读在首批时还不知道会不会读满上限，limitReached 由 table-done 给出。
           limitReached: streamed ? undefined : firstBatch.rows.length >= maxRows,
+          truncatedBy: streamed ? undefined : truncatedBy,
         });
         const targetColumnNames = new Map((targetTable.columns ?? []).map((column) => [column.name.toLowerCase(), column.name]));
         const columns = targetColumnNames.size ? sourceColumns.filter((column) => targetColumnNames.has(column.toLowerCase())) : sourceColumns;
@@ -318,7 +466,8 @@ export async function transferData(
             phase = 'truncate';
             await emit({ type: 'phase-start', table: srcTable.name, phase });
             const truncateStarted = Date.now();
-            await manager.query(opts.targetId, `DELETE FROM ${targetRef}`, runOpts({ allowMulti: false, autoLimit: false }));
+            // docs/38 T1：整表 DELETE 是单发大语句，放宽到 300s。
+            await manager.query(opts.targetId, `DELETE FROM ${targetRef}`, runOpts({ allowMulti: false, autoLimit: false, timeoutMs: TRANSFER_STATEMENT_TIMEOUT_MS }));
             checkAbort();
             truncated = true;
             await emit({ type: 'phase-done', table: srcTable.name, phase, durationMs: Date.now() - truncateStarted });
@@ -333,7 +482,8 @@ export async function transferData(
               // ON 的确认也可能丢失；只要尝试过就在 finally 里补 OFF，不能假定失败即未生效。
               identityInsertAttempted = true;
               checkAbort();
-              await manager.query(opts.targetId, `SET IDENTITY_INSERT ${targetRef} ON`, runOpts({ allowMulti: false, autoLimit: false }));
+              // docs/38 T1：IDENTITY_INSERT 开关是单发大语句，放宽到 300s。
+              await manager.query(opts.targetId, `SET IDENTITY_INSERT ${targetRef} ON`, runOpts({ allowMulti: false, autoLimit: false, timeoutMs: TRANSFER_STATEMENT_TIMEOUT_MS }));
               checkAbort();
             }
 
@@ -355,11 +505,14 @@ export async function transferData(
                 pending = pending.slice(batchSize);
                 const params: unknown[] = [];
                 for (const row of chunk) {
-                  for (const column of columns) {
-                    const value = row[indexes[columns.indexOf(column)]];
+                  // docs/38 T1 顺带：columns.indexOf(column) 在双层行循环里是 O(n²)；
+                  // indexes 本身就是每列的取值下标，按下标对齐直接取。
+                  for (let ci = 0; ci < columns.length; ci += 1) {
+                    const column = columns[ci];
+                    const value = row[indexes[ci]];
                     // 空串按目标列类型归一：字符类保留 ''，日期/数字类按 NULL 传递，
                     // 否则 mssql 会推成 varchar(1) 在日期/数字列上直接报错。
-                    if (value === '') params.push(/char|text|json|uuid|blob/.test(String(typeOf.get(column.toLowerCase()) ?? '').toLowerCase()) ? '' : null);
+                    if (value === '') params.push(EMPTY_STRING_TEXT_TYPES.test(String(typeOf.get(column.toLowerCase()) ?? '').toLowerCase()) ? '' : null);
                     else params.push(value ?? null);
                   }
                 }
@@ -392,6 +545,9 @@ export async function transferData(
               pending = next.done ? [] : next.value.rows;
             }
             limitReached = inserted >= maxRows;
+            // docs/38 契约#2：流式路径没有 set.truncated 可看，读满行数上限即行数闸
+            // （部分成功语义，与 phase-done 的 limitReached 口径一致）。
+            if (streamed && limitReached && !truncatedBy) truncatedBy = 'rows';
             if (streamed) {
               // 流式读绕过 manager.query，补记查询历史，审计口径与老路径一致。
               store.addHistory({
@@ -409,6 +565,8 @@ export async function transferData(
               // 清理语句不能继承已触发的 signal/executionId，否则 manager 会在执行前拒绝 OFF。
               await manager.query(opts.targetId, `SET IDENTITY_INSERT ${targetRef} OFF`, {
                 database: opts.targetDatabase,
+                // docs/38 T1：清理语句同用单发大语句预算；仍不能带 signal/executionId。
+                timeoutMs: TRANSFER_STATEMENT_TIMEOUT_MS,
                 actor: 'user',
                 sessionId: txId,
                 requireTransaction: true,
@@ -430,8 +588,9 @@ export async function transferData(
             durationMs: Date.now() - writeStarted,
             rows: inserted,
             batches: batchCount,
+            truncatedBy,
           });
-          const result: TransferTableResult = { table: srcTable.name, status: 'ok', rows: inserted, created, truncated };
+          const result: TransferTableResult = { table: srcTable.name, status: 'ok', rows: inserted, created, truncated, truncatedBy };
           results.push(result);
           await emit({
             type: 'table-done',
@@ -442,21 +601,28 @@ export async function transferData(
             skippedColumns,
             batches: batchCount,
             limitReached,
+            truncatedBy,
           });
         } catch (err: any) {
           if (isAbort(err)) {
+            // docs/38 T13：回滚前告诉 UI「正在取消」，回滚顺序保持不变。
+            emitCancelling();
             await rollbackTx('取消');
             if (committed) results.push({ table: srcTable.name, status: 'ok', rows: inserted, created, truncated });
             throw err instanceof TransferAbortedError ? err : new TransferAbortedError();
           }
           await rollbackTx('失败');
           const message = err?.message ?? '传输失败';
-          results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}) });
+          noteConnFailure(err, index);
+          results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
           await emit({ type: 'table-error', table: srcTable.name, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
         }
       } catch (err: any) {
         if (err?.code === 'TRANSFER_ROLLBACK_FAILED') throw err;
-        if (isAbort(err)) throw err instanceof TransferAbortedError ? err : new TransferAbortedError();
+        if (isAbort(err)) {
+          emitCancelling();
+          throw err instanceof TransferAbortedError ? err : new TransferAbortedError();
+        }
         if (streamed && readFailed) {
           store.addHistory({
             connectionId: opts.sourceId,
@@ -468,14 +634,19 @@ export async function transferData(
           });
         }
         const message = err?.message ?? '传输失败';
-        results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}) });
+        noteConnFailure(err, index);
+        results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
         await emit({ type: 'table-error', table: srcTable.name, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
       }
     } catch (err: any) {
       if (err?.code === 'TRANSFER_ROLLBACK_FAILED') throw err;
-      if (isAbort(err)) throw err instanceof TransferAbortedError ? err : new TransferAbortedError();
+      if (isAbort(err)) {
+        emitCancelling();
+        throw err instanceof TransferAbortedError ? err : new TransferAbortedError();
+      }
       const message = err?.message ?? '传输失败';
-      results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}) });
+      noteConnFailure(err, index);
+      results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
       await emit({ type: 'table-error', table: srcTable.name, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
     } finally {
       // beginTransaction 的确认丢失也可能已开启事务；任何退出路径都先尝试回滚，
@@ -492,6 +663,8 @@ export async function transferData(
     results,
     totalRows: results.reduce((sum, item) => sum + item.rows, 0),
     createdTables: results.filter((item) => item.created).length,
+    // docs/38 契约/T8：审计与 UI 汇总用；含 rows 与 bytes 两种截断来源的表。
+    truncatedTables: results.filter((item) => item.truncatedBy).length,
   };
   await emit({ type: 'done', result, durationMs: Date.now() - started });
   return result;

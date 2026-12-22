@@ -1382,10 +1382,23 @@ export class ConnectionManager {
     const txOnConnection = [...this.txSessions.values()].some((s) => s.connectionId === active.connectionId);
     if (active.inTx || txOnConnection) return true;
     const cached = this.clients.get(active.connectionId);
-    if (cached) this.destroyDriverConnections(cached.driver);
-    // close() 负责摘缓存与清事务会话；单独 pool.end() 是温和关闭（mysql2 会等
-    // 当前命令跑完），杀不掉正在执行的查询，所以先 destroy 再 close。
-    void this.close(active.connectionId).catch(() => undefined);
+    // 点名销毁优先（T14）：驱动能只断开本次执行的连接时，同连接上其它会话的
+    // 查询不该被连坐。0/未实现（pg 等本期未实现）/抛错一律回落整池销毁——
+    // fail-safe：宁可误伤也不留挂死查询，回落路径与不实现该方法时的行为逐字一致。
+    let destroyed = 0;
+    if (cached) {
+      try {
+        destroyed = cached.driver.destroyExecutionConnections?.(executionId) ?? 0;
+      } catch {
+        destroyed = 0;
+      }
+    }
+    if (destroyed === 0) {
+      if (cached) this.destroyDriverConnections(cached.driver);
+      // close() 负责摘缓存与清事务会话；单独 pool.end() 是温和关闭（mysql2 会等
+      // 当前命令跑完），杀不掉正在执行的查询，所以先 destroy 再 close。
+      void this.close(active.connectionId).catch(() => undefined);
+    }
     return true;
   }
 
@@ -1505,7 +1518,8 @@ export class ConnectionManager {
         try {
           const result = txDriver && opts.sessionId
             ? await txDriver.runInTransaction(opts.sessionId, prepared, [], { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, signal: opts.signal, executionId: opts.executionId })
-            : await driver.run(prepared, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs });
+            // executionId 透传给驱动供取消点名销毁登记（T14）；不识别该字段的驱动忽略它。
+            : await driver.run(prepared, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, executionId: opts.executionId });
           this.throwIfAborted(opts);
           sets.push(result);
           applied.push(statement);
@@ -1629,7 +1643,8 @@ export class ConnectionManager {
       this.throwIfAborted(opts);
       const result = txDriver && opts.sessionId
         ? await txDriver.runInTransaction(opts.sessionId, prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, signal: opts.signal, executionId: opts.executionId })
-        : await driver.runParams(prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs });
+        // executionId 透传给驱动供取消点名销毁登记（T14）；不识别该字段的驱动忽略它。
+        : await driver.runParams(prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, executionId: opts.executionId });
       this.throwIfAborted(opts);
       if (prepared !== sql && opts.maxRows && result.rowCount >= opts.maxRows) result.truncated = true;
       return result;

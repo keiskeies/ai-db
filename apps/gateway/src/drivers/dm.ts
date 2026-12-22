@@ -120,7 +120,11 @@ export class DmDriver implements Driver {
         {
           code: 'DM_TIMEOUT',
           label: '达梦查询',
-          // 关闭在途连接才能真正取消全表扫描；下次查询会从池里取新连接。
+          // 诚实语义（docs/38 T3）：dmdb 无公开 destroy()，池连接 close() = 隐式提交/回滚后
+          // 归还池、不销毁 socket；且 dmdb 按 socket 串行请求队列，close 的往返排在超时
+          // 语句之后——该池槽位（poolMax 3）会被占用到语句自然跑完，在途语句不被服务端
+          // 取消（dmdb 无取消 API），这是残留风险。onTimeout 的价值：客户端立即不再等待、
+          // 半死连接语句结束后不再被复用（归还前经 commit/rollback 收尾）。
           onTimeout: () => void connection.close().catch(() => undefined),
         },
       )) as dmdb.Result<Record<string, unknown>>;
@@ -186,6 +190,11 @@ export class DmDriver implements Driver {
         {
           code: 'DM_TIMEOUT',
           label: '达梦查询',
+          // 事务连接超时：先删驱动内会话映射（防死连接被当成可继续的会话），再 close()。
+          // dmdb 的 close 对未提交事务按服务端兼容模式 commit 或 rollback 后归还池——
+          // 被放弃事务的结局取决于服务端 COMPATIBLE_MODE，dmdb 无服务端取消 API，
+          // close 的往返排在超时语句之后，池槽位释放前语句可能仍在跑（残留风险，
+          // 见 execute() 同名注释）。保证的是：会话不再被复用、上层按 DM_TIMEOUT 清理。
           onTimeout: () => {
             this.txConnections.delete(sessionId);
             void connection.close().catch(() => undefined);
@@ -362,6 +371,8 @@ export class DmDriver implements Driver {
         {
           code: 'DM_TIMEOUT',
           label: '达梦查询',
+          // 同 describeInTransaction 的 execute 闭包：删映射 + close 收尾被放弃的事务；
+          // 不能只 close 不删，否则死连接会残留成「可继续的事务会话」。
           onTimeout: () => {
             this.txConnections.delete(sessionId);
             void connection.close().catch(() => undefined);
