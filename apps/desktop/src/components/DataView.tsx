@@ -229,7 +229,7 @@ export function DataView({ tab }: { tab: DataTab }) {
   /** 写操作后统一走这里：先作废该表缓存，再触发重查（带全表 COUNT 校准总数）。 */
   const bumpRefresh = () => {
     invalidateTableCache(tab.connectionId, tab.database, tab.table);
-    bumpRefresh();
+    setRefreshKey((key) => key + 1);
   };
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [replaceOpen, setReplaceOpen] = useState(false);
