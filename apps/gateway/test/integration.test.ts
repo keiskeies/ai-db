@@ -700,9 +700,10 @@ test('productivity toolkit: search, compare, sync, transfer, generate, monitor, 
   const users = await api<{ supported: boolean }>(`/users?connectionId=${demo.id}`);
   assert.equal(users.body.supported, false);
 
+  // 结构对比默认不生成 DROP（与 docs/11 的 includeDrops 默认 false 对齐）；要删除目标独有表须显式选择。
   const compare = await api<{ diff: any }>('/schema/compare', {
     method: 'POST',
-    body: JSON.stringify({ sourceId: demo.id, targetId }),
+    body: JSON.stringify({ sourceId: demo.id, targetId, includeDrops: true }),
   });
   assert.ok(compare.body.diff.summary.added >= 5);
   assert.ok(compare.body.diff.summary.removed >= 1);
@@ -718,6 +719,13 @@ test('productivity toolkit: search, compare, sync, transfer, generate, monitor, 
   assert.ok(targetTables.body.tables.some((table) => table.name === 'orders'));
   assert.ok(!targetTables.body.tables.some((table) => table.name === 'target_only'));
 
+  // 结构同步现在会带上外键（F-CMP-1）：orders.user_id 引用 users.id，所以先搬父表再搬子表。
+  const transferUsers = await api<{ result: { totalRows: number; createdTables: number } }>('/transfer', {
+    method: 'POST',
+    body: JSON.stringify({ sourceId: demo.id, targetId, tables: ['users'], mode: 'append' }),
+  });
+  assert.equal(transferUsers.status, 200);
+  assert.equal(transferUsers.body.result.totalRows, 120);
   const transfer = await api<{ result: { totalRows: number; createdTables: number } }>('/transfer', {
     method: 'POST',
     body: JSON.stringify({ sourceId: demo.id, targetId, tables: ['orders'], mode: 'append' }),
@@ -745,7 +753,8 @@ test('productivity toolkit: search, compare, sync, transfer, generate, monitor, 
     method: 'POST',
     body: JSON.stringify({ connectionId: targetId, sql: 'SELECT COUNT(*) FROM users' }),
   });
-  assert.equal(Number(generatedCount.body.batch.sets[0].rows[0][0]), 25);
+  // 上面已搬过 users 的 120 行（为满足 orders 外键），生成 25 行后共 145 行。
+  assert.equal(Number(generatedCount.body.batch.sets[0].rows[0][0]), 145);
 
   const job = await api<{ job: { id: string } }>('/jobs', {
     method: 'POST',

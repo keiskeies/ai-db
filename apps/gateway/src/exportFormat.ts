@@ -75,15 +75,16 @@ function localOffset(date: Date): string {
   return `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
 }
 
-function dateLiteral(date: Date, dialect: DialectId): string {
+function dateLiteral(date: Date, engine: Engine): string {
+  const dialect = dialectOf(engine);
   const stamp = localStamp(date);
   // Oracle 与达梦的默认日期格式不是 ISO，裸字符串会按 NLS 解析失败。
-  if (dialect === 'oracle' || dialect === 'dm') return `TO_TIMESTAMP(${quoteLiteral(stamp)}, 'YYYY-MM-DD HH24:MI:SS.FF3')`;
-  if (dialect === 'mssql') return quoteLiteral(`${stamp.slice(0, 10)}T${stamp.slice(11)}`);
-  if (dialect === 'influxdb') return quoteLiteral(date.toISOString());
+  if (dialect === 'oracle' || dialect === 'dm') return `TO_TIMESTAMP(${quoteLiteral(stamp, engine)}, 'YYYY-MM-DD HH24:MI:SS.FF3')`;
+  if (dialect === 'mssql') return quoteLiteral(`${stamp.slice(0, 10)}T${stamp.slice(11)}`, engine);
+  if (dialect === 'influxdb') return quoteLiteral(date.toISOString(), engine);
   // PG 带偏移：timestamptz 保留瞬时，timestamp 会忽略偏移并保留墙钟。
-  if (dialect === 'postgres') return quoteLiteral(`${stamp}${localOffset(date)}`);
-  return quoteLiteral(stamp);
+  if (dialect === 'postgres') return quoteLiteral(`${stamp}${localOffset(date)}`, engine);
+  return quoteLiteral(stamp, engine);
 }
 
 function binaryLiteral(value: Uint8Array, engine: Engine, dialect: DialectId): string {
@@ -99,16 +100,16 @@ export function sqlLiteral(value: unknown, engine: Engine): string {
   if (typeof value === 'bigint') return value.toString();
   // 按方言判断，不能只认 postgresql/cockroachdb；Kingbase/openGauss/Timescale 等别名同样不接受 1/0 写 boolean。
   if (typeof value === 'boolean') return dialectOf(engine) === 'postgres' ? (value ? 'TRUE' : 'FALSE') : value ? '1' : '0';
-  if (value instanceof Date) return dateLiteral(value, dialectOf(engine));
+  if (value instanceof Date) return dateLiteral(value, engine);
   // node:sqlite 的 BLOB 是 Uint8Array，不是 Buffer；按对象 JSON 化会得到 {"0":1,…} 这种垃圾。
   if (value instanceof Uint8Array) return binaryLiteral(value, engine, dialectOf(engine));
   // PG 驱动把数组列返回成 JS 数组，JSON 串无法隐式转成 integer[] 等数组类型。
   if (Array.isArray(value)) {
-    if (dialectOf(engine) !== 'postgres') return quoteLiteral(JSON.stringify(value));
+    if (dialectOf(engine) !== 'postgres') return quoteLiteral(JSON.stringify(value), engine);
     return value.length ? `ARRAY[${value.map((item) => sqlLiteral(item, engine)).join(', ')}]` : `'{}'`;
   }
-  if (typeof value === 'object') return quoteLiteral(JSON.stringify(value));
-  return quoteLiteral(String(value));
+  if (typeof value === 'object') return quoteLiteral(JSON.stringify(value), engine);
+  return quoteLiteral(String(value), engine);
 }
 
 export function toSqlInserts(engine: Engine, table: string, columns: string[], rows: unknown[][], schema?: string): string {

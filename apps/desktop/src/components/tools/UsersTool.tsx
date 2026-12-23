@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound, Loader2, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useApp } from '../../store';
@@ -13,37 +13,83 @@ export function UsersTool() {
   const [connectionId, setConnectionId] = useState(activeConnectionId ?? connections[0]?.id ?? '');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
-  const [form, setForm] = useState({ action: 'create', name: '', host: '%', password: '', privileges: 'SELECT', scope: '*.*', role: '' });
+  // 与 users.json 的 action 默认值（list）对齐：打开面板先看账户列表，不默认落在有副作用的创建上。
+  const [form, setForm] = useState({ action: 'list', name: '', host: '%', password: '', privileges: 'SELECT', scope: '*.*', role: '' });
   const conn = connections.find((item) => item.id === connectionId);
+  // 序列号守卫 + 可取消：切换连接/卸载后在飞旧请求不得回写新连接的账户列表或误报失败（F-cross-2）。
+  const connectionRef = useRef(connectionId);
+  connectionRef.current = connectionId;
+  const loadSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
+  const actionAbort = useRef<AbortController | null>(null);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    if (!connectionId) return;
+    const seq = ++loadSeq.current;
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     setLoading(true);
     try {
-      setData(await api.users(connectionId));
+      const result = await api.users(connectionId, controller.signal);
+      if (seq !== loadSeq.current || controller.signal.aborted) return;
+      setData(result);
     } catch (err: any) {
-      notify('error', tr("加载用户失败"), err?.message);
+      if (seq === loadSeq.current && !controller.signal.aborted) notify('error', tr("加载用户失败"), err?.message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) {
+        setLoading(false);
+        if (loadAbort.current === controller) loadAbort.current = null;
+      }
+    }
+  }, [connectionId, notify]);
+
+  useEffect(() => {
+    setData(null);
+    if (connectionId) void load();
+    return () => {
+      loadAbort.current?.abort();
+      loadAbort.current = null;
+      loadSeq.current++;
+      actionAbort.current?.abort();
+      actionAbort.current = null;
+    };
+  }, [connectionId, load]);
+
+  const runAction = async (body: Record<string, unknown>, okText: string, failText: string): Promise<boolean> => {
+    actionAbort.current?.abort();
+    const controller = new AbortController();
+    actionAbort.current = controller;
+    const targetConnection = connectionId;
+    try {
+      await api.userAction({ connectionId: targetConnection, ...body }, controller.signal);
+      if (controller.signal.aborted) return false;
+      notify('success', okText);
+      return true;
+    } catch (err: any) {
+      if (!controller.signal.aborted) notify('error', failText, err?.message);
+      return false;
+    } finally {
+      if (actionAbort.current === controller) actionAbort.current = null;
     }
   };
 
-  useEffect(() => {
-    if (connectionId) void load();
-  }, [connectionId]);
-
   const submit = async () => {
+    if (form.action === 'list') {
+      await load();
+      return;
+    }
     if (!form.name) return;
     if (form.action === 'create' && !form.password) {
       notify('warning', tr("创建用户需要密码"));
       return;
     }
-    try {
-      await api.userAction({ connectionId, ...form });
-      notify('success', tr("操作已执行"));
-      setForm({ ...form, name: '', password: '' });
-      await load();
-    } catch (err: any) {
-      notify('error', tr("操作失败"), err?.message);
+    if (form.action === 'drop') {
+      if (!(await askConfirm({ message: tr("删除账户 {0}？", [form.name]), detail: tr("会执行 DROP USER，该操作不可撤销。"), danger: true, confirmLabel: tr("删除") }))) return;
+    }
+    if (await runAction({ ...form }, tr("操作已执行"), tr("操作失败"))) {
+      setForm((current) => ({ ...current, name: '', password: '' }));
+      if (connectionRef.current === connectionId) await load();
     }
   };
 
@@ -74,11 +120,13 @@ export function UsersTool() {
               <div className="field" style={{ width: 130 }}>
                 <label>{tr("动作")}</label>
                 <Select className="select" value={form.action} onChange={(e) => setForm({ ...form, action: e.target.value })}>
+                  <Option value="list">{tr("列出账户")}</Option>
                   <Option value="create">{tr("创建")}</Option>
                   <Option value="grant">{tr("授权")}</Option>
+                  <Option value="drop">{tr("删除")}</Option>
                 </Select>
               </div>
-              <div className="field" style={{ flex: 1, minWidth: 120 }}>
+              {form.action !== 'list' ? <div className="field" style={{ flex: 1, minWidth: 120 }}>
                 <label>{tr("用户名")}</label>
                 <input
                   className="input mono"
@@ -89,8 +137,8 @@ export function UsersTool() {
                   name="aidb-db-user-name"
                   data-form-type="other"
                 />
-              </div>
-              {conn?.engine === 'mysql' || conn?.engine === 'mariadb' ? (
+              </div> : null}
+              {form.action !== 'list' && (conn?.engine === 'mysql' || conn?.engine === 'mariadb') ? (
                 <div className="field" style={{ width: 120 }}>
                   <label>Host</label>
                   <input className="input mono" value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} />
@@ -101,12 +149,12 @@ export function UsersTool() {
                   <label>{tr("密码")}</label>
                   <SecretInput value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} name="aidb-db-user-password" />
                 </div>
-              ) : (
+              ) : form.action === 'grant' ? (
                 <div className="field" style={{ flex: 1, minWidth: 140 }}>
                   <label>{tr("角色 / 权限")}</label>
                   <input className="input mono" value={form.role || form.privileges} onChange={(e) => setForm({ ...form, role: e.target.value, privileges: e.target.value })} />
                 </div>
-              )}
+              ) : null}
               {form.action === 'grant' && (conn?.engine === 'mysql' || conn?.engine === 'mariadb') ? (
                 <div className="field" style={{ flex: 1, minWidth: 140 }}>
                   <label>{tr("作用域")}</label>
@@ -133,12 +181,8 @@ export function UsersTool() {
                     title={tr("删除用户")}
                     onClick={async () => {
                       if (!(await askConfirm({ message: tr("删除账户 {0}？", [user.name]), detail: tr("会执行 DROP USER，该操作不可撤销。"), danger: true, confirmLabel: tr("删除") }))) return;
-                      try {
-                        await api.userAction({ connectionId, action: 'drop', name: user.name, host: user.host });
-                        notify('success', tr("账户已删除"));
+                      if (await runAction({ action: 'drop', name: user.name, host: user.host }, tr("账户已删除"), tr("删除失败"))) {
                         await load();
-                      } catch (err: any) {
-                        notify('error', tr("删除失败"), err?.message);
                       }
                     }}
                   >

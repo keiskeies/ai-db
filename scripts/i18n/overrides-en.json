@@ -407,6 +407,7 @@
   "AI 数据库搭档": "Your AI database partner",
   "AI 可能出错，重要结论请自行核对": "AI can make mistakes — verify important results",
   "SQL 执行": "SQL execution",
+  "SQL必填": "SQL is required",
   "MongoDB 查询": "MongoDB query",
   "Redis 命令": "Redis command",
   "Cypher 查询": "Cypher query",
@@ -954,5 +955,6 @@
   "登录加密（DM）": "Login encryption (DM)",
   "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Turns off encrypted login negotiation; use only when the instance requires a non-default encryption configuration",
   "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Turn this off only when the instance requires a non-default communication encryption configuration; turning it off weakens the protection of your password in transit.",
-  "正在取消…": "Canceling…"
+  "正在取消…": "Canceling…",
+  "重新扫码配对": "Re-scan to pair"
 }

@@ -1,6 +1,8 @@
 import { Router } from 'express';
+import { rmSync } from 'node:fs';
 import {
   engineDefaultPort,
+  engineUsesSchema,
   isEngine,
   type ConnectionConfig,
 } from '@aidb/core';
@@ -134,7 +136,16 @@ export function createConnectionsRouter(deps: ApiDeps): Router {
     '/connections/:id',
     ah(async (req, res) => {
       await manager.close(req.params.id);
+      // brief 文件是连接自己的产物：先把路径收集出来，删完元数据再把磁盘文件一并清掉。
+      const briefPaths = store.listDatabaseBriefs(req.params.id).map((brief) => brief.path);
       store.deleteConnection(req.params.id);
+      for (const path of briefPaths) {
+        try {
+          rmSync(path, { force: true });
+        } catch {
+          /* 文件可能已被手工删除或路径不可写：删除连接本身不能因此失败 */
+        }
+      }
       events.emitConnectionsChanged({ type: 'connections_changed', connectionId: req.params.id, change: 'deleted', at: new Date().toISOString() });
       res.status(204).end();
     }),
@@ -206,9 +217,13 @@ export function createConnectionsRouter(deps: ApiDeps): Router {
     ah(async (req, res) => {
       const database = str(req.query.database);
       const schemas = await manager.schema(req.params.id, database);
+      const conn = store.getConnection(req.params.id);
+      const usesSchema = conn ? engineUsesSchema(conn.engine) : false;
       res.json({
-        database: database ?? store.getConnection(req.params.id)?.database,
-        tables: schemas.flatMap((s) => s.tables),
+        database: database ?? conn?.database,
+        // 按 schema 分组的引擎把分组名回填到表上：/tables 是扁平列表，没有它
+        // 前端无法区分 public.orders 与 sales.orders（多 schema 同名表选择/显示）。
+        tables: schemas.flatMap((s) => s.tables.map((table) => (usesSchema && !table.schema ? { ...table, schema: s.name } : table))),
       });
     }),
   );

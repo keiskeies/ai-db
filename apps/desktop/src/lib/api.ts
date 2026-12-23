@@ -338,6 +338,8 @@ export type TransferPhase = 'create' | 'read' | 'truncate' | 'write';
 
 export interface TransferTableResult {
   table: string;
+  /** 所属 schema（多 schema 引擎有值；旧网关不返回）。 */
+  schema?: string;
   status: 'ok' | 'error' | 'skipped';
   rows: number;
   created: boolean;
@@ -349,11 +351,12 @@ export interface TransferTableResult {
 
 export type TransferEvent =
   | { type: 'start'; mode: 'append' | 'replace'; tables: string[] }
-  | { type: 'table-start'; table: string; index: number; total: number }
-  | { type: 'phase-start'; table: string; phase: TransferPhase }
+  | { type: 'table-start'; table: string; schema?: string; index: number; total: number }
+  | { type: 'phase-start'; table: string; schema?: string; phase: TransferPhase }
   | {
       type: 'phase-done';
       table: string;
+      schema?: string;
       phase: TransferPhase;
       durationMs: number;
       rows?: number;
@@ -364,12 +367,13 @@ export type TransferEvent =
       truncatedBy?: 'rows' | 'bytes' | null;
       ddl?: string;
     }
-  | { type: 'progress'; table: string; rows: number; totalRows: number }
+  | { type: 'progress'; table: string; schema?: string; rows: number; totalRows: number }
   /** 取消请求已到但当前批/事务尚未 settle（docs/38 T12/T13），UI 据此显示「正在取消…」。 */
-  | { type: 'cancelling'; table: string }
+  | { type: 'cancelling'; table: string; schema?: string }
   | {
       type: 'table-done';
       table: string;
+      schema?: string;
       result: TransferTableResult;
       durationMs: number;
       columns: number;
@@ -378,7 +382,7 @@ export type TransferEvent =
       limitReached: boolean;
       truncatedBy?: 'rows' | 'bytes' | null;
     }
-  | { type: 'table-error'; table: string; error: string; phase: TransferPhase; durationMs: number; rows: number }
+  | { type: 'table-error'; table: string; schema?: string; error: string; phase: TransferPhase; durationMs: number; rows: number }
   | { type: 'error'; code: string; message: string }
   | { type: 'done'; result: { results: TransferTableResult[]; totalRows: number; createdTables: number; truncatedTables?: number }; durationMs: number };
 
@@ -1042,10 +1046,12 @@ export const api = {
   searchQuery: (body: { query: string; numResults?: number }) => request<{ query: string; results: Array<{ title: string; url: string; snippet: string; source: string; publishedAt?: string; score?: number; sources?: string[] }>; backends: Array<{ id: string; ok: boolean; count: number; ms: number; error?: string }>; total: number; deduped: number }>('/search/query', { method: 'POST', body: JSON.stringify(body) }),
   probeSearchBackend: (id: string) => request<{ health: { id: string; status: string; lastMs?: number; lastAt?: string; lastError?: string; successes: number; failures: number } }>(`/search/backends/${encodeURIComponent(id)}/probe`, { method: 'POST', body: JSON.stringify({}) }),
   resetSearchHealth: () => request<{ health: Array<{ id: string; status: string; lastMs?: number; lastAt?: string; lastError?: string; successes: number; failures: number }> }>('/search/backends/reset', { method: 'POST', body: JSON.stringify({}) }),
-  searchDatabase: (body: { connectionId: string; database?: string; query: string; scope?: 'objects' | 'data' | 'all' }) =>
-    request<any>('/search', { method: 'POST', body: JSON.stringify(body) }),
-  compareSchemas: (body: { sourceId: string; sourceDatabase?: string; targetId: string; targetDatabase?: string }) =>
-    request<{ diff: any }>('/schema/compare', { method: 'POST', body: JSON.stringify(body) }),
+  searchDatabase: (body: { connectionId: string; database?: string; query: string; scope?: 'objects' | 'data' | 'all' }, signal?: AbortSignal) =>
+    request<any>('/search', { method: 'POST', body: JSON.stringify(body), signal }, QUERY_REQUEST_TIMEOUT_MS),
+  compareSchemas: (
+    body: { sourceId: string; sourceDatabase?: string; targetId: string; targetDatabase?: string; includeDrops?: boolean; tables?: string[] },
+    signal?: AbortSignal,
+  ) => request<{ diff: any }>('/schema/compare', { method: 'POST', body: JSON.stringify(body), signal }, QUERY_REQUEST_TIMEOUT_MS),
   syncSchema: (body: { connectionId: string; database?: string; statements: string[] }) =>
     request<{ batch: QueryBatchResult }>('/schema/sync', { method: 'POST', body: JSON.stringify(body) }, QUERY_REQUEST_TIMEOUT_MS),
   // 数据对比页的整表同步走这条非流式通道，大表可达分钟级：给到与流式请求同档的 300s 上限，
@@ -1053,10 +1059,13 @@ export const api = {
   transfer: (body: Record<string, unknown>, signal?: AbortSignal) =>
     request<{ result: any }>('/transfer', { method: 'POST', body: JSON.stringify(body), signal }, TRANSFER_REQUEST_TIMEOUT_MS),
   generateData: (body: Record<string, unknown>) => request<{ result: any }>('/generate', { method: 'POST', body: JSON.stringify(body) }),
-  monitor: (connectionId: string) => request<{ monitor: any }>(`/monitor?connectionId=${encodeURIComponent(connectionId)}`),
-  killSession: (body: { connectionId: string; sessionId: string }) => request<{ result: any }>('/monitor/kill', { method: 'POST', body: JSON.stringify(body) }),
-  users: (connectionId: string) => request<any>(`/users?connectionId=${encodeURIComponent(connectionId)}`),
-  userAction: (body: Record<string, unknown>) => request<{ result: any }>('/users/action', { method: 'POST', body: JSON.stringify(body) }),
+  monitor: (connectionId: string, signal?: AbortSignal) => request<{ monitor: any }>(`/monitor?connectionId=${encodeURIComponent(connectionId)}`, { signal }, QUERY_REQUEST_TIMEOUT_MS),
+  killSession: (body: { connectionId: string; sessionId: string }, signal?: AbortSignal) =>
+    request<{ result: any }>('/monitor/kill', { method: 'POST', body: JSON.stringify(body), signal }),
+  users: (connectionId: string, signal?: AbortSignal) =>
+    request<any>(`/users?connectionId=${encodeURIComponent(connectionId)}`, { signal }),
+  userAction: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    request<{ result: any }>('/users/action', { method: 'POST', body: JSON.stringify(body), signal }),
   objects: (connectionId: string, database?: string) =>
     request<{ objects: any }>(`/objects?connectionId=${encodeURIComponent(connectionId)}${database ? `&database=${encodeURIComponent(database)}` : ''}`),
   tableOptions: (connectionId: string, table: string, database?: string) =>
@@ -1067,8 +1076,8 @@ export const api = {
     request<{ models: string[]; infos: ModelInfo[]; endpoint: string }>('/agent/models', { method: 'POST', body: JSON.stringify(body) }),
   uploadAttachment: (body: { mime: string; base64: string }) =>
     request<{ attachment: StoredAttachment }>('/agent/attachments', { method: 'POST', body: JSON.stringify(body) }),
-  compareData: (body: { sourceId: string; sourceDatabase?: string; targetId: string; targetDatabase?: string; tables?: string[] }) =>
-    request<{ result: any }>('/data/compare', { method: 'POST', body: JSON.stringify(body) }),
+  compareData: (body: { sourceId: string; sourceDatabase?: string; targetId: string; targetDatabase?: string; tables?: string[] }, signal?: AbortSignal) =>
+    request<{ result: any }>('/data/compare', { method: 'POST', body: JSON.stringify(body), signal }, QUERY_REQUEST_TIMEOUT_MS),
   snippets: () => request<{ snippets: any[] }>('/snippets'),
   createSnippet: (body: { name: string; sql: string; tags?: string[] }) => request<{ snippet: any }>('/snippets', { method: 'POST', body: JSON.stringify(body) }),
   deleteSnippet: (id: string) => request<void>(`/snippets/${id}`, { method: 'DELETE' }),

@@ -282,7 +282,7 @@ export interface QueryResult {
 | POST | `/generate` | 生成测试数据（dryRun 预览） |
 | GET | `/monitor` | 服务器指标与会话 |
 | POST | `/monitor/kill` | 终止会话 |
-| GET | `/users` · POST `/users/action` | 用户列表 / 创建 / 删除 / 授权 |
+| GET | `/users` · POST `/users/action` | 用户列表 / 创建 / 删除 / 授权。`GET /users` 直接返回 `UsersResult`；`POST /users/action` 四个动作（含 `list`）统一返回 `{result}`，`list` 的 `result` 与 `GET /users` 同形 |
 | GET | `/dictionary` | Markdown / DDL / JSON 字典 |
 | GET/POST | `/jobs` · PUT/DELETE `/jobs/:id` | 自动化任务 CRUD；`type=pipeline` 时 `payload={"pipelineIds":[...]}` |
 | POST | `/jobs/:id/run` | 立即运行任务 |
@@ -290,7 +290,7 @@ export interface QueryResult {
 | GET | `/pipelines/meta` | 步骤目录、Python 可用性、脚本开关 |
 | POST | `/pipelines/validate` | 只做契约校验，返回逐条问题 |
 | POST | `/pipelines/:id/run` | 同步跑一次，返回带每步状态的运行记录 |
-| POST | `/pipelines/:id/stream` | SSE 运行，事件：`run-start` / `step-start` / `step-done` / `step-error` / `done` / `error` |
+| POST | `/pipelines/:id/stream` | SSE 运行，事件：`run-start` / `step-start` / `step-done` / `step-error` / `done` / `error`；成功、失败、取消都会发 `done`（用 `run.status` 区分），`error` 仅作流级兜底 |
 | POST | `/pipelines/:id/trial` | 试运行到第 `index` 步，目标端只渲染 SQL / 请求体 |
 | POST | `/pipelines/:id/cancel` · `/pipelines/:id/state/reset` | 取消运行 / 清空增量断点 |
 | GET | `/pipelines/:id/runs` · GET `/pipelines/runs/:runId` | 运行历史（每步行数、耗时、样本、预览） |
@@ -396,11 +396,11 @@ export interface QueryResult {
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/dashboards/cards?connectionId&database` | `{ supported, limit, cards }`，含上次结果快照 |
-| POST | `/dashboards/cards` | 新增（无 `id`）或更新（带 `id`）；非只读语句 400 `DASHBOARD_NOT_READ_ONLY`，引用已禁用表 403 `TABLE_DISABLED`，超 12 张 400 `DASHBOARD_LIMIT` |
+| POST | `/dashboards/cards` | 新增（无 `id`）或更新（带 `id`）；非只读语句 400 `DASHBOARD_NOT_READ_ONLY`，引用已禁用表 403 `TABLE_DISABLED`，引用已禁用列 403 `COLUMN_DISABLED`，超 12 张 400 `DASHBOARD_LIMIT` |
 | DELETE | `/dashboards/cards/:id` | 删除单卡 |
 | POST | `/dashboards/cards/reorder` | `{ ids }` 按数组顺序重写 `position` |
 | POST | `/dashboards/refresh` | `{ connectionId, database, cardIds?, range? }` → `{ results, cards }`；并发 2，行上限 2000，时间范围用外层包裹生效，失败的卡保留旧快照 |
-| POST | `/dashboards/preview` | `{ connectionId, database, sql }` → `{ preview }`；只读 + 禁用表 + 200 行试跑，错误放在 `preview.error` 内联返回 |
+| POST | `/dashboards/preview` | `{ connectionId, database, sql }` → `{ preview }`；只读 + 禁用表/列 + 系统目录拒绝 + 200 行试跑，错误放在 `preview.error` 内联返回 |
 | POST | `/dashboards/compose` | `{ connectionId, database, prompt }` → 点击需求生成单卡：聚焦 schema + brief/术语/示例 SQL → 模型单条只读聚合 SQL → 试跑与一次自纠；离线退回 brief/指标模板 |
 | POST | `/dashboards/generate` | AI 草稿：候选来自 `AI_DB.md` §4/§7 口径 + 收藏 SQL + 表结构推断，逐条试跑通过才入板；只替换 `pinned = 0` |
 | DELETE | `/dashboards/drafts` | 丢弃当前库全部草稿，固定卡片不动 |
@@ -462,19 +462,21 @@ SSE 帧：具名事件 `event: <type>`，`data: <json>\n\n`；每 15s 心跳注�
 ```ts
 type TransferEvent =
   | { type: 'start'; mode: 'append'|'replace'; tables: string[] }
-  | { type: 'table-start'; table: string; index: number; total: number }
-  | { type: 'phase-start'; table: string; phase: 'create'|'read'|'truncate'|'write' }
-  | { type: 'phase-done'; table: string; phase: 'create'|'read'|'truncate'|'write'; durationMs: number;
+  | { type: 'table-start'; table: string; schema?: string; index: number; total: number }
+  | { type: 'phase-start'; table: string; schema?: string; phase: 'create'|'read'|'truncate'|'write' }
+  | { type: 'phase-done'; table: string; schema?: string; phase: 'create'|'read'|'truncate'|'write'; durationMs: number;
       rows?: number; columns?: number; skippedColumns?: number; batches?: number; limitReached?: boolean; ddl?: string
       truncatedBy?: 'rows'|'bytes'|null }
-  | { type: 'progress'; table: string; rows: number; totalRows: number }
-  | { type: 'cancelling'; table: string }
-  | { type: 'table-done'; table: string; result: TransferTableResult; durationMs: number; columns: number; skippedColumns: number; batches: number; limitReached: boolean
+  | { type: 'progress'; table: string; schema?: string; rows: number; totalRows: number }
+  | { type: 'cancelling'; table: string; schema?: string }
+  | { type: 'table-done'; table: string; schema?: string; result: TransferTableResult; durationMs: number; columns: number; skippedColumns: number; batches: number; limitReached: boolean
       truncatedBy?: 'rows'|'bytes'|null }
-  | { type: 'table-error'; table: string; error: string; phase: 'create'|'read'|'truncate'|'write'; durationMs: number; rows: number }
+  | { type: 'table-error'; table: string; schema?: string; error: string; phase: 'create'|'read'|'truncate'|'write'; durationMs: number; rows: number }
   | { type: 'error'; code: string; message: string }
   | { type: 'done'; result: { results: TransferTableResult[]; totalRows: number; createdTables: number; truncatedTables: number }; durationMs: number };
 ```
+
+逐表事件与 `TransferTableResult` 的 `table` 始终是裸表名，`schema` 为可选的附加字段（仅按 schema 分组的引擎有值，SQLite 等无 schema 语义）；同一 schema 内不会重复，跨 schema 的同名表由 `schema` 区分。`tables` 选择支持裸名（匹配所有 schema 的同名表）或 `schema.table`（精确定位），大小写不敏感，留空表示全部表；目标按源 schema 对位，源无 schema 时落到目标的默认 schema。
 
 逐表顺序执行，单表失败不阻断后续表；`progress` 每批 200 行且节流到约 80ms。读取阶段最多 100,000 行（`limit` 超过 100000 返回 400 `LIMIT_OUT_OF_RANGE`）：命中行数上限以 `limitReached` + `truncatedBy: rows` 标记（部分成功）；驱动字节预算先触发时以 `truncatedBy: bytes` 标记且该表置 `error`（`TRANSFER_SOURCE_TRUNCATED`——数据不完整必须显性失败，设计见 ./38-transfer-timeout-fixes-2026-12-21.md）。`cancelling` 在取消请求已到达但当前语句尚未 settle 时发出，UI 据此显示「正在取消…」。断开连接会中止尚未发送的批次，审计仍记录已执行部分（含 `truncatedTables`）。
 

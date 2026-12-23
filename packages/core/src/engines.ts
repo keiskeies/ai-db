@@ -1025,6 +1025,36 @@ export function supportsTransactions(engine: Engine): boolean {
   return engineMeta(engine).capabilities.transactions === true;
 }
 
+/**
+ * 内部原子写入 / 一致性快照可按事务会话执行的 MySQL、PostgreSQL 协议兼容别名。
+ *
+ * 这些引擎复用 MySQL / PostgreSQL 驱动（已实现 TransactionDriver），方言 SQL 也按同一家族生成，
+ * 因此「多语句必须一起成功或一起回滚」的内部路径（流水线写入、数据对比快照、传输替换、备份恢复、一致性备份）
+ * 可以使用事务。但产品没有逐个实测它们的交互式事务语义（docs/09 §7 已注明协议别名没有独立产品/版本矩阵），
+ * 所以不放宽 `capabilities.transactions`：UI 的 /tx/begin 与 Agent 事务工具仍只开放已逐个验证的六个引擎。
+ *
+ * 放行标准：与 MySQL / PostgreSQL 同协议、复用同一事务驱动、capabilities.ddl 为真（不是只读或分析型兼容库）。
+ * 明确排除：
+ * - doris、starrocks、gbase8a：MySQL 协议但 capabilities.ddl 为 false（DDL / 事务型 DML 语义弱于 MySQL）；
+ * - duckdb：dialect 标记为 sqlite 但 capabilities.ddl 为 false，且驱动未实现 TransactionDriver；
+ * - clickhouse、tdengine、influxdb：分析 / 时序型，不提供行级事务；
+ * - cockroachdb：PostgreSQL 协议，但默认隔离级别与 PostgreSQL 不同（官方 REPEATABLE READ 默认关闭），需单独验证后再说。
+ */
+const TRANSACTIONAL_WRITE_ALIASES: ReadonlySet<Engine> = new Set<Engine>([
+  // MySQL 协议：复用 MysqlDriver 的事务实现。
+  'mariadb', 'oceanbase', 'tidb', 'polardb', 'tdsql', 'greatsql', 'goldendb',
+  // PostgreSQL 协议：复用 PostgresDriver 的事务实现。
+  'timescale', 'kingbase', 'opengauss', 'gaussdb', 'highgo', 'vastbase', 'ivorysql',
+]);
+
+/**
+ * 该引擎能否用于内部原子写入 / 一致性快照的事务会话（supportsTransactions 的真子集之外再含 14 个协议别名）。
+ * 只供 gateway 内部路径传给 beginTransaction 的 `atomicWrite` 选项使用；不代表 UI / Agent 的跨请求事务可用。
+ */
+export function supportsTransactionalWrites(engine: Engine): boolean {
+  return supportsTransactions(engine) || TRANSACTIONAL_WRITE_ALIASES.has(engine);
+}
+
 /** 追加字段时可选的类型；不支持的引擎返回空数组。 */
 export function fieldTypeOptions(engine: Engine): string[] {
   if (!addField(engine)) return [];

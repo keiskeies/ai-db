@@ -3,6 +3,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import {
   PIPELINE_STEP_KINDS,
   encodeSse,
+  pipelineStepKind,
   sseHeaders,
   validatePipelineSpec,
   type PipelineCredentialInfo,
@@ -10,6 +11,8 @@ import {
   type PipelineInfo,
   type PipelineRunInfo,
   type PipelineSpec,
+  type PipelineStepRun,
+  type PipelineStepType,
 } from '@aidb/core';
 import type { GatewayConfig } from '../config';
 import type { ConnectionManager } from '../manager';
@@ -23,8 +26,8 @@ import { requestExecution, sseWrite } from '../routes/shared';
  * 数据流处理的 REST 层。
  *
  * 运行有三条入口：界面「运行」（SSE）、界面「试运行到第 N 步」（JSON，目标端只
- * 渲染不执行）、调度器直接调用 runner（进程内，见 scheduler.ts）。三条路共用
- * 同一个 runner，行为不会漂。
+ * 渲染不执行）、调度器经进程内回调（见 server.ts 的 setPipelineRunner，调用
+ * runPipelineAndRecord → runner）。三条路共用同一个 runner，行为不会漂。
  */
 
 const ah =
@@ -41,10 +44,14 @@ function notFound(message: string, code: string): Error {
   return Object.assign(new Error(message), { code, status: 404 });
 }
 
-function readSpec(value: unknown): PipelineSpec {
+function readSpec(store: Store, value: unknown, fallbackConnectionId?: string): PipelineSpec {
   if (!value || typeof value !== 'object') throw badRequest('缺少流水线定义 spec');
   const spec = value as PipelineSpec;
-  const issues = validatePipelineSpec(spec);
+  // db.query 的只读分类要按步骤所连连接的方言做（PG 美元引用 / MySQL 反斜杠字符串）。
+  const issues = validatePipelineSpec(spec, {
+    engineFor: (connectionId) => store.getConnection(connectionId)?.engine,
+    engine: fallbackConnectionId ? store.getConnection(fallbackConnectionId)?.engine : undefined,
+  });
   if (issues.length) throw badRequest(`流水线定义有问题：${issues.map((issue) => issue.message).join('；')}`, 'PIPELINE_SPEC_INVALID', issues[0]?.message);
   return spec;
 }
@@ -66,35 +73,34 @@ export interface ExecuteOptions {
   executionId?: string;
   /** 定时任务用调度时刻作为批次时间，同一批次重跑得到同样的窗口。 */
   batchAt?: string;
-  /** 试运行不落历史、不回写断点，也不记写入审计。 */
+  /** 试运行/预览只在内存里跑，不落历史、不回写断点，也不记写入审计。 */
   record?: boolean;
 }
+
+type ActiveSlot = { aborted: boolean; controller: AbortController };
+/**
+ * 正在运行的流水线（按 pipeline.id 的全进程互斥表）。
+ *
+ * 之前这张表是 HTTP 路由闭包里的局部变量，调度器直接调 runPipelineAndRecord 完全绕过，
+ * 同一条流水线可以同时被定时任务和界面 /stream 跑，replace 的 TRUNCATE 与另一份的 INSERT
+ * 交错。现在把互斥与取消信号下沉到 runPipelineAndRecord，HTTP 与调度器（以及 Agent）共用同一份。
+ */
+const ACTIVE = new Map<string, ActiveSlot>();
 
 export function createPipelinesRouter(deps: PipelinesDeps): Router {
   const { store, manager, config } = deps;
   const router = Router();
-  /** 正在运行的流水线：同一条不并发跑，取消靠这里传信号。 */
-  const active = new Map<string, { aborted: boolean; controller: AbortController }>();
 
   const requireEnabled = () => {
     if (store.getSettings().features.pipelines !== true) throw badRequest('数据流处理功能已在设置里关闭', 'PIPELINE_FEATURE_DISABLED');
   };
 
   const execute = async (pipeline: PipelineInfo, options: ExecuteOptions): Promise<PipelineRunInfo> => {
-    if (active.has(pipeline.id)) throw Object.assign(new Error('这条流水线正在运行'), { code: 'PIPELINE_BUSY', status: 409 });
-    const slot = { aborted: false, controller: new AbortController() };
-    active.set(pipeline.id, slot);
+    // 互斥检查与占位 now 在 runPipelineAndRecord 里完成；这里只负责执行 id 的生命周期。
     const executionId = options.executionId ?? randomUUID();
-    const signal = options.signal ? AbortSignal.any([options.signal, slot.controller.signal]) : slot.controller.signal;
     try {
-      return await runPipelineAndRecord(deps, pipeline, {
-        ...options,
-        signal,
-        executionId,
-        shouldAbort: () => slot.aborted || options.shouldAbort?.() === true,
-      });
+      return await runPipelineAndRecord(deps, pipeline, { ...options, executionId });
     } finally {
-      active.delete(pipeline.id);
       manager.releaseExecution(executionId);
     }
   };
@@ -114,7 +120,13 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
   }));
 
   router.post('/validate', (req, res) => {
-    res.json({ issues: validatePipelineSpec(req.body?.spec ?? { version: 1, steps: [] }) });
+    const connectionId = typeof req.body?.connectionId === 'string' ? req.body.connectionId : undefined;
+    res.json({
+      issues: validatePipelineSpec(req.body?.spec ?? { version: 1, steps: [] }, {
+        engineFor: (id) => store.getConnection(id)?.engine,
+        engine: connectionId ? store.getConnection(connectionId)?.engine : undefined,
+      }),
+    });
   });
 
   router.get('/credentials', (_req, res) => {
@@ -155,7 +167,7 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
       description: typeof body.description === 'string' ? body.description : undefined,
       connectionId: typeof body.connectionId === 'string' ? body.connectionId : undefined,
       database: typeof body.database === 'string' ? body.database : undefined,
-      spec: readSpec(body.spec),
+      spec: readSpec(store, body.spec, typeof body.connectionId === 'string' ? body.connectionId : undefined),
     });
     res.status(201).json({ pipeline });
   });
@@ -174,7 +186,10 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
       description: typeof body.description === 'string' ? body.description : existing.description,
       connectionId: typeof body.connectionId === 'string' ? body.connectionId : existing.connectionId,
       database: typeof body.database === 'string' ? body.database : existing.database,
-      spec: body.spec === undefined ? existing.spec : readSpec(body.spec),
+      spec:
+        body.spec === undefined
+          ? existing.spec
+          : readSpec(store, body.spec, typeof body.connectionId === 'string' ? body.connectionId : existing.connectionId),
       enabled: body.enabled === undefined ? existing.enabled : Boolean(body.enabled),
     });
     res.json({ pipeline });
@@ -240,7 +255,7 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
     requireEnabled();
     const pipeline = mustGet(req.params.id);
     const body = (req.body ?? {}) as Record<string, unknown>;
-    if (active.has(pipeline.id)) throw Object.assign(new Error('这条流水线正在运行'), { code: 'PIPELINE_BUSY', status: 409 });
+    if (ACTIVE.has(pipeline.id)) throw Object.assign(new Error('这条流水线正在运行'), { code: 'PIPELINE_BUSY', status: 409 });
     res.writeHead(200, sseHeaders());
     res.flushHeaders?.();
     let closed = false;
@@ -285,7 +300,7 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
   }));
 
   router.post('/:id/cancel', (req, res) => {
-    const slot = active.get(req.params.id);
+    const slot = ACTIVE.get(req.params.id);
     if (slot) {
       slot.aborted = true;
       slot.controller.abort();
@@ -296,28 +311,109 @@ export function createPipelinesRouter(deps: PipelinesDeps): Router {
   return router;
 }
 
-/** 调度器复用：不经过 HTTP，直接跑并落历史与断点。 */
+/**
+ * 预检失败（定义不合格或功能开关关闭）时补一个与 runner 同形的失败运行：
+ * 历史、审计、SSE 终态事件都照常落，界面不会只剩一条没有终态的 error 事件。
+ */
+function preflightFailureRun(pipeline: PipelineInfo, options: ExecuteOptions, err: PipelineError, started: number): PipelineRunInfo {
+  const raw = (pipeline.spec as unknown as { steps?: unknown } | undefined)?.steps;
+  const source: unknown[] = Array.isArray(raw) ? raw : [];
+  const batchAt = options.batchAt ?? new Date().toISOString();
+  const startedAt = new Date(started).toISOString();
+  const finishedAt = new Date().toISOString();
+  const steps: PipelineStepRun[] = source.map((entry, index): PipelineStepRun => {
+    const step = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+    const id = typeof step.id === 'string' && step.id ? step.id : `step-${index + 1}`;
+    // 坏数据里的未知类型按原样记下来，不假装它是某个合法步骤。
+    const type = (typeof step.type === 'string' ? step.type : 'map') as PipelineStepType;
+    return {
+      id,
+      type,
+      label: typeof step.label === 'string' && step.label.trim() ? step.label.trim() : id,
+      role: pipelineStepKind(type)?.role ?? 'transform',
+      status: 'pending',
+    };
+  });
+  return {
+    id: randomUUID(),
+    pipelineId: pipeline.id,
+    pipelineName: pipeline.name,
+    trigger: options.trigger,
+    status: 'error',
+    batchAt,
+    startedAt,
+    finishedAt,
+    durationMs: new Date(finishedAt).getTime() - started,
+    rowsIn: 0,
+    rowsOut: 0,
+    error: err.message,
+    message: err.message,
+    steps,
+  };
+}
+
 /**
  * 跑一条流水线并落库：历史、断点、审计都集中在这里，REST 与调度器共用，
  * 避免两条路径的记录方式漂开。断点只在成功时前进，失败保留旧水位。
  */
 export async function runPipelineAndRecord(deps: PipelinesDeps, pipeline: PipelineInfo, options: ExecuteOptions): Promise<PipelineRunInfo> {
   const { store, manager, config } = deps;
+  // 同一 pipeline 全进程互斥：HTTP /stream、/run、/trial 与调度器（server.ts → 本函数）共用。
+  // busy 检查必须在任何 await 之前，占位必须同步完成，否则两个并发请求都能通过检查。
+  if (ACTIVE.has(pipeline.id)) throw Object.assign(new Error('这条流水线正在运行'), { code: 'PIPELINE_BUSY', status: 409 });
+  const slot: ActiveSlot = { aborted: false, controller: new AbortController() };
+  ACTIVE.set(pipeline.id, slot);
+  const generatedExecutionId = options.executionId ? undefined : randomUUID();
+  const executionId = options.executionId ?? generatedExecutionId!;
+  const signal = options.signal ? AbortSignal.any([options.signal, slot.controller.signal]) : slot.controller.signal;
+  // signal 一 abort（断连 / 超时 / /cancel）就点名取消当前执行，让驱动层的看门狗与断连逻辑真正停下。
+  // 与 requestExecution / server.ts 的既有监听是幂等的（cancelExecution 只是 Set.add + 标记）。
+  const onAbort = () => manager.cancelExecution(executionId);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
   const started = Date.now();
-  const outcome = await runPipeline({ store, manager, config }, {
-    pipeline,
-    trigger: options.trigger,
-    params: options.params,
-    previewOnly: options.previewOnly,
-    batchAt: options.batchAt,
-    uptoIndex: options.uptoIndex,
-    onEvent: options.onEvent,
-    shouldAbort: options.shouldAbort,
-    signal: options.signal,
-    executionId: options.executionId,
-  });
+  let outcome: Awaited<ReturnType<typeof runPipeline>>;
+  try {
+    outcome = await runPipeline({ store, manager, config }, {
+      pipeline,
+      trigger: options.trigger,
+      params: options.params,
+      previewOnly: options.previewOnly,
+      batchAt: options.batchAt,
+      uptoIndex: options.uptoIndex,
+      onEvent: options.onEvent,
+      shouldAbort: () => slot.aborted || options.shouldAbort?.() === true,
+      signal,
+      executionId,
+    });
+  } catch (err) {
+    if (!(err instanceof PipelineError) || (err.code !== 'PIPELINE_SPEC_INVALID' && err.code !== 'PIPELINE_FEATURE_DISABLED')) throw err;
+    // 预检失败（旧库里的坏 spec / 功能开关被关掉）发生在 runner 建 run 之前，以前直接抛给路由：
+    // /stream 只剩一条 error 事件、没有 done，rest 返回 500，历史与审计也留不下痕迹。
+    // 这里把预检失败补成一次「已失败的运行」：发出标准事件、落历史与审计，再照常返回 run。
+    const failed = preflightFailureRun(pipeline, options, err, started);
+    const emit = async (event: PipelineEvent) => {
+      options.onEvent?.(event);
+      if (options.onEvent) await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    await emit({
+      type: 'run-start',
+      runId: failed.id,
+      pipelineId: pipeline.id,
+      batchAt: failed.batchAt,
+      steps: failed.steps.map((step) => ({ id: step.id, label: step.label, type: step.type })),
+    });
+    await emit({ type: 'done', run: failed, durationMs: failed.durationMs ?? 0 });
+    outcome = { run: failed, state: {} };
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    if (ACTIVE.get(pipeline.id) === slot) ACTIVE.delete(pipeline.id);
+    if (generatedExecutionId) manager.releaseExecution(generatedExecutionId);
+  }
   const run = outcome.run;
-  if (options.record === false || options.trigger === 'trial') return run;
+  // 只有「预览/试运行」跳过记录；trial 传 execute:true 是真实写入，必须像 /run 一样
+  // 记历史、推进状态、写审计，否则执行过的写操作事后无法追溯。
+  if (options.record === false || options.previewOnly === true) return run;
   store.recordPipelineRun(run);
   if (run.status === 'ok') {
     store.setPipelineState(pipeline.id, outcome.state);
@@ -337,44 +433,4 @@ export async function runPipelineAndRecord(deps: PipelinesDeps, pipeline: Pipeli
     meta: { pipeline: pipeline.name, pipelineId: pipeline.id, runId: run.id, steps: run.steps.length, rows: run.rowsOut, error: run.error },
   });
   return run;
-}
-
-/**
- * 自动化任务（type='pipeline'）的执行体：按列表顺序依次跑选中的流水线。
- *
- * 一条失败不中断后面的流水线——定时窗口里丢一整批数据的代价，通常比跳过一条
- * 有问题的大。失败条数会带回任务状态，界面上能看到「2/3 成功」。
- */
-export async function runPipelinesForJob(deps: PipelinesDeps, pipelineIds: string[], batchAt: string): Promise<{ ok: number; failed: number; message: string }> {
-  if (deps.store.getSettings().features.pipelines !== true) return { ok: 0, failed: pipelineIds.length, message: '数据流处理功能已在设置里关闭' };
-  let ok = 0;
-  let failed = 0;
-  const parts: string[] = [];
-  let firstError: string | undefined;
-  for (const id of pipelineIds) {
-    const pipeline = deps.store.getPipeline(id);
-    if (!pipeline) {
-      failed += 1;
-      firstError = firstError ?? '有流水线已被删除';
-      parts.push('已删除的流水线：不存在');
-      continue;
-    }
-    // 启停属于「自动化任务」这一层，流水线只是定义；不在这里二次判断，避免两处开关。
-    try {
-      const run = await runPipelineAndRecord(deps, pipeline, { trigger: 'scheduled', batchAt });
-      if (run.status === 'ok') {
-        ok += 1;
-        parts.push(`${pipeline.name}：${run.message ?? `${run.rowsOut ?? 0} 行`}`);
-      } else {
-        failed += 1;
-        firstError = firstError ?? `${pipeline.name}：${run.error ?? '失败'}`;
-        parts.push(`${pipeline.name}：失败（${run.error ?? '未知原因'}）`);
-      }
-    } catch (err: any) {
-      failed += 1;
-      firstError = firstError ?? `${pipeline.name}：${err?.message ?? '运行失败'}`;
-      parts.push(`${pipeline.name}：${err?.message ?? '运行失败'}`);
-    }
-  }
-  return { ok, failed, message: `${ok}/${pipelineIds.length} 条成功｜${parts.join('；')}`.slice(0, 500) };
 }

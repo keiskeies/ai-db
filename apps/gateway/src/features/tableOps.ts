@@ -51,8 +51,8 @@ function splitStatements(sql: string): string[] {
     .map((item) => (item.endsWith(';') ? item : `${item};`));
 }
 
-async function ensureUnusedName(manager: ConnectionManager, connectionId: string, database: string | undefined, name: string): Promise<void> {
-  const schemas = await manager.schema(connectionId, database, true);
+async function ensureUnusedName(manager: ConnectionManager, connectionId: string, database: string | undefined, name: string, opts: TableOpOptions = {}): Promise<void> {
+  const schemas = await manager.schema(connectionId, database, true, undefined, { signal: opts.signal, executionId: opts.executionId });
   const exists = schemas.some((schema) => schema.tables.some((table) => table.name.toLowerCase() === name.toLowerCase()));
   if (exists) throw Object.assign(new Error(`对象已存在：${name}`), { code: 'ALREADY_EXISTS', status: 409 });
 }
@@ -69,10 +69,15 @@ function toColumnDefs(columns: NonNullable<Awaited<ReturnType<ConnectionManager[
   }));
 }
 
-export async function runTableOp(store: Store, manager: ConnectionManager, input: TableOpInput): Promise<TableOpResult> {
+export interface TableOpOptions {
+  signal?: AbortSignal;
+  executionId?: string;
+}
+
+export async function runTableOp(store: Store, manager: ConnectionManager, input: TableOpInput, opts: TableOpOptions = {}): Promise<TableOpResult> {
   const conn = store.getConnection(input.connectionId);
   if (!conn) throw Object.assign(new Error('连接不存在'), { code: 'CONNECTION_NOT_FOUND', status: 404 });
-  const { table } = await manager.findTable(input.connectionId, input.database, input.table);
+  const { table } = await manager.findTable(input.connectionId, input.database, input.table, { signal: opts.signal, executionId: opts.executionId });
   const schema = engineUsesSchema(conn.engine) ? table.schema ?? input.schema : undefined;
   const target = table.name;
   const isView = table.type === 'view';
@@ -85,6 +90,8 @@ export async function runTableOp(store: Store, manager: ConnectionManager, input
           allowMulti: false,
           autoLimit: false,
           actor: 'user',
+          signal: opts.signal,
+          executionId: opts.executionId,
         });
         const row = batch.sets[0]?.rows?.[0] ?? [];
         const ddl = String(row[row.length - 1] ?? '');
@@ -119,12 +126,12 @@ export async function runTableOp(store: Store, manager: ConnectionManager, input
     if (isView) throw Object.assign(new Error('当前引擎暂不支持重命名视图'), { code: 'UNSUPPORTED', status: 400 });
     const newName = cleanName(input.newName, '新表名');
     if (newName.toLowerCase() === target.toLowerCase()) throw Object.assign(new Error('新表名与原表名相同'), { code: 'INVALID_INPUT', status: 400 });
-    await ensureUnusedName(manager, input.connectionId, input.database, newName);
+    await ensureUnusedName(manager, input.connectionId, input.database, newName, opts);
     statements = [buildRenameTable(conn.engine, target, newName, schema)];
   } else if (input.op === 'duplicate') {
     const newName = cleanName(input.newName, '新表名');
     if (newName.toLowerCase() === target.toLowerCase()) throw Object.assign(new Error('新表名与原表名相同'), { code: 'INVALID_INPUT', status: 400 });
-    await ensureUnusedName(manager, input.connectionId, input.database, newName);
+    await ensureUnusedName(manager, input.connectionId, input.database, newName, opts);
     const columns = toColumnDefs(table.columns ?? []);
     if (!columns.length) throw Object.assign(new Error('无法读取列结构'), { code: 'EMPTY_SCHEMA', status: 400 });
     const indexes = (table.indexes ?? [])
@@ -147,7 +154,7 @@ export async function runTableOp(store: Store, manager: ConnectionManager, input
     if (isView) throw Object.assign(new Error('视图不能清空'), { code: 'UNSUPPORTED', status: 400 });
     statements = [buildTruncate(conn.engine, target, schema)];
     if (conn.engine === 'sqlite' && (table.columns ?? []).some((column) => column.autoIncrement)) {
-      statements.push(`DELETE FROM sqlite_sequence WHERE name = ${quoteLiteral(target)}`);
+      statements.push(`DELETE FROM sqlite_sequence WHERE name = ${quoteLiteral(target, conn.engine)}`);
     }
     risk = 'destructive';
   } else if (input.op === 'empty') {
@@ -184,6 +191,8 @@ export async function runTableOp(store: Store, manager: ConnectionManager, input
     autoLimit: false,
     timeoutMs: store.getSettings().queryTimeoutMs,
     actor: 'user',
+    signal: opts.signal,
+    executionId: opts.executionId,
   });
   store.addAudit({
     actor: 'user',

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { applyCapabilityDefaults, type Capability, type CapabilityField } from '@aidb/core';
+import { applyCapabilityDefaults, fieldVisible, type Capability, type CapabilityField } from '@aidb/core';
 import { useApp } from '../../store';
 import { DatabaseSelect, useDatabaseTables } from '../DatabaseSelect';
 import { Select, Option } from '../ui';
@@ -58,11 +58,6 @@ export interface CapabilityFormProps {
    * 取值仍由 `values` 携带，只是不在这里出控件。
    */
   omit?: string[];
-}
-
-function visible(field: CapabilityField, values: Record<string, unknown>): boolean {
-  if (!field.showWhen) return true;
-  return values[field.showWhen.field] === field.showWhen.equals;
 }
 
 /** 表格选择器：依赖同表单的 connection + database。 */
@@ -153,7 +148,7 @@ export function CapabilityForm({
   const fields = useMemo(
     () =>
       capability.fields.filter((field) => {
-        if (!visible(field, values)) return false;
+        if (!fieldVisible(field, values)) return false;
         if (field.advanced && !showAdvanced) return false;
         // 连接固定绑定时不渲染连接字段，避免用户误改到别的库
         if (field.type === 'connection' && connectionId) return false;

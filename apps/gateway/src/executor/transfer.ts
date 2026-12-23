@@ -60,7 +60,16 @@ export const managePipelineTool = defineTool('manage_pipeline', async (call, ctx
     return ok(started, `${list.length} 条数据流`, { pipelines: list });
   }
 
-  const specIssues = (value: unknown) => validatePipelineSpec(value, { strictParams: true });
+  // 校验 db.query 的只读 SQL 要按步骤连接的真实方言（PG 美元引用 / MySQL 反斜杠字符串）。
+  const specIssues = (value: unknown) => {
+    const spec = value as PipelineSpec | undefined;
+    const pipelineConnectionId = typeof a.connectionId === 'string' ? a.connectionId : undefined;
+    return validatePipelineSpec(spec, {
+      strictParams: true,
+      engineFor: (connectionId) => s.store.getConnection(connectionId)?.engine,
+      engine: pipelineConnectionId ? s.store.getConnection(pipelineConnectionId)?.engine : undefined,
+    });
+  };
 
   if (action === 'validate') {
     const issues = specIssues(a.spec);

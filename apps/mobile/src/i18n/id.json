@@ -635,5 +635,6 @@
   "默认跟随系统语言，切换后立即生效并保存在本机。": "Secara default, ini mengikuti bahasa sistem, yang berlaku segera setelah peralihan dan disimpan di mesin lokal.",
   "（当前设备）": "(perangkat saat ini)",
   "（当前：{0}）": "(saat ini: {0})",
-  "；主题只保存在本机。": "; tema disimpan hanya di perangkat ini."
+  "；主题只保存在本机。": "; tema disimpan hanya di perangkat ini.",
+  "谓词未能拆出，数字是整表行数上限": "Predikatnya tidak dapat diekstraksi, sehingga angka tersebut merupakan batas atas seluruh tabel"
 }

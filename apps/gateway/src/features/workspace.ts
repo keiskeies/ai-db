@@ -1,5 +1,5 @@
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type {
   BenchQuestion,
   ConnectionConfig,
@@ -28,6 +28,7 @@ import {
 import type { ArtifactInfo } from '@aidb/core';
 import type { Store } from '../store';
 import type { GatewayConfig } from '../config';
+import { briefPathForDatabase } from './databaseBrief';
 
 /**
  * 工作区包（docs/28 E1）的网关执行器：从 store 读出现状组成 manifest，
@@ -67,9 +68,7 @@ function keyToIdMap(store: Store): Map<string, string> {
 
 function briefPathOf(home: string, connection: ConnectionConfig, database?: string): string {
   // 与 databaseBrief.defaultBriefPath 保持一致：context/<connId>/<db>/AI_DB.md。
-  const safe = (value: string) => String(value || 'default').replace(/[^\w.-]+/g, '_').slice(0, 80) || 'default';
-  const dbSegment = connection.database ? safe(connection.database.replace(/\.(sqlite3?|db|duckdb)$/i, '')) : 'default';
-  return join(home, 'context', safe(connection.id), dbSegment, 'AI_DB.md');
+  return briefPathForDatabase(home, connection, database ?? connection.database);
 }
 
 export function buildWorkspaceManifest(store: Store, config: GatewayConfig): WorkspaceManifest {
@@ -131,12 +130,13 @@ export function buildWorkspaceManifest(store: Store, config: GatewayConfig): Wor
 
   const aiDb: WorkspaceManifest['aiDb'] = [];
   for (const connection of connections) {
-    const brief = store.getDatabaseBrief(connection.id);
-    if (!brief) continue;
-    try {
-      aiDb.push({ connectionKey: connectionKeyOfConfig(connection), database: brief.database, content: readFileSync(brief.path, 'utf8') });
-    } catch {
-      /* brief 文件缺失时不进包 */
+    // 一个连接可以有多份 brief（会话切过不同 database）：逐条导出，不能只取默认库那条。
+    for (const brief of store.listDatabaseBriefs(connection.id)) {
+      try {
+        aiDb.push({ connectionKey: connectionKeyOfConfig(connection), database: brief.database, content: readFileSync(brief.path, 'utf8') });
+      } catch {
+        /* brief 文件缺失时不进包 */
+      }
     }
   }
 
@@ -186,8 +186,7 @@ function buildImportContext(store: Store, config: GatewayConfig): Parameters<typ
   }));
   const aiDb: Array<{ connectionKey: string; database?: string; content: string }> = [];
   for (const connection of connections) {
-    const brief = store.getDatabaseBrief(connection.id);
-    if (brief) {
+    for (const brief of store.listDatabaseBriefs(connection.id)) {
       try {
         const content = readFileSync(brief.path, 'utf8');
         aiDb.push({ connectionKey: connectionKeyOfConfig(connection), database: brief.database, content });
@@ -229,6 +228,7 @@ function writeWorkspaceAiDb(store: Store, config: GatewayConfig, connectionKey: 
   const connection = store.listConnections().find((item) => connectionKeyOfConfig(item) === connectionKey);
   if (!connection) return;
   const path = briefPathOf(config.home, connection, database);
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content, 'utf8');
   store.saveDatabaseBrief({
     connectionId: connection.id,
@@ -244,8 +244,9 @@ function removeWorkspaceAiDb(store: Store, config: GatewayConfig, connectionKey:
   if (!connection) return;
   const record = store.getDatabaseBrief(connection.id, database);
   if (record) {
-    store.saveDatabaseBrief({ ...record, path: record.path });
+    try { rmSync(record.path, { force: true }); } catch { /* 文件已不在：注册记录照样要删 */ }
   }
+  store.deleteDatabaseBrief(connection.id, database ?? connection.database);
 }
 
 export function applyWorkspaceImport(

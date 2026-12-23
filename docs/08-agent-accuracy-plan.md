@@ -719,6 +719,20 @@ Prompt 会把它们渲染为独立的 `Anti-patterns (hard constraints)` 段。
 `TABLE_DISABLED`；`search_objects` 的结果会过滤掉禁用表（实测搜索 `trade pay` 返回 0 条，
 而搜索 `pay` / `trade` 仍返回其它可用表）；`sample_rows` 等按 `table` 参数在单测中覆盖。
 
+禁用列（F-CTX-2）走同一层闸门：`run_sql` 里以 `table.column`、`db.table.column` 或
+`alias.column`（别名取自 `FROM`/`JOIN` 表别名并还原到表名）形式出现的禁用列返回 `COLUMN_DISABLED`
+（未到达数据库）；未限定的裸列不从 SQL 文本判断归属，由 schema 裁剪与列参数工具兜底。
+`inspect_schema` / `sample_rows` / `profile_column` 的列级结果被裁剪，`search_objects` 返回的列
+也跳过禁用列；仪表板保存/预览/刷新/生成与精度评测共用同一列闸门。列禁用是**上下文
+边界的提示词 + 读路径过滤**，不替代数据库账号权限，UI 的「列」页签已写明这条边界。
+执行层接入范围：主 Agent、出站 MCP 桥、图表卡解读、报告生成、`/fix` 体检与手动修复步骤
+共用 `evaluateContextGuard`；`audit_database` 也按 `disabledColumns` 裁剪 findings 与建议 SQL；
+术语表/示例 SQL/召回记忆仍不按禁用列做文本过滤——详见 docs/04「禁用列与禁用表走同一道执行层闸门」。
+
+AI_DB.md 同样跟随上下文（F-CTX-5）：`/init` 用当前禁用清单裁剪 schema 后才生成；注入前
+`loadBrief` 再按当前 bundle 洗一遍已落盘文本（auto/manual 段落、inventory 指纹、frontmatter
+分档表），所以 `/init` 之后才禁用的对象不会经由 brief 回到提示词；原文没有禁用对象时字节不变。
+
 旁路测试（2026-10-29，实库）：
 
 | 路径 | 结果 |
@@ -729,7 +743,10 @@ Prompt 会把它们渲染为独立的 `Anti-patterns (hard constraints)` 段。
 | `schema_diff` / `transfer_data` 不传 `tables` | `TABLE_SCOPE_REQUIRED`，禁止整库扫描 |
 | `recon_data` 嵌套 `left.table` | `TABLE_DISABLED` |
 | `audit_database` | 入口跳过禁用表：116 表库禁用 1 张后 `tablesChecked=115`，payload 无禁用表名 |
-| 聚合结果 | 递归脱敏，findings 中带禁用表标识的对象被移除 |
+| 聚合结果 | 递归脱敏（`filterDisabledObjects`），findings 中带禁用表标识的对象被移除；禁用列不进 findings / 建议 SQL |
+| 禁用列 `SELECT u.salary`（限定列/别名） | `COLUMN_DISABLED`，未到达数据库 |
+| 禁用列裸列 `SELECT salary FROM users` | 文本不判断归属：靠 schema 裁剪让模型看不到该列；模型若已知列名仍可能读出 |
+| 工作区导出 | `aiDb` 按连接下全部 `database_briefs` 逐库导出（含非默认库），`briefPathOf` 按 database 定路径 |
 
 原始输出：`.tools/probes/bench-anti.log`、`disabled-tools.test.ts`（本地取证/单测）。
 

@@ -719,6 +719,7 @@ export class AgentRepo {
     refTable: string;
     refColumn: string;
     description?: string | null;
+    enabled?: boolean;
   }): AgentContextEntry {
     const database = input.database ?? '';
     const now = iso();
@@ -729,7 +730,8 @@ export class AgentRepo {
       [input.connectionId, database, input.table.trim(), input.column.trim(), input.refTable.trim(), input.refColumn.trim()],
     );
     if (existing) {
-      this.db.exec('UPDATE agent_context SET description = ?, updated_at = ? WHERE id = ?', [
+      this.db.exec('UPDATE agent_context SET enabled = ?, description = ?, updated_at = ? WHERE id = ?', [
+        input.enabled === undefined ? existing.enabled : input.enabled ? 1 : 0,
         input.description === undefined ? existing.description : input.description,
         now,
         existing.id,
@@ -739,8 +741,8 @@ export class AgentRepo {
     const id = randomUUID();
     this.db.exec(
       `INSERT INTO agent_context (id,connection_id,database_name,kind,table_name,column_name,ref_table,ref_column,enabled,alias,description,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,?,?,1,NULL,?,?,?)`,
-      [id, input.connectionId, database, 'relation', input.table.trim(), input.column.trim(), input.refTable.trim(), input.refColumn.trim(), input.description ?? null, now, now],
+       VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?,?)`,
+      [id, input.connectionId, database, 'relation', input.table.trim(), input.column.trim(), input.refTable.trim(), input.refColumn.trim(), input.enabled === false ? 0 : 1, input.description ?? null, now, now],
     );
     return this.rowToAgentContext(this.db.one<AgentContextRow>('SELECT * FROM agent_context WHERE id = ?', [id])!);
   }

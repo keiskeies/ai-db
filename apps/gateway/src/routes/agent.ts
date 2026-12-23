@@ -16,9 +16,11 @@ import {
   type MemoryCandidate,
   type PermissionMode,
   type ProviderKind,
+  type ToolCall,
 } from '@aidb/core';
 import { readAttachment, saveAttachment } from '../attachments';
 import type { AgentHost } from '../agentHost';
+import { evaluateContextGuard, filterDisabledObjects } from '../agentContextGuard';
 import { safeFetch } from '../egress';
 import {
   ah,
@@ -26,6 +28,7 @@ import {
   str,
   obj,
   num,
+  requestExecution,
   type ApiDeps,
 } from './shared';
 
@@ -183,11 +186,37 @@ export function createAgentRouter(deps: ApiDeps): Router {
           }
         }
       }
-      const result = await executor.execute(call, {
-        sessionId: typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : 'mcp',
-        connectionId: typeof body.connectionId === 'string' ? body.connectionId : undefined,
-        database: typeof body.database === 'string' ? body.database : undefined,
-      });
+      // 业务上下文（表/列禁用）与主 Agent 回合共用同一守卫：MCP 桥不能绕过禁用表/列。
+      const contextBundle = riskConn ? store.agentContextBundle(riskConn.id, riskConn.database) : undefined;
+      const contextDb = riskConn?.database?.toLowerCase() ?? '';
+      const guardDb = String(args.database ?? body.database ?? riskConn?.database ?? '').toLowerCase();
+      const guardScoped = !contextDb || !guardDb || guardDb === contextDb;
+      const guard = evaluateContextGuard(call as ToolCall, contextBundle, guardScoped);
+      if (guard.blocked) {
+        auditMcp('error', risk, typeof args.sql === 'string' ? args.sql : undefined, {
+          connectionId: riskConnId,
+          error: guard.blocked.error?.code,
+          summary: guard.blocked.summary,
+        });
+        // 顶层 error 与 result.error 同源：桌面 request() 只读顶层 error。
+        res.status(400).json({ result: guard.blocked, error: guard.blocked.error });
+        return;
+      }
+      const execution = requestExecution(manager, res);
+      let result: Awaited<ReturnType<typeof executor.execute>>;
+      try {
+        result = filterDisabledObjects(call as ToolCall, await executor.execute(call, {
+          sessionId: typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : 'mcp',
+          connectionId: typeof body.connectionId === 'string' ? body.connectionId : undefined,
+          database: typeof body.database === 'string' ? body.database : undefined,
+          disabledTables: guard.disabledTables,
+          disabledColumns: guard.disabledColumns,
+          signal: execution.signal,
+          executionId: execution.executionId,
+        }), guard.disabledTables, guard.disabledColumns);
+      } finally {
+        execution.release();
+      }
       auditMcp(result.ok ? 'ok' : 'error', risk, typeof args.sql === 'string' ? args.sql : undefined, {
         connectionId: riskConnId,
         error: result.error?.code,
@@ -228,7 +257,27 @@ export function createAgentRouter(deps: ApiDeps): Router {
         }
       }
       const call = { id: `insight-${Date.now()}`, name: mode === 'analyze' ? 'analyze_chart' : 'forecast_chart', args };
-      const result = await executor.execute(call, { sessionId: 'chart-insight', connectionId, database: str(body.database) });
+      const insightConn = store.getConnection(connectionId);
+      const insightBundle = insightConn ? store.agentContextBundle(insightConn.id, insightConn.database) : undefined;
+      const insightDb = str(body.database) ?? insightConn?.database ?? '';
+      const insightScoped = !insightConn?.database || !insightDb || insightDb.toLowerCase() === insightConn.database.toLowerCase();
+      const insightGuard = evaluateContextGuard(call as ToolCall, insightBundle, insightScoped);
+      if (insightGuard.blocked) {
+        res.status(400).json({ result: insightGuard.blocked, error: insightGuard.blocked.error });
+        return;
+      }
+      const insightExecution = requestExecution(manager, res);
+      let rawResult: Awaited<ReturnType<typeof executor.execute>>;
+      try {
+        rawResult = await executor.execute(call, {
+          sessionId: 'chart-insight', connectionId, database: str(body.database),
+          disabledTables: insightGuard.disabledTables, disabledColumns: insightGuard.disabledColumns,
+          signal: insightExecution.signal, executionId: insightExecution.executionId,
+        });
+      } finally {
+        insightExecution.release();
+      }
+      const result = filterDisabledObjects(call as ToolCall, rawResult, insightGuard.disabledTables, insightGuard.disabledColumns);
       // 失败时顶层 error 与 result.error 同源：桌面 request() 只读顶层 error，人话提示不能丢。
       res.status(result.ok ? 200 : 400).json(result.ok ? { result } : { result, error: result.error });
     }),
@@ -646,6 +695,8 @@ export function createAgentRouter(deps: ApiDeps): Router {
       column,
       refTable,
       refColumn,
+      // F-CTX-4：关系级开关可单独关闭（关闭后 bundleAgentContext 不再把该关系给模型）。
+      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
       description: body.description === null ? null : str(body.description),
     });
     res.json({ entry });

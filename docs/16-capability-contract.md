@@ -234,7 +234,11 @@ export interface CapabilityField {
   hint?: string;
   /** 高级字段，UI 默认折叠。 */
   advanced?: boolean;
-  /** 字段之间的可见性依赖，如 { field: 'op', equals: 'rename' } 表示只在 op=rename 时显示。 */
+  /**
+   * 字段之间的可见性依赖，如 { field: 'op', equals: 'rename' } 表示只在 op=rename 时显示。
+   * `equals` 可以是单个标量、标量数组（任一命中即可见，如 users.name：`['create','drop','grant']`），
+   * 或字符串 `'__any'`（依赖字段 trim 后非空即可见）。
+   */
   showWhen?: { field: string; equals: unknown };
   /**
    * 迁移期的旧字段名。契约统一用 Agent 工具的命名（`sourceConnectionId`），
@@ -419,7 +423,7 @@ function capabilityPromptBlock(): string {
 
 #### 3.5.2 REST：参数校验
 
-新增 `validateCapabilityInput(capability, body)` 于 `packages/core/src/capabilities/validate.ts`：
+新增 `validateCapabilityInput(capability, body)` 于 `packages/core/src/capabilities/validate.ts`；部分更新（如 `PUT /jobs/:id`）用 `validateCapabilityPatch(capability, patch, current)`：只校验请求里出现的字段，未出现的沿用 `current`，可见性与跨字段约束按合并后的取值判断，返回值只含本次改动的字段。共享的 `fieldVisible(field, values)` 同时被服务端校验与 `CapabilityForm` 使用，`showWhen.equals` 支持单值、标量数组（任一命中）与 `'__any'`（非空）。
 
 ```ts
 export interface CapabilityValidation {

@@ -1,6 +1,6 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
-import { encodeSse, engineMeta, isSqlEngine, sseHeaders, type TableMaintenanceAction } from '@aidb/core';
-import { getCapability, validateCapabilityInput, type CapabilityId } from '@aidb/core';
+import { encodeSse, engineMeta, isSqlEngine, splitStatements, sseHeaders, type TableMaintenanceAction } from '@aidb/core';
+import { getCapability, validateCapabilityInput, validateCapabilityPatch, type CapabilityId } from '@aidb/core';
 import type { GatewayConfig } from '../config';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
@@ -116,6 +116,7 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     '/databases/ops',
     '/tables/ops',
     '/data/replace',
+    '/search',
     '/schema/compare',
     '/schema/sync',
     '/transfer',
@@ -162,14 +163,19 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       if (!connectionId || !database) throw Object.assign(new Error('connectionId 与 database 必填'), { code: 'INVALID_INPUT', status: 400 });
       const ops: DatabaseOp[] = ['create', 'drop', 'rename'];
       if (!ops.includes(body.op as DatabaseOp)) throw Object.assign(new Error('未知数据库操作'), { code: 'INVALID_INPUT', status: 400 });
-      res.json(
-        await runDatabaseOp(store, manager, {
-          connectionId,
-          database,
-          op: body.op as DatabaseOp,
-          newName: str(body.newName),
-        }),
-      );
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(
+          await runDatabaseOp(store, manager, {
+            connectionId,
+            database,
+            op: body.op as DatabaseOp,
+            newName: str(body.newName),
+          }, { signal: execution.signal, executionId: execution.executionId }),
+        );
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -182,18 +188,23 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       if (!connectionId || !table) throw Object.assign(new Error('connectionId 与 table 必填'), { code: 'INVALID_INPUT', status: 400 });
       const ops: TableOp[] = ['ddl', 'rename', 'duplicate', 'truncate', 'empty', 'drop', 'maintenance'];
       if (!ops.includes(body.op as TableOp)) throw Object.assign(new Error('未知表操作'), { code: 'INVALID_INPUT', status: 400 });
-      res.json(
-        await runTableOp(store, manager, {
-          connectionId,
-          database: str(body.database),
-          table,
-          schema: str(body.schema),
-          op: body.op as TableOp,
-          newName: str(body.newName),
-          withData: body.withData === undefined ? undefined : Boolean(body.withData),
-          action: str(body.action) as TableMaintenanceAction | undefined,
-        }),
-      );
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(
+          await runTableOp(store, manager, {
+            connectionId,
+            database: str(body.database),
+            table,
+            schema: str(body.schema),
+            op: body.op as TableOp,
+            newName: str(body.newName),
+            withData: body.withData === undefined ? undefined : Boolean(body.withData),
+            action: str(body.action) as TableMaintenanceAction | undefined,
+          }, { signal: execution.signal, executionId: execution.executionId }),
+        );
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -207,18 +218,23 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       if (!connectionId || !table || !column) {
         throw Object.assign(new Error('connectionId / table / column 必填'), { code: 'INVALID_INPUT', status: 400 });
       }
-      res.json(
-        await replaceData(store, manager, {
-          connectionId,
-          database: str(body.database),
-          table,
-          column,
-          find: String(body.find ?? ''),
-          replace: String(body.replace ?? ''),
-          where: str(body.where),
-          preview: body.preview === undefined ? undefined : Boolean(body.preview),
-        }),
-      );
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(
+          await replaceData(store, manager, {
+            connectionId,
+            database: str(body.database),
+            table,
+            column,
+            find: String(body.find ?? ''),
+            replace: String(body.replace ?? ''),
+            where: str(body.where),
+            preview: body.preview === undefined ? undefined : Boolean(body.preview),
+          }, { signal: execution.signal, executionId: execution.executionId }),
+        );
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -227,15 +243,21 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     ah(async (req, res) => {
       const input = capabilityBody('search', req.body);
       const scope = input.scope === 'objects' || input.scope === 'data' ? input.scope : 'all';
-      const result = await searchDatabase(
-        store,
-        manager,
-        String(input.connectionId),
-        input.database as string | undefined,
-        String(input.query ?? ''),
-        scope,
-      );
-      res.json(result);
+      const execution = requestExecution(manager, res);
+      try {
+        const result = await searchDatabase(
+          store,
+          manager,
+          String(input.connectionId),
+          input.database as string | undefined,
+          String(input.query ?? ''),
+          scope,
+          { signal: execution.signal, executionId: execution.executionId },
+        );
+        res.json(result);
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -246,7 +268,19 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       const sourceId = str(body.sourceId);
       const targetId = str(body.targetId);
       if (!sourceId || !targetId) throw Object.assign(new Error('sourceId 与 targetId 必填'), { code: 'INVALID_INPUT', status: 400 });
-      res.json({ diff: await compareSchemas(store, manager, sourceId, str(body.sourceDatabase), targetId, str(body.targetDatabase)) });
+      const execution = requestExecution(manager, res);
+      try {
+        const includeDrops = body.includeDrops === true ? true : body.includeDrops === false ? false : undefined;
+        const tables = Array.isArray(body.tables) ? body.tables.filter((item): item is string => typeof item === 'string') : undefined;
+        res.json({ diff: await compareSchemas(store, manager, sourceId, str(body.sourceDatabase), targetId, str(body.targetDatabase), {
+          includeDrops,
+          tables,
+          signal: execution.signal,
+          executionId: execution.executionId,
+        }) });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -263,33 +297,40 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       if (!conn) throw Object.assign(new Error('连接不存在'), { code: 'CONNECTION_NOT_FOUND', status: 404 });
       if (conn.readonly) throw Object.assign(new Error('目标连接为只读'), { code: 'READONLY', status: 403 });
       const text = String(input.statements ?? '').trim();
-      const statements = text
-        .split(/;\s*\n|;\s*(?=CREATE|ALTER|DROP|RENAME|COMMENT)/i)
+      // F-CMP-6：按词法拆句，字符串/注释/美元函数体里的分号不能被当作语句边界。
+      const statements = splitStatements(text, conn.engine)
         .map((item) => item.trim())
         .filter(Boolean);
       const sql = statements.join(';\n');
       if (!sql.trim()) throw Object.assign(new Error('没有同步语句'), { code: 'INVALID_INPUT', status: 400 });
       const started = Date.now();
-      const batch = await manager.query(connectionId, sql, {
-        database: input.database as string | undefined,
-        allowMulti: true,
-        autoLimit: false,
-        timeoutMs: store.getSettings().queryTimeoutMs,
-        actor: 'user',
-      });
-      store.addAudit({
-        actor: 'user',
-        connectionId,
-        database: input.database as string | undefined,
-        tool: 'schema.sync',
-        sql,
-        risk: 'ddl',
-        approval: 'manual',
-        status: 'ok',
-        durationMs: Date.now() - started,
-        meta: { statements: statements.length },
-      });
-      res.json({ batch });
+      const execution = requestExecution(manager, res);
+      try {
+        const batch = await manager.query(connectionId, sql, {
+          database: input.database as string | undefined,
+          allowMulti: true,
+          autoLimit: false,
+          timeoutMs: store.getSettings().queryTimeoutMs,
+          actor: 'user',
+          signal: execution.signal,
+          executionId: execution.executionId,
+        });
+        store.addAudit({
+          actor: 'user',
+          connectionId,
+          database: input.database as string | undefined,
+          tool: 'schema.sync',
+          sql,
+          risk: 'ddl',
+          approval: 'manual',
+          status: 'ok',
+          durationMs: Date.now() - started,
+          meta: { statements: statements.length },
+        });
+        res.json({ batch });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -441,7 +482,16 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     '/monitor',
     ah(async (req, res) => {
       const input = capabilityBody('monitor', req.query);
-      res.json({ monitor: await monitorConnection(store, manager, String(input.connectionId)) });
+      const execution = requestExecution(manager, res);
+      try {
+        res.json({ monitor: await monitorConnection(store, manager, String(input.connectionId), {
+          signal: execution.signal,
+          executionId: execution.executionId,
+          timeoutMs: store.getSettings().queryTimeoutMs,
+        }) });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -452,7 +502,15 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       const connectionId = str(body.connectionId);
       const sessionId = str(body.sessionId);
       if (!connectionId || !sessionId) throw Object.assign(new Error('connectionId 与 sessionId 必填'), { code: 'INVALID_INPUT', status: 400 });
-      res.json({ result: await killSession(store, manager, connectionId, sessionId) });
+      const execution = requestExecution(manager, res);
+      try {
+        res.json({ result: await killSession(store, manager, connectionId, sessionId, {
+          signal: execution.signal,
+          executionId: execution.executionId,
+        }) });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -461,7 +519,12 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     ah(async (req, res) => {
       const connectionId = str(req.query.connectionId);
       if (!connectionId) throw Object.assign(new Error('connectionId 必填'), { code: 'INVALID_INPUT', status: 400 });
-      res.json(await listUsers(store, manager, connectionId));
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(await listUsers(store, manager, connectionId, { signal: execution.signal, executionId: execution.executionId }));
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -470,20 +533,27 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     ah(async (req, res) => {
       const input = capabilityBody('users', req.body);
       const action = input.action === 'drop' || input.action === 'grant' ? input.action : input.action === 'list' ? 'list' : 'create';
-      // list 复用 /users 的只读实现：契约把四个动作合在一张表单里，端点保持单一入口
-      if (action === 'list') {
-        res.json({ result: await listUsers(store, manager, String(input.connectionId)) });
-        return;
+      const execution = requestExecution(manager, res);
+      try {
+        // list 复用 /users 的只读实现：契约把四个动作合在一张表单里，端点保持单一入口。
+        // 响应形状：POST /users/action 对四个动作统一返回 { result }（list 时 result 即 GET /users 的 UsersResult），
+        // 与同端点其它动作一致；GET /users 仍直接返回裸 UsersResult。
+        if (action === 'list') {
+          res.json({ result: await listUsers(store, manager, String(input.connectionId), { signal: execution.signal, executionId: execution.executionId }) });
+          return;
+        }
+        const result = await manageUser(store, manager, String(input.connectionId), action, {
+          name: input.name as string | undefined,
+          host: input.host as string | undefined,
+          password: input.password as string | undefined,
+          privileges: input.privileges as string | undefined,
+          scope: input.scope as string | undefined,
+          role: input.role as string | undefined,
+        }, { signal: execution.signal, executionId: execution.executionId });
+        res.json({ result });
+      } finally {
+        execution.release();
       }
-      const result = await manageUser(store, manager, String(input.connectionId), action, {
-        name: input.name as string | undefined,
-        host: input.host as string | undefined,
-        password: input.password as string | undefined,
-        privileges: input.privileges as string | undefined,
-        scope: input.scope as string | undefined,
-        role: input.role as string | undefined,
-      });
-      res.json({ result });
     }),
   );
 
@@ -492,7 +562,15 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     ah(async (req, res) => {
       const input = capabilityBody('dictionary', req.query);
       const connectionId = String(input.connectionId);
-      res.json({ dictionary: await buildDictionary(store, manager, connectionId, input.database as string | undefined) });
+      const execution = requestExecution(manager, res);
+      try {
+        res.json({ dictionary: await buildDictionary(store, manager, connectionId, input.database as string | undefined, {
+          signal: execution.signal,
+          executionId: execution.executionId,
+        }) });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -500,7 +578,15 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     '/objects',
     ah(async (req, res) => {
       const input = capabilityBody('advanced-objects', req.query);
-      res.json({ objects: await listAdvancedObjects(store, manager, String(input.connectionId), input.database as string | undefined) });
+      const execution = requestExecution(manager, res);
+      try {
+        res.json({ objects: await listAdvancedObjects(store, manager, String(input.connectionId), input.database as string | undefined, {
+          signal: execution.signal,
+          executionId: execution.executionId,
+        }) });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -511,7 +597,15 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       const table = str(req.query.table);
       if (!connectionId) throw Object.assign(new Error('connectionId 必填'), { code: 'INVALID_INPUT', status: 400 });
       if (!table) throw Object.assign(new Error('table 必填'), { code: 'INVALID_INPUT', status: 400 });
-      res.json(await describeTableOptions(store, manager, connectionId, table, str(req.query.database)));
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(await describeTableOptions(store, manager, connectionId, table, str(req.query.database), {
+          signal: execution.signal,
+          executionId: execution.executionId,
+        }));
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -519,15 +613,23 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     '/data/compare',
     ah(async (req, res) => {
       const input = capabilityBody('compare-data', req.body);
-      res.json({
-        result: await compareData(store, manager, {
-          sourceId: String(input.sourceId),
-          sourceDatabase: input.sourceDatabase as string | undefined,
-          targetId: String(input.targetId),
-          targetDatabase: input.targetDatabase as string | undefined,
-          tables: input.tables as string[] | undefined,
-        }),
-      });
+      const execution = requestExecution(manager, res);
+      try {
+        res.json({
+          result: await compareData(store, manager, {
+            sourceId: String(input.sourceId),
+            sourceDatabase: input.sourceDatabase as string | undefined,
+            targetId: String(input.targetId),
+            targetDatabase: input.targetDatabase as string | undefined,
+            tables: input.tables as string[] | undefined,
+            signal: execution.signal,
+            timeoutMs: store.getSettings().queryTimeoutMs,
+            executionId: execution.executionId,
+          }),
+        });
+      } finally {
+        execution.release();
+      }
     }),
   );
 
@@ -541,7 +643,10 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
       if (!store.getConnection(connectionId)) throw Object.assign(new Error('连接不存在'), { code: 'CONNECTION_NOT_FOUND', status: 404 });
       const type: 'query' | 'backup' | 'pipeline' = input.type === 'backup' ? 'backup' : input.type === 'pipeline' ? 'pipeline' : 'query';
       const payload = input.payload && typeof input.payload === 'object' ? (input.payload as Record<string, unknown>) : {};
-      const pipelineIds = Array.isArray(payload.pipelineIds) ? payload.pipelineIds.map((id) => String(id)).filter(Boolean) : [];
+      // 不把数字/空串硬转成字符串：只接受非空字符串 id，去空白；去重与存在性由 store 统一校验（PUT 也走同一层）。
+      const pipelineIds = Array.isArray(payload.pipelineIds)
+        ? payload.pipelineIds.filter((id): id is string => typeof id === 'string' && id.trim() !== '').map((id) => id.trim())
+        : [];
       if (type === 'pipeline' && !pipelineIds.length) throw Object.assign(new Error('数据流任务至少要选一条流水线'), { code: 'PIPELINE_REQUIRED', status: 400, hint: 'payload: {"pipelineIds": ["<流水线 id>"]}' });
       const job = store.createJob({
         name: String(input.name),
@@ -550,7 +655,8 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
         type,
         sql: input.sql as string | undefined,
         payload: type === 'pipeline' ? { pipelineIds } : undefined,
-        intervalSeconds: Math.max(30, Number(input.intervalSeconds) || 3600),
+        // 契约校验已归一并保证 intervalSeconds 是 ≥30 的有限数字、enabled 是布尔；这里不再二次钳制。
+        intervalSeconds: input.intervalSeconds as number,
         enabled: input.enabled !== false,
       });
       res.status(201).json({ job });
@@ -560,18 +666,22 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
   router.put(
     '/jobs/:id',
     ah(async (req, res) => {
-      const body = obj(req.body, 'body');
-      const payload = body.payload && typeof body.payload === 'object' ? (body.payload as Record<string, unknown>) : undefined;
-      const pipelineIds = payload && Array.isArray(payload.pipelineIds) ? payload.pipelineIds.map((id) => String(id)).filter(Boolean) : undefined;
-      const job = store.updateJob(req.params.id, {
-        name: str(body.name),
-        database: str(body.database),
-        sql: str(body.sql),
-        type: body.type === 'backup' ? 'backup' : body.type === 'pipeline' ? 'pipeline' : body.type === 'query' ? 'query' : undefined,
-        payload: pipelineIds === undefined ? undefined : { pipelineIds },
-        intervalSeconds: body.intervalSeconds === undefined ? undefined : Number(body.intervalSeconds),
-        enabled: body.enabled === undefined ? undefined : Boolean(body.enabled),
-      });
+      // F-cross-5：部分更新与 POST 走同一份 jobs 契约校验，不再手写 Number()/Boolean() 强转。
+      const current = store.getJob(req.params.id);
+      if (!current) throw Object.assign(new Error('任务不存在'), { code: 'JOB_NOT_FOUND', status: 404 });
+      const capability = getCapability('jobs');
+      if (!capability) throw Object.assign(new Error('能力契约缺失：jobs'), { code: 'CAPABILITY_MISSING', status: 500 });
+      const result = validateCapabilityPatch(capability, req.body, current as unknown as Record<string, unknown>);
+      if (!result.ok || !result.value) {
+        const first = result.errors?.[0];
+        throw Object.assign(new Error(first?.message ?? '参数不合法'), {
+          code: first?.field === 'payload' ? 'PIPELINE_REQUIRED' : 'INVALID_INPUT',
+          status: 400,
+          field: first?.field,
+          hint: result.errors?.map((e) => `${e.field}: ${e.message}`).join('；'),
+        });
+      }
+      const job = store.updateJob(req.params.id, result.value as Parameters<typeof store.updateJob>[1]);
       res.json({ job });
     }),
   );
@@ -585,7 +695,12 @@ export function createFeatureRouter(deps: FeatureDeps): Router {
     '/jobs/:id/run',
     ah(async (req, res) => {
       if (scheduler.isRunning(req.params.id)) throw Object.assign(new Error('任务正在运行'), { code: 'JOB_BUSY', status: 409 });
-      res.json(await scheduler.runJob(req.params.id));
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(await scheduler.runJob(req.params.id, { signal: execution.signal }));
+      } finally {
+        execution.release();
+      }
     }),
   );
 

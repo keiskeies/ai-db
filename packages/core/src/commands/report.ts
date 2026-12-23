@@ -162,6 +162,19 @@ export interface ReportExecutive {
   risks?: string[];
 }
 
+/**
+ * 查询失败登记项（F-RPT）。确定性统计时某项查询失败不会让整份报告消失，
+ * 但必须写进 meta.queryErrors 让读者与调用方知道哪些指标缺失、为什么缺失。
+ */
+export interface ReportQueryIssue {
+  /** 失败所在阶段：countRows / scalarQuery / rowsQuery / attribution / businessFacts 等。 */
+  stage: string;
+  /** 失败的表或指标，便于定位缺失的章节。 */
+  target?: string;
+  code?: string;
+  message: string;
+}
+
 export interface ReportSpec {
   version: 1;
   title: string;
@@ -197,6 +210,8 @@ export interface ReportSpec {
     brief?: ReportBrief;
     /** 数据形状不支持某项分析时的具体说明。 */
     coverageExceptions?: string[];
+    /** 统计过程中失败的查询；非空即表示报告统计不完整。 */
+    queryErrors?: ReportQueryIssue[];
   };
 }
 
@@ -296,6 +311,11 @@ export function isReportSpec(value: unknown): value is ReportSpec {
   if (!isOptionalStringArray(value.meta.assumptions) || !isOptionalStringArray(value.meta.notes) || !isOptionalStringArray(value.meta.qualityNotes) || !isOptionalStringArray(value.meta.coverageExceptions)) return false;
   if (value.meta.period !== undefined && (!isRecord(value.meta.period) || typeof value.meta.period.from !== 'string' || typeof value.meta.period.to !== 'string')) return false;
   if (value.meta.brief !== undefined && !isReportBrief(value.meta.brief)) return false;
+  if (value.meta.queryErrors !== undefined) {
+    if (!Array.isArray(value.meta.queryErrors)) return false;
+    if (!value.meta.queryErrors.every((issue) => isRecord(issue) && typeof issue.stage === 'string' && typeof issue.message === 'string'
+      && (issue.target === undefined || typeof issue.target === 'string') && (issue.code === undefined || typeof issue.code === 'string'))) return false;
+  }
   if (value.executive !== undefined && (!isRecord(value.executive) || typeof value.executive.headline !== 'string' || !isStringArray(value.executive.takeaways) || !isOptionalStringArray(value.executive.risks))) return false;
   return true;
 }

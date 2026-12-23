@@ -66,7 +66,7 @@ CREATE INDEX IF NOT EXISTS idx_dash_cards ON dashboard_cards(scope_key, position
 | `DELETE /dashboards/cards/:id` | 删除卡片 |
 | `POST /dashboards/cards/reorder` | 批量写 `position` |
 | `POST /dashboards/refresh` | `{connectionId, database, cardIds?, range?}` → 每卡 `{columns, rows, status, error, durationMs}` |
-| `POST /dashboards/preview` | `{connectionId, database, sql}` → `{preview}`；与卡片刷新同一套只读 + 禁用表 + 200 行护栏，错误内联返回给表单 |
+| `POST /dashboards/preview` | `{connectionId, database, sql}` → `{preview}`；与卡片刷新同一套只读 + 禁用表/列 + 200 行护栏，错误内联返回给表单 |
 | `POST /dashboards/compose` | `{connectionId, database, prompt}` → `{usedModel, title, sql, chartType, x, y, timeColumn, preview, notes}`；一句需求生成单卡并试跑 |
 | `POST /dashboards/generate` | `{connectionId, database, limit?}` AI 草稿，语义固定为只替换草稿 |
 | `DELETE /dashboards/drafts` | 清空当前作用域草稿（`pinned = 1` 保留） |
@@ -78,7 +78,7 @@ CREATE INDEX IF NOT EXISTS idx_dash_cards ON dashboard_cards(scope_key, position
 执行统一走 `manager.query(connectionId, sql, opts)`，opts 与 `POST /query` 一致：`{ database, maxRows, timeoutMs: settings.queryTimeoutMs, autoLimit: settings.autoLimit, actor: 'user' }`。在此之上叠加仪表板专属闸门：
 
 1. **只读**：`classifySql(sql).kind` 必须为 `read`，否则 400 `DASHBOARD_NOT_READ_ONLY`。仪表板永远不写库，因此只读连接也完全可用。
-2. **表/列开关同源**：命中 `agentContextGuard.systemCatalogQuery(sql)` 或引用了 `disabledTables` 的卡拒绝执行，不另立权限模型。
+2. **表/列开关同源**：命中 `agentContextGuard.systemCatalogQuery(sql)`、引用了 `disabledTables` 或限定列引用（`t.col`/别名.col）命中 `disabledColumns` 的卡拒绝执行（`TABLE_DISABLED` / `COLUMN_DISABLED`），不另立权限模型；未限定裸列不在此层文本识别范围，靠 schema 裁剪与列参数工具兜底。
 3. **仅 SQL 系引擎**：以 `engineMeta(conn.engine).languages.includes('sql')` 为准；Mongo/Redis/Neo4j/ES 不提供仪表板入口（与 `api.suggest` 的 `suggestionsSupported` 判定一致）。
 4. **成本上限**：单板卡片上限 12；批量刷新并发 2；仪表板 `maxRows` 上限 2000（图表不需要更多点）。失败卡保留上次快照并把 `last_error` 显示在卡脚。
 5. **漂移检测**：刷新时对比当前 schema 与卡片的 `schema_hash`，不一致只提示「结构可能已变」并给「打开 SQL 修」，不自动改写 SQL。
@@ -204,12 +204,12 @@ SELECT * FROM ( 原SQL ) dash_t WHERE dash_t.<time_column> >= ? AND dash_t.<time
 | P4 | 定时刷新 + 通知 + 导出为报告 | 可延后 | 已完成（`dashboard_schedules` + `tickDashboards` + 通知渠道 + `POST /dashboards/report` 出 PPTX） |
 | P5 | 容器响应式网格、板头/卡片操作收纳、新建与收藏覆盖层、响应式回归 | §6.1 与 §11 全部门禁 | 已完成 |
 
-代码落点：`packages/core/src/types.ts`（`DashboardCard` 系列类型）、`apps/gateway/src/store.ts`（`dashboard_cards` 与 CRUD）、`apps/gateway/src/features/dashboards.ts`（只读/禁用表闸门、时间外层包裹、并发刷新）、`apps/gateway/src/features/dashboardGenerate.ts`（草稿生成）、`apps/gateway/src/routes.ts`（`/dashboards/*`）、`apps/desktop/src/components/DashboardView.tsx` 与 `buildChartSpec.ts`、`apps/desktop/src/store.ts`（`openDashboard` / `setDashboardRange`）、`apps/desktop/src/styles/dashboard.css`。
+代码落点：`packages/core/src/types.ts`（`DashboardCard` 系列类型）、`apps/gateway/src/store.ts`（`dashboard_cards` 与 CRUD）、`apps/gateway/src/features/dashboards.ts`（只读/禁用表/禁用列闸门、时间外层包裹、并发刷新）、`apps/gateway/src/features/dashboardGenerate.ts`（草稿生成）、`apps/gateway/src/routes.ts`（`/dashboards/*`）、`apps/desktop/src/components/DashboardView.tsx` 与 `buildChartSpec.ts`、`apps/desktop/src/store.ts`（`openDashboard` / `setDashboardRange`）、`apps/desktop/src/styles/dashboard.css`。
 
 ## 11 验证
 
 - 纯函数：`buildChartSpec`、时间包裹 SQL、`setDraftCards` 只动 `pinned=0` —— `npx tsx -e` 断言。
-- 集成：`apps/gateway/test/dashboards.test.ts` 覆盖非只读被拒、禁用表被拒、快照截断、reorder。
+- 集成：`apps/gateway/test/dashboards.test.ts` 覆盖非只读被拒、禁用表被拒、快照截断、reorder；`apps/gateway/test/disabled-columns.test.ts` 覆盖限定禁用列与别名下的 `COLUMN_DISABLED`、裸列边界、保存/预览/刷新/评测同一列闸门。
 - E2E（`scripts/e2e.mjs` 的 `check()`）：`tab-dashboard` 打开、空态引导存在、生成后卡片 ≥1、`dashboard-refresh` 后 `[data-testid="chart-svg"]` 仍在、时间筛选只影响有 `time_column` 的卡、只读连接可建板；操作收纳后的丢弃草稿与前移仍通过更多菜单完成，新建卡片与报告导出流程保持端到端覆盖。
 - 响应式（`scripts/qa/responsive.mjs`）：覆盖 §6.1 的视口矩阵、仪表板内部横向溢出、1/2/3 列与 `span=2`、分栏拖动、断点边界、打开编辑面板不推挤网格，以及图表宽度随容器同步且不产生额外刷新请求；专项模式 `QA_DASHBOARD_ONLY=1` 还验证卡片菜单的固定/宽窄/时间列/移动/删除与板头菜单的定时刷新/导出入口。
 - 文档契约：`npm run verify:docs` 保持全绿。

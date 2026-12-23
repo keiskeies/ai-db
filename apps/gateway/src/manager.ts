@@ -23,6 +23,7 @@ import {
   readonlyViolation,
   searchQueryFromArgs,
   splitStatements,
+  supportsTransactionalWrites,
   supportsTransactions,
   vectorQueryFromArgs,
   writesLineProtocol,
@@ -77,6 +78,11 @@ export const EXEC_SCRIPT_TIMEOUT_MS = 600_000;
 export const QUALITY_CHECK_TIMEOUT_MS = 120_000;
 /** scheduler 任务级：产物/仪表板/备份任务挂死时必须释放运行槽，否则后续所有定时任务被永久阻塞。600s。 */
 export const SCHEDULER_TASK_TIMEOUT_MS = 600_000;
+/**
+ * 交互查询（未显式传 timeoutMs）的兜底：与 core DEFAULT_SETTINGS.queryTimeoutMs 的 30s 口径一致。
+ * 设置里保存的 queryTimeoutMs 才是用户期望；仅在设置缺失/非法时才用这个常量，不能让请求无声地无限等待。
+ */
+export const DEFAULT_QUERY_TIMEOUT_MS = 30_000;
 
 /**
  * 这些引擎的 DDL 会**隐式提交**当前事务：在 BEGIN 里执行完 ALTER/CREATE，
@@ -104,13 +110,35 @@ export interface QueryOptions {
   sessionId?: string;
   /** 复合写要求会话必须仍归属当前连接的有效事务，禁止静默回退到池连接。 */
   requireTransaction?: boolean;
+  /**
+   * 仅限 gateway 内部原子写入 / 一致性快照：允许 MySQL / PostgreSQL 协议兼容别名开启事务会话。
+   * 只能由 beginTransaction 设置并记在事务会话上；/query、/tx/begin 与 Agent 事务工具都不接受该选项，
+   * 它们仍只认 capabilities.transactions 的六个引擎。
+   */
+  atomicWrite?: true;
   /** 执行追踪 id（G1）：路由生成并传入，客户端提前断开时据此取消，见 cancelExecution。 */
   executionId?: string;
   /** Agent stop / 请求断连信号；复合任务会把它贯通到每一批。 */
   signal?: AbortSignal;
+  /** 内部轮询（监控台等）不写查询历史：这些语句不是用户提交的，写进去会把用户历史挤掉。 */
+  skipHistory?: boolean;
 }
 
 type ExecutionOptions = Pick<QueryOptions, 'executionId' | 'signal' | 'sessionId' | 'timeoutMs'>;
+
+/**
+ * 事务会话当前是否还能用：驱动仍实现事务；引擎是 capabilities.transactions 的六引擎之一，
+ * 或者是 atomicWrite 会话开启的 MySQL / PostgreSQL 协议兼容别名。
+ * 以会话上记录的 atomicWrite 为准（不是每条语句的选项），这样事务内后续语句与清理语句（如 IDENTITY_INSERT OFF）都能继续走固定连接。
+ */
+function transactionUsable(
+  session: { atomicWrite?: boolean },
+  engine: ConnectionConfig['engine'],
+  driver: Driver,
+): driver is TransactionDriver {
+  if (!supportsTransaction(driver)) return false;
+  return supportsTransactions(engine) || (session.atomicWrite === true && supportsTransactionalWrites(engine));
+}
 
 export class ConnectionManager {
   private clients = new Map<string, CachedDriver>();
@@ -121,7 +149,7 @@ export class ConnectionManager {
   /** 跨请求事务会话：会话 id → 连接与开始时间（用于超时回收）。 */
   private txSessions = new Map<
     string,
-    { connectionId: string; database?: string; startedAt: number; lastUsedAt: number; schemaDirty?: boolean }
+    { connectionId: string; database?: string; startedAt: number; lastUsedAt: number; schemaDirty?: boolean; atomicWrite?: boolean; readonlyBackup?: boolean }
   >();
   private readonly txIdleMs: number;
   private txTimer?: NodeJS.Timeout;
@@ -204,6 +232,21 @@ export class ConnectionManager {
       void this.reapIdleTransactions().catch(() => undefined);
     }, Math.max(200, Math.floor(this.txIdleMs / 2)));
     this.txTimer.unref?.();
+  }
+
+  /**
+   * 交互查询的超时：显式值优先，其次设置里的 queryTimeoutMs，最后 DEFAULT_QUERY_TIMEOUT_MS。
+   * settings 回调极少路径可能缺失或抛错，不能因此让查询失败（按默认兜底）。
+   */
+  private effectiveQueryTimeout(explicit?: number): number {
+    if (explicit && explicit > 0) return explicit;
+    try {
+      const value = this.settings()?.queryTimeoutMs;
+      if (value && value > 0) return value;
+    } catch {
+      /* 读取设置失败时回退默认超时 */
+    }
+    return DEFAULT_QUERY_TIMEOUT_MS;
   }
 
   private driverFor(connectionId: string): Promise<Driver> {
@@ -379,8 +422,8 @@ export class ConnectionManager {
     }
   }
 
-  async findTable(connectionId: string, database: string | undefined, name: string): Promise<{ table: TableInfo; schema: DatabaseSchema }> {
-    const schemas = await this.schema(connectionId, database);
+  async findTable(connectionId: string, database: string | undefined, name: string, opts: ExecutionOptions = {}): Promise<{ table: TableInfo; schema: DatabaseSchema }> {
+    const schemas = await this.schema(connectionId, database, false, undefined, opts);
     const target = name.toLowerCase();
     // schema() 刚填充的内存条目带表名索引；引用相同即命中，O(1) 取代全表线性遍历。
     for (const entry of this.parsedSchemas.values()) {
@@ -541,28 +584,32 @@ export class ConnectionManager {
         timeoutMs: opts.timeoutMs,
       });
       this.throwIfAborted(opts);
-      this.store.addHistory({
-        connectionId,
-        database: opts.database ?? conn.database,
-        sql: formatStructuredQuery(query),
-        status: 'ok',
-        durationMs: result.durationMs,
-        rowCount: result.rowCount,
-      });
+      if (!opts.skipHistory) {
+        this.store.addHistory({
+          connectionId,
+          database: opts.database ?? conn.database,
+          sql: formatStructuredQuery(query),
+          status: 'ok',
+          durationMs: result.durationMs,
+          rowCount: result.rowCount,
+        });
+      }
       return {
         sets: [result],
         messages: [`${result.rowCount} 行 · ${result.durationMs}ms`],
         durationMs: Date.now() - started,
       };
     } catch (err: any) {
-      this.store.addHistory({
-        connectionId,
-        database: opts.database ?? conn.database,
-        sql: formatStructuredQuery(query),
-        status: 'error',
-        durationMs: Date.now() - started,
-        error: err?.message ?? '执行失败',
-      });
+      if (!opts.skipHistory) {
+        this.store.addHistory({
+          connectionId,
+          database: opts.database ?? conn.database,
+          sql: formatStructuredQuery(query),
+          status: 'error',
+          durationMs: Date.now() - started,
+          error: err?.message ?? '执行失败',
+        });
+      }
       throw err instanceof DbError ? err : new DbError(err?.message ?? '执行失败');
     } finally {
       if (opts.executionId) this.activeExecutions.delete(opts.executionId);
@@ -1239,18 +1286,24 @@ export class ConnectionManager {
     }
   }
 
-  /** 跨请求事务：只有固定得住连接的驱动（目前 MySQL）支持。 */
-  private async txDriver(connectionId: string): Promise<{ conn: ConnectionConfig; driver: TransactionDriver }> {
+  /**
+   * 跨请求事务：只有固定得住连接的驱动支持（MySQL / PostgreSQL / Oracle / SQL Server / SQLite / DM）。
+   * atomicWrite 为 true 时还会放行复用同一事务驱动的 MySQL / PostgreSQL 协议兼容别名（见 supportsTransactionalWrites）。
+   * readonlyBackup 仅由 beginBackupTransaction 设置：只读连接也只读快照，语句仍由 backupQuery 逐句做只读校验。
+   */
+  private async txDriver(connectionId: string, atomicWrite = false, readonlyBackup = false): Promise<{ conn: ConnectionConfig; driver: TransactionDriver }> {
     const conn = this.store.getConnection(connectionId);
     if (!conn) throw new DbError('连接不存在', { code: 'CONNECTION_NOT_FOUND', status: 404 });
-    if (conn.readonly) {
+    // 只读连接只对一致性备份放行：备份只读取快照，写入仍由 backupQuery 的 readonlyViolation 拦截。
+    if (conn.readonly && !readonlyBackup) {
       throw new DbError('只读连接不允许开启事务', { code: 'READONLY', status: 403, hint: '在连接设置中关闭只读后才可开启事务' });
     }
     const driver = await this.driverFor(connectionId);
-    if (!supportsTransactions(conn.engine) || !supportsTransaction(driver)) {
+    const allowed = supportsTransactions(conn.engine) || (atomicWrite && supportsTransactionalWrites(conn.engine));
+    if (!allowed || !supportsTransaction(driver)) {
       throw new DbError(`${engineMeta(conn.engine).label} 暂不支持跨请求事务`, {
         code: 'UNSUPPORTED_ENGINE',
-        hint: '目前 MySQL、PostgreSQL、Oracle、SQL Server、SQLite 与达梦 DM8 支持 begin/commit/rollback',
+        hint: '目前 MySQL、PostgreSQL、Oracle、SQL Server、SQLite 与达梦 DM8 支持 begin/commit/rollback；表结构同步、数据对比、传输、恢复与一致性备份等内部原子写入另支持 MySQL 与 PostgreSQL 协议兼容库',
       });
     }
     return { conn, driver };
@@ -1272,13 +1325,15 @@ export class ConnectionManager {
       } catch {
         /* 驱动已断开时忽略，连接随之释放 */
       }
-      this.store.addHistory({
-        connectionId: session.connectionId,
-        database: session.database,
-        sql: 'ROLLBACK (超时回收)',
-        status: 'ok',
-        durationMs: now - session.startedAt,
-      });
+      if (!session.readonlyBackup) {
+        this.store.addHistory({
+          connectionId: session.connectionId,
+          database: session.database,
+          sql: 'ROLLBACK (超时回收)',
+          status: 'ok',
+          durationMs: now - session.startedAt,
+        });
+      }
       // 事务里改过结构就必须通知：MySQL/Oracle 的 DDL 是隐式提交，这些变更
       // 早已对别的会话可见；即使是可回滚的引擎，回滚也让结构回到未提交前的样子，
       // 客户端同样需要重读。不通知就等于永久丢掉这次变更。
@@ -1292,7 +1347,7 @@ export class ConnectionManager {
     throwIfAborted(opts.signal);
     await this.reapIdleTransactions();
     throwIfAborted(opts.signal);
-    const { conn, driver } = await this.txDriver(connectionId);
+    const { conn, driver } = await this.txDriver(connectionId, opts.atomicWrite === true);
     throwIfAborted(opts.signal);
     if (this.txSessions.has(sessionId)) throw new DbError('该会话已有进行中的事务', { code: 'TX_ACTIVE' });
     const database = opts.database ?? conn.database;
@@ -1303,7 +1358,7 @@ export class ConnectionManager {
       await driver.rollbackTransaction(sessionId).catch(() => undefined);
       throw err;
     }
-    this.txSessions.set(sessionId, { connectionId, database, startedAt: Date.now(), lastUsedAt: Date.now() });
+    this.txSessions.set(sessionId, { connectionId, database, startedAt: Date.now(), lastUsedAt: Date.now(), atomicWrite: opts.atomicWrite === true });
     this.store.addHistory({
       connectionId,
       database,
@@ -1312,6 +1367,140 @@ export class ConnectionManager {
       durationMs: 0,
     });
     return { sessionId, database };
+  }
+
+  /** 普通查询/事务工具只认普通事务会话；备份事务会话（内部临时 id）被冒用即拒绝，不能认领成普通事务。 */
+  private ordinaryTransaction(sessionId: string | undefined) {
+    if (!sessionId) return undefined;
+    const session = this.txSessions.get(sessionId);
+    if (session?.readonlyBackup) throw new DbError('备份事务会话不能用于普通查询或事务操作', { code: 'TX_NOT_FOUND', status: 404 });
+    return session;
+  }
+
+  /** 校验备份事务会话：必须由 beginBackupTransaction 建立、仍归属同一连接；普通事务不得冒用备份入口。 */
+  private backupSession(sessionId: string, connectionId: string) {
+    const session = this.txSessions.get(sessionId);
+    if (!session || session.readonlyBackup !== true || session.connectionId !== connectionId) {
+      throw new DbError('备份事务会话不存在或已结束', { code: 'TX_NOT_FOUND', status: 404 });
+    }
+    return session;
+  }
+
+  /**
+   * 一致性备份的只读事务：只供 dumpDatabase 使用。按 supportsTransactionalWrites 放行 MySQL /
+   * PostgreSQL 协议兼容别名，只读连接也允许（语句仍由 backupQuery 逐句做只读校验）。
+   * 会话标 readonlyBackup 且 atomicWrite，普通 query()/runParams() 冒用该 id 会被拒绝；BEGIN/COMMIT/ROLLBACK 不写查询历史。
+   */
+  async beginBackupTransaction(sessionId: string, connectionId: string, opts: QueryOptions): Promise<{ sessionId: string; database?: string }> {
+    this.throwIfAborted(opts);
+    await this.reapIdleTransactions();
+    this.throwIfAborted(opts);
+    const { conn, driver } = await this.txDriver(connectionId, true, true);
+    this.throwIfAborted(opts);
+    if (this.txSessions.has(sessionId)) throw new DbError('该会话已有进行中的事务', { code: 'TX_ACTIVE' });
+    const database = opts.database ?? conn.database;
+    this.beginExecution(connectionId, { ...opts, sessionId }, true);
+    try {
+      await driver.beginTransaction(sessionId, database);
+      try {
+        this.throwIfAborted(opts);
+      } catch (err) {
+        await driver.rollbackTransaction(sessionId).catch(() => undefined);
+        throw err;
+      }
+    } catch (err) {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+      throw err;
+    }
+    this.txSessions.set(sessionId, { connectionId, database, startedAt: Date.now(), lastUsedAt: Date.now(), atomicWrite: true, readonlyBackup: true });
+    if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+    return { sessionId, database };
+  }
+
+  /**
+   * 一致性备份事务内的单条只读语句。不走 query()：备份不写查询历史、不 applyLimit、失败不回落池连接；
+   * 语句仍过 SQL_UNKNOWN、单语句与 readonlyViolation 闸门，且每次成功定位前 touch lastUsedAt 防长备份被超时回收。
+   */
+  async backupQuery(sessionId: string, connectionId: string, sql: string, params: unknown[], opts: QueryOptions): Promise<QueryResult> {
+    const conn = this.store.getConnection(connectionId);
+    if (!conn) throw new DbError('连接不存在', { code: 'CONNECTION_NOT_FOUND', status: 404 });
+    const session = this.backupSession(sessionId, connectionId);
+    this.throwIfAborted(opts);
+    if (hasUnsafeSqlSyntax(sql, conn.engine)) {
+      throw new DbError('无法证明 SQL 安全，已拒绝解析不完整的括号、引号或注释', {
+        code: 'SQL_UNKNOWN',
+        status: 400,
+        hint: '请改写为明确支持的 SQL 语句；不确定的方括号标识符或注释边界不会进入执行。',
+      });
+    }
+    const statements = splitStatements(sql, conn.engine);
+    if (!statements.length) throw new DbError('SQL 为空', { code: 'EMPTY_SQL' });
+    if (statements.length > 1) {
+      throw new DbError(`脚本含 ${statements.length} 条可执行语句；备份事务内只允许单条语句`, {
+        code: 'SCRIPT_TOO_LARGE',
+        hint: '请逐条调用备份读取，避免一条语句返回多组结果。',
+      });
+    }
+    const violation = readonlyViolation(statements[0], conn.engine);
+    if (violation) throw new DbError(violation, { code: 'READONLY', status: 403, hint: '一致性备份事务只允许读取快照，不能执行写入' });
+    this.beginExecution(connectionId, { ...opts, sessionId }, true);
+    const driver = await this.driverFor(connectionId).catch((err) => {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+      throw err;
+    });
+    if (!supportsTransaction(driver)) {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+      throw new DbError('驱动不再支持事务', { code: 'UNSUPPORTED_ENGINE' });
+    }
+    session.lastUsedAt = Date.now();
+    const timeoutMs = this.effectiveQueryTimeout(opts.timeoutMs);
+    try {
+      this.throwIfAborted(opts);
+      const result = await driver.runInTransaction(sessionId, sql, params, {
+        database: opts.database ?? session.database,
+        maxRows: opts.maxRows,
+        timeoutMs,
+        signal: opts.signal,
+        executionId: opts.executionId,
+      });
+      this.throwIfAborted(opts);
+      return result;
+    } catch (err: any) {
+      if (err?.code === 'DM_TIMEOUT') this.txSessions.delete(sessionId);
+      throw err;
+    } finally {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+    }
+  }
+
+  /** 一致性备份事务内的结构读取：只走固定连接上的 describeInTransaction，不回落 describe()/连接池。 */
+  async describeBackupSchema(sessionId: string, connectionId: string, database: string | undefined, opts: QueryOptions): Promise<TableInfo[]> {
+    const conn = this.store.getConnection(connectionId);
+    if (!conn) throw new DbError('连接不存在', { code: 'CONNECTION_NOT_FOUND', status: 404 });
+    const session = this.backupSession(sessionId, connectionId);
+    this.throwIfAborted(opts);
+    this.beginExecution(connectionId, { ...opts, sessionId }, true);
+    const driver = await this.driverFor(connectionId).catch((err) => {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+      throw err;
+    });
+    if (!supportsTransaction(driver) || typeof driver.describeInTransaction !== 'function') {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+      throw new DbError('驱动不支持在备份事务内读取结构元数据', { code: 'CONSISTENT_BACKUP_UNSUPPORTED' });
+    }
+    session.lastUsedAt = Date.now();
+    try {
+      this.throwIfAborted(opts);
+      const tables = await driver.describeInTransaction(sessionId, database ?? session.database, {
+        timeoutMs: opts.timeoutMs ?? 30_000,
+        signal: opts.signal,
+        executionId: opts.executionId,
+      });
+      this.throwIfAborted(opts);
+      return tables;
+    } finally {
+      if (opts.executionId) this.activeExecutions.delete(opts.executionId);
+    }
   }
 
   async commitTransaction(sessionId: string, actor: SchemaChangeCause = 'user'): Promise<{ sessionId: string; committed: true }> {
@@ -1323,13 +1512,15 @@ export class ConnectionManager {
     this.txSessions.delete(sessionId);
     // 事务里的 DDL 到这一刻才对别的会话可见，所以事件也到这一刻才发。
     if (session.schemaDirty) this.invalidate(session.connectionId, actor);
-    this.store.addHistory({
-      connectionId: session.connectionId,
-      database: session.database,
-      sql: 'COMMIT',
-      status: 'ok',
-      durationMs: Date.now() - session.startedAt,
-    });
+    if (!session.readonlyBackup) {
+      this.store.addHistory({
+        connectionId: session.connectionId,
+        database: session.database,
+        sql: 'COMMIT',
+        status: 'ok',
+        durationMs: Date.now() - session.startedAt,
+      });
+    }
     return { sessionId, committed: true };
   }
 
@@ -1343,13 +1534,15 @@ export class ConnectionManager {
     // 回滚可能把结构改回去（DDL 是否可回滚取决于引擎），客户端必须重读，
     // 否则会一直显示一个从未提交过的表。
     if (session.schemaDirty) this.invalidate(session.connectionId, actor);
-    this.store.addHistory({
-      connectionId: session.connectionId,
-      database: session.database,
-      sql: 'ROLLBACK',
-      status: 'ok',
-      durationMs: Date.now() - session.startedAt,
-    });
+    if (!session.readonlyBackup) {
+      this.store.addHistory({
+        connectionId: session.connectionId,
+        database: session.database,
+        sql: 'ROLLBACK',
+        status: 'ok',
+        durationMs: Date.now() - session.startedAt,
+      });
+    }
     return { sessionId, rolledBack: true };
   }
 
@@ -1357,7 +1550,8 @@ export class ConnectionManager {
   transactionOf(sessionId: string | undefined): { connectionId: string; database?: string } | null {
     if (!sessionId) return null;
     const session = this.txSessions.get(sessionId);
-    return session ? { connectionId: session.connectionId, database: session.database } : null;
+    if (!session || session.readonlyBackup) return null;
+    return { connectionId: session.connectionId, database: session.database };
   }
 
   /**
@@ -1474,7 +1668,7 @@ export class ConnectionManager {
     }
     // 事务会话里的语句必须走被固定的那条连接，否则 COMMIT/ROLLBACK 作用不到。
     // 同时也必须校验归属：别的连接的事务 id 混进来时应当普通执行，而不是抛 TX_NOT_FOUND。
-    const candidate = opts.sessionId ? this.txSessions.get(opts.sessionId) : undefined;
+    const candidate = this.ordinaryTransaction(opts.sessionId);
     if (opts.requireTransaction && (!candidate || candidate.connectionId !== connectionId)) {
       throw new DbError('事务会话不存在或已结束，已拒绝非原子写入', { code: 'ATOMIC_TRANSFER_UNSUPPORTED', status: 409 });
     }
@@ -1483,9 +1677,9 @@ export class ConnectionManager {
       if (opts.executionId) this.activeExecutions.delete(opts.executionId);
       throw err;
     });
-    const currentTx = opts.sessionId ? this.txSessions.get(opts.sessionId) : undefined;
+    const currentTx = this.ordinaryTransaction(opts.sessionId);
     const txSession = currentTx && currentTx.connectionId === connectionId ? currentTx : undefined;
-    const txDriver = txSession && supportsTransaction(driver) ? driver : undefined;
+    const txDriver = txSession && transactionUsable(txSession, conn.engine, driver) ? driver : undefined;
     if (opts.requireTransaction && !txDriver) {
       if (opts.executionId) this.activeExecutions.delete(opts.executionId);
       throw new DbError('驱动不再支持事务，已拒绝非原子写入', { code: 'ATOMIC_TRANSFER_UNSUPPORTED', status: 409 });
@@ -1498,6 +1692,9 @@ export class ConnectionManager {
       this.activeExecutions.set(opts.executionId, { connectionId, sessionId: inTx ? opts.sessionId : undefined, inTx, abandoned });
     }
     const started = Date.now();
+    // 未被调用方显式指定时使用设置里的查询超时（再兜底 30s 常量）。此前这两处把 undefined 原样传给驱动，
+    // 对 ClickHouse 这类「缺省即无超时」的驱动等于永久挂起。
+    const timeoutMs = this.effectiveQueryTimeout(opts.timeoutMs);
     const sets: QueryResult[] = [];
     const messages: string[] = [];
     let failure: Error | undefined;
@@ -1517,9 +1714,9 @@ export class ConnectionManager {
         const prepared = opts.autoLimit !== false && opts.maxRows ? applyLimit(statement, opts.maxRows, conn.engine) : statement;
         try {
           const result = txDriver && opts.sessionId
-            ? await txDriver.runInTransaction(opts.sessionId, prepared, [], { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, signal: opts.signal, executionId: opts.executionId })
+            ? await txDriver.runInTransaction(opts.sessionId, prepared, [], { database: opts.database, maxRows: opts.maxRows, timeoutMs, signal: opts.signal, executionId: opts.executionId })
             // executionId 透传给驱动供取消点名销毁登记（T14）；不识别该字段的驱动忽略它。
-            : await driver.run(prepared, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, executionId: opts.executionId });
+            : await driver.run(prepared, { database: opts.database, maxRows: opts.maxRows, timeoutMs, signal: opts.signal, executionId: opts.executionId });
           this.throwIfAborted(opts);
           sets.push(result);
           applied.push(statement);
@@ -1544,14 +1741,16 @@ export class ConnectionManager {
       // 会话也已失效，立即移除，避免 15 分钟 idle reaper 前同 sessionId 无法复开事务、
       // 以及 commit/rollback 报 TX_NOT_FOUND 的连环错误。
       if (err?.code === 'DM_TIMEOUT' && opts.sessionId) this.txSessions.delete(opts.sessionId);
-      this.store.addHistory({
-        connectionId,
-        database: opts.database ?? conn.database,
-        sql,
-        status: 'error',
-        durationMs: Date.now() - started,
-        error: err?.message ?? '执行失败',
-      });
+      if (!opts.skipHistory) {
+        this.store.addHistory({
+          connectionId,
+          database: opts.database ?? conn.database,
+          sql,
+          status: 'error',
+          durationMs: Date.now() - started,
+          error: err?.message ?? '执行失败',
+        });
+      }
       const error = err instanceof DbError ? err : new DbError(err?.message ?? '执行失败');
       if (sets.length) {
         Object.assign(error, {
@@ -1568,7 +1767,7 @@ export class ConnectionManager {
       throw error;
     } finally {
       if (opts.executionId) this.activeExecutions.delete(opts.executionId);
-      if (!failure && sets.length) {
+      if (!failure && sets.length && !opts.skipHistory) {
         this.store.addHistory({
           connectionId,
           database: opts.database ?? conn.database,
@@ -1618,7 +1817,7 @@ export class ConnectionManager {
       throw new DbError(`${engineMeta(conn.engine).label} 不支持参数化 SQL`, { code: 'UNSUPPORTED_ENGINE' });
     }
     if (conn.readonly) throw new DbError('该连接为只读，禁止写入', { code: 'READONLY', status: 403 });
-    const candidate = opts.sessionId ? this.txSessions.get(opts.sessionId) : undefined;
+    const candidate = this.ordinaryTransaction(opts.sessionId);
     if (opts.requireTransaction && (!candidate || candidate.connectionId !== connectionId)) {
       throw new DbError('事务会话不存在或已结束，已拒绝非原子写入', { code: 'ATOMIC_TRANSFER_UNSUPPORTED', status: 409 });
     }
@@ -1628,9 +1827,9 @@ export class ConnectionManager {
       throw err;
     });
     // 事务里的参数化语句必须走被固定的那条连接，与 query() 的逻辑一致。
-    const currentTx = opts.sessionId ? this.txSessions.get(opts.sessionId) : undefined;
+    const currentTx = this.ordinaryTransaction(opts.sessionId);
     const txSession = currentTx && currentTx.connectionId === connectionId ? currentTx : undefined;
-    const txDriver = txSession && supportsTransaction(driver) ? driver : undefined;
+    const txDriver = txSession && transactionUsable(txSession, conn.engine, driver) ? driver : undefined;
     if (opts.requireTransaction && !txDriver) {
       if (opts.executionId) this.activeExecutions.delete(opts.executionId);
       throw new DbError('驱动不再支持事务，已拒绝非原子写入', { code: 'ATOMIC_TRANSFER_UNSUPPORTED', status: 409 });
@@ -1639,12 +1838,13 @@ export class ConnectionManager {
     // 与 query() 相同的内存上限语义：调用方传 maxRows 时用 applyLimit 追加 LIMIT，
     // 只改动 SQL 末尾，不破坏 $1 占位符，参数化执行安全。
     const prepared = opts.maxRows && opts.maxRows > 0 ? applyLimit(sql, opts.maxRows, conn.engine) : sql;
+    const timeoutMs = this.effectiveQueryTimeout(opts.timeoutMs);
     try {
       this.throwIfAborted(opts);
       const result = txDriver && opts.sessionId
-        ? await txDriver.runInTransaction(opts.sessionId, prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, signal: opts.signal, executionId: opts.executionId })
+        ? await txDriver.runInTransaction(opts.sessionId, prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs, signal: opts.signal, executionId: opts.executionId })
         // executionId 透传给驱动供取消点名销毁登记（T14）；不识别该字段的驱动忽略它。
-        : await driver.runParams(prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs: opts.timeoutMs, executionId: opts.executionId });
+        : await driver.runParams(prepared, params, { database: opts.database, maxRows: opts.maxRows, timeoutMs, signal: opts.signal, executionId: opts.executionId });
       this.throwIfAborted(opts);
       if (prepared !== sql && opts.maxRows && result.rowCount >= opts.maxRows) result.truncated = true;
       return result;

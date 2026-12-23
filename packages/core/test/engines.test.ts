@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildCreateTable, buildInsert, buildSelectTable } from '../src/sql/ddl';
-import { ENGINE_IDS, supportsTransactions } from '../src/engines';
+import { ENGINE_IDS, supportsTransactions, supportsTransactionalWrites } from '../src/engines';
 import { ENGINES, dialectOf, engineDefaultPort, engineMeta, engineUsesSchema, isEngine, isSqlEngine } from '../src/engines';
 
 const cols = [
@@ -118,5 +118,27 @@ test('跨请求事务只开给实现了 TransactionDriver 的六个引擎', () =
   // 同家族但未实现事务的引擎必须保持关闭，避免 UI 出现点了会报错的按钮。
   for (const id of ['mariadb', 'tidb', 'cockroachdb', 'timescale', 'duckdb', 'clickhouse'] as const) {
     assert.equal(supportsTransactions(id), false, id);
+  }
+});
+
+test('内部原子写入可放行复用 MySQL / PostgreSQL 事务驱动的协议别名', () => {
+  const allowed = ENGINE_IDS.filter((id) => supportsTransactionalWrites(id)).sort();
+  assert.deepEqual(allowed, [
+    'dm', 'gaussdb', 'goldendb', 'greatsql', 'highgo', 'ivorysql', 'kingbase', 'mariadb', 'mysql',
+    'oceanbase', 'opengauss', 'oracle', 'polardb', 'postgresql', 'sqlite', 'sqlserver', 'tdsql',
+    'tidb', 'timescale', 'vastbase',
+  ]);
+  // 六个 capability.transactions 引擎必然在内。
+  for (const id of ['dm', 'mysql', 'oracle', 'postgresql', 'sqlite', 'sqlserver'] as const) {
+    assert.equal(supportsTransactionalWrites(id), true, id);
+  }
+  // 交互式事务的公开能力位不受影响。
+  for (const id of ['mariadb', 'tidb', 'kingbase', 'timescale'] as const) {
+    assert.equal(supportsTransactions(id), false, id);
+    assert.equal(supportsTransactionalWrites(id), true, id);
+  }
+  // 同协议但 DDL / 事务语义不满足，或非行级事务引擎，一律保持关闭。
+  for (const id of ['doris', 'starrocks', 'gbase8a', 'duckdb', 'clickhouse', 'tdengine', 'influxdb', 'cockroachdb', 'mongodb', 'redis'] as const) {
+    assert.equal(supportsTransactionalWrites(id), false, id);
   }
 });

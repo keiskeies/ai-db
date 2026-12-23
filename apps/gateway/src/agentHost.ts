@@ -43,7 +43,6 @@ import {
   transcriptForSummary,
   supportsInput,
   tablesFromSql,
-  disabledTableInSql,
   isSqlEngine,
   quoteIdent,
   CAPABILITIES,
@@ -90,7 +89,7 @@ import type { AgentTurnClaim, AgentTurnStatus } from './store/runtime';
 import { currentCorrelationId, logGateway, type AlertSender, type GatewayLogger, type GatewayMetrics } from './observability';
 import type { SkillStore } from './skills';
 import { readAttachment } from './attachments';
-import { allTableScanNeedsScope, disabledTableTarget, disabledToolError, filterDisabledObjects, metadataBlockedError, scopeRequiredError, systemCatalogQuery } from './agentContextGuard';
+import { evaluateContextGuard, filterDisabledObjects } from './agentContextGuard';
 import { buildApprovalPreview } from './approvalPreview';
 import {
   briefPathFromRegistry,
@@ -1616,20 +1615,21 @@ export class AgentHost {
     }
     this.throwIfExpired(turn);
     this.assertConnectionAccess(access, connectionId);
+    // 业务上下文要先于 brief 加载：brief 的注入文本也要按当前禁用表/列过滤（F-CTX-5）。
+    const businessContext = conn ? store.agentContextBundle(conn.id, conn.database) : undefined;
     let brief: LoadedBrief | undefined;
     if (conn) {
       const record = this.opts.store.getDatabaseBrief(conn.id, conn.database);
       const briefPath = record?.path ?? defaultBriefPath(this.opts.config.home, conn);
       const briefMarkdown = await readBrief(briefPath);
       this.throwIfExpired(turn);
-      if (briefMarkdown && schemas) brief = loadBrief(briefMarkdown, briefPath, schemas);
+      if (briefMarkdown && schemas) brief = loadBrief(briefMarkdown, briefPath, schemas, businessContext);
     }
 
     const recall = conn
       ? store.recallForTurn(text, { connectionId: conn.id, database: conn.database })
       : { memories: [] as Memory[], glossary: [] as Memory[], sqlExamples: [] as Memory[] };
     const memories = recall.memories;
-    const businessContext = conn ? store.agentContextBundle(conn.id, conn.database) : undefined;
     const attachmentTables = (input.attachments ?? []).map(String).slice(0, 12);
     const reportBrief = intent?.id === 'report'
       ? buildReportBrief({
@@ -2045,35 +2045,14 @@ export class AgentHost {
         const contextDb = businessContext?.database?.toLowerCase() ?? '';
         const targetDb = String(call.args.database ?? conn?.database ?? '').toLowerCase();
         const scoped = !contextDb || !targetDb || targetDb === contextDb;
-        const contextDisabled = businessContext?.disabledTables ?? [];
-        const disabled = scoped ? contextDisabled : [];
-        // SQL 检查不随 args.database 关闭：传一个不同的库名就能把 disabled 置空，
-        // 跨库写法 bizdb.禁用表 也拦不住。名字匹配本来就是「宁可误伤」的硬约束，
-        // 与目标库无关；对象级工具仍按目标库作用域判定。
-        if (contextDisabled.length && typeof call.args.sql === 'string') {
-          const sql = call.args.sql;
-          if (systemCatalogQuery(sql)) return Promise.resolve(metadataBlockedError());
-          const blocked = disabledTableInSql(sql, contextDisabled);
-          if (blocked) {
-            return Promise.resolve({
-              ok: false,
-              summary: '表已被业务上下文禁用',
-              error: {
-                code: 'TABLE_DISABLED',
-                message: `表 ${blocked} 已在业务上下文中禁用，不能执行包含它的 SQL。`,
-                hint: '改用未禁用的表；若确需该表，请让用户在 Agent 上下文里启用它。',
-              },
-              meta: { durationMs: 0 },
-            });
-          }
-        }
-        if (disabled.length) {
-          if (allTableScanNeedsScope(call, disabled)) return Promise.resolve(scopeRequiredError(call.name));
-          const target = disabledTableTarget(call, disabled);
-          if (target) return Promise.resolve(disabledToolError(target));
-        }
+        // 业务上下文（表/列禁用）守卫抽到 agentContextGuard，所有 executor.execute 调用方共用同一套判定：
+        // SQL 文本检查不随 args.database 关闭（防止换库名绕过），对象级工具按目标库作用域判定。
+        const guard = evaluateContextGuard(call as ToolCall, businessContext, scoped);
+        if (guard.blocked) return Promise.resolve(guard.blocked);
+        const disabled = guard.disabledTables;
+        const scopedColumns = guard.disabledColumns;
         return this.opts.executor
-          .execute(call, { sessionId, connectionId: conn?.id, database: conn?.database, disabledTables: disabled, signal })
+          .execute(call, { sessionId, connectionId: conn?.id, database: conn?.database, disabledTables: disabled, disabledColumns: scopedColumns, signal })
           .then((result) => {
             /**
              * 事务状态决定本回合还能不能并发（docs/33 G3）：驱动的事务固定在池内一条连接上，
@@ -2081,7 +2060,7 @@ export class AgentHost {
              */
             if (result.ok && call.name === 'begin_transaction') turnTxOpen = true;
             else if (result.ok && (call.name === 'commit_transaction' || call.name === 'rollback_transaction')) turnTxOpen = false;
-            return filterDisabledObjects(call, result, disabled);
+            return filterDisabledObjects(call, result, disabled, scopedColumns);
           });
       },
       requestApproval: (payload) => this.waitApproval(payload, sessionId, turn),

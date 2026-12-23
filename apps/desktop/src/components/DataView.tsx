@@ -700,9 +700,9 @@ export function DataView({ tab }: { tab: DataTab }) {
         const value = condition.value.trim();
         let expression: string;
         if (condition.op === 'IS NULL' || condition.op === 'IS NOT NULL') expression = `${column} ${condition.op}`;
-        else if (condition.op === 'IN') expression = `${column} IN (${value.split(',').map((item) => quoteLiteral(item.trim())).join(', ')})`;
-        else if (condition.op === 'LIKE' || condition.op === 'NOT LIKE') expression = `${column} ${condition.op} ${quoteLiteral(`%${value}%`)}`;
-        else expression = `${column} ${condition.op} ${quoteLiteral(value)}`;
+        else if (condition.op === 'IN') expression = `${column} IN (${value.split(',').map((item) => quoteLiteral(item.trim(), engine)).join(', ')})`;
+        else if (condition.op === 'LIKE' || condition.op === 'NOT LIKE') expression = `${column} ${condition.op} ${quoteLiteral(`%${value}%`, engine)}`;
+        else expression = `${column} ${condition.op} ${quoteLiteral(value, engine)}`;
         return index === 0 ? expression : `${condition.connector} ${expression}`;
       });
     const sql = parts.join(' ');

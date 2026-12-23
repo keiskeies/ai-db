@@ -1,6 +1,7 @@
 import { classifySql, engineMeta, tablesFromSql, type AppSettings, type DashboardCard, type DashboardCardResult, type DashboardTimeRange, type ReportBlock, type ReportSpec } from '@aidb/core';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
+import { disabledColumnsInSql } from '../agentContextGuard';
 
 /** 仪表板的行上限：图表不需要比这更多的点，再多只是把库拖垮。 */
 const DASHBOARD_MAX_ROWS = 2000;
@@ -26,6 +27,25 @@ export function disabledTablesTouched(sql: string, disabledTables: string[]): st
   if (!disabledTables.length) return [];
   const blocked = new Set(disabledTables.map((table) => table.toLowerCase()));
   return tablesFromSql(sql).filter((table) => blocked.has(table));
+}
+
+/**
+ * 卡片/预览/评测的 SQL 同样受「业务上下文禁用列」约束（F-CTX-2 的执行层闸门不分入口）。
+ * 复用 Agent run_sql 同一套限定列规则（t.col / 别名.col / db.t.col）：与表级一样，SQL 文本检查不随库参数失效。
+ * 未限定裸列名无法从文本判断归属，不在这一层的识别范围内。
+ */
+export function disabledColumnTouched(sql: string, disabledColumns: Record<string, string[]>): { table: string; column: string } | undefined {
+  if (!disabledColumns || !Object.keys(disabledColumns).length) return undefined;
+  return disabledColumnsInSql(sql, disabledColumns);
+}
+
+/** 与 Agent 侧 COLUMN_DISABLED 同口径的人话错误。 */
+export function disabledColumnMessage(hit: { table: string; column: string }): string {
+  return `列 ${hit.table}.${hit.column} 已在 Agent 上下文中禁用，不能读取或聚合。`;
+}
+
+export function disabledTableMessage(blocked: string[]): string {
+  return `这些表已在 Agent 上下文中禁用：${blocked.join('、')}`;
 }
 
 function quoteTime(value: string): string {
@@ -90,20 +110,23 @@ export async function refreshDashboardCards(input: {
   const { store, manager, settings, cards, range } = input;
   const results: DashboardCardResult[] = [];
   const queue = [...cards];
+  const reject = (card: DashboardCard, reason: string) => {
+    results.push({ cardId: card.id, status: 'error', columns: [], rows: [], durationMs: 0, error: reason });
+    store.updateDashboardCard(card.id, { lastStatus: 'error', lastError: reason });
+  };
   const workers = Array.from({ length: Math.min(REFRESH_CONCURRENCY, queue.length) }, async () => {
     for (let card = queue.shift(); card; card = queue.shift()) {
       const guard = assertDashboardSql(card.sql);
       if (guard) {
-        const rejected: DashboardCardResult = {
-          cardId: card.id,
-          status: 'error',
-          columns: [],
-          rows: [],
-          durationMs: 0,
-          error: guard,
-        };
-        results.push(rejected);
-        store.updateDashboardCard(card.id, { lastStatus: 'error', lastError: guard });
+        reject(card, guard);
+        continue;
+      }
+      // 上下文禁用项在保存时已挡过，但用户改了业务上下文后旧卡还在板上：刷新这层必须再挡一次（F-CTX-2）。
+      const bundle = store.agentContextBundle(card.connectionId, card.database);
+      const blockedTables = disabledTablesTouched(card.sql, bundle.disabledTables);
+      const blockedColumn = disabledColumnTouched(card.sql, bundle.disabledColumns);
+      if (blockedTables.length || blockedColumn) {
+        reject(card, blockedTables.length ? disabledTableMessage(blockedTables) : disabledColumnMessage(blockedColumn!));
         continue;
       }
       const filtered = range && card.timeColumn ? applyTimeRange(card.sql, card.timeColumn, range) : card.sql;

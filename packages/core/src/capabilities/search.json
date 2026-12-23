@@ -105,8 +105,8 @@
   ],
   "maxRisk": "read",
   "constraints": [
-    "数据全文搜索有成本上限：最多扫描 25 张表 × 6 个文本列 × 5 行，单次 15 秒超时",
-    "数据全文搜索会跳过 业务上下文 中禁用的表",
+    "数据全文搜索有成本上限：总预算 25 秒，单表最多 15 秒；最多扫描 25 张表 × 6 个文本列 × 5 行",
+    "数据全文搜索会跳过 业务上下文 中禁用的表和列；结果不完整时 truncated=true，并返回 skippedTables、failedTables、rowLimitTables（命中触达单表 5 行上限）、columnLimitTables（文本列超过 6 列只搜前 6 列）",
     "Agent 侧的 search_objects 只覆盖对象名与注释，不覆盖数据内容"
   ]
 }

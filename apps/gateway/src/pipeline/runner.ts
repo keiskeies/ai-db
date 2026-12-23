@@ -71,7 +71,10 @@ function sanitizeRows(rows: Record<string, unknown>[]): Record<string, unknown>[
 export async function runPipeline(deps: PipelineDeps, opts: RunPipelineOptions): Promise<PipelineRunOutcome> {
   const { store, manager } = deps;
   const spec = opts.pipeline.spec;
-  const issues = validatePipelineSpec(spec);
+  const issues = validatePipelineSpec(spec, {
+    engineFor: (connectionId) => store.getConnection(connectionId)?.engine,
+    engine: opts.pipeline.connectionId ? store.getConnection(opts.pipeline.connectionId)?.engine : undefined,
+  });
   if (issues.length) {
     throw new PipelineError(`流水线定义有问题：${issues.map((issue) => issue.message).join('；')}`, 'PIPELINE_SPEC_INVALID', '按提示修正后重跑');
   }
@@ -241,8 +244,13 @@ export async function runPipeline(deps: PipelineDeps, opts: RunPipelineOptions):
   if (!failed) {
     run.status = 'ok';
     run.message = `${run.steps.length} 步 / ${run.rowsOut} 行${lastStep?.meta?.written !== undefined ? ` · 写入 ${lastStep.meta.written}` : ''}`;
+  } else {
+    // 失败也要有可读的汇总：桌面端通知与历史详情直接读 run.message / run.error。
+    run.message = run.error ?? '运行失败';
   }
 
-  if (!failed) await emit({ type: 'done', run, durationMs: run.durationMs ?? 0 });
+  // 终态事件无条件发出：步骤失败或取消时 run.status 已是 'error'，若不再发 done，
+  // SSE 消费方（桌面端运行横幅）会永远停在「运行中」。done 是唯一的终止事件。
+  await emit({ type: 'done', run, durationMs: run.durationMs ?? 0 });
   return { run, state };
 }

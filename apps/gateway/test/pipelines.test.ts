@@ -660,3 +660,29 @@ test('删除流水线连同历史一起清掉', async () => {
   assert.equal((await api(`/pipelines/${id}`, { method: 'DELETE' })).status, 204);
   assert.equal((await api<{ runs: unknown[] }>(`/pipelines/${id}/runs`)).status, 404);
 });
+
+test('流水线校验按连接方言拆 SQL：PG 美元引用不误报、写语句仍拦', async () => {
+  // 只建元数据，不真连 PG：校验只用 engine。
+  const pg = gateway.store.createConnection({ name: 'PG校验', engine: 'postgresql', host: '127.0.0.1', port: 1, database: 'demo', username: 'u' });
+  try {
+    const dollarSpec = {
+      version: 1,
+      steps: [{ id: 'fetch', type: 'db.query', with: { connectionId: pg.id, sql: 'SELECT $$a;b$$ AS body' } }],
+    };
+    const ok = await api<{ issues: unknown[] }>('/pipelines/validate', { method: 'POST', body: JSON.stringify({ spec: dollarSpec }) });
+    assert.deepEqual(ok.body.issues, [], '步骤连接是 PG 时应按 PG 方言拆分');
+    const created = await api<{ pipeline: { id: string } }>('/pipelines', {
+      method: 'POST',
+      body: JSON.stringify({ name: '美元引用取数', connectionId: pg.id, spec: dollarSpec }),
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    await api(`/pipelines/${created.body.pipeline.id}`, { method: 'DELETE' });
+    const bad = await api<{ issues: Array<{ message: string }> }>('/pipelines/validate', {
+      method: 'POST',
+      body: JSON.stringify({ spec: { version: 1, steps: [{ id: 'fetch', type: 'db.query', with: { connectionId: pg.id, sql: 'SELECT 1; DROP TABLE t' } }] } }),
+    });
+    assert.ok(bad.body.issues.some((issue) => /只能执行只读 SQL/.test(issue.message)));
+  } finally {
+    gateway.store.deleteConnection(pg.id);
+  }
+});

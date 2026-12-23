@@ -1030,11 +1030,11 @@ function buildInsertSql(engine: Engine, table: TableInfo, rows = 3): string {
       if (/int|serial/.test(t)) return String(10 + r);
       if (/decimal|numeric|real|double|float/.test(t)) return `${(r * 19.9).toFixed(2)}`;
       if (/timestamp|date/.test(t)) return 'CURRENT_TIMESTAMP';
-      if (n === 'status' || n === 'state') return quoteLiteral('active');
-      if (n === 'email' || n === 'mail') return quoteLiteral(`demo${r}@example.com`);
-      if (n === 'phone' || n === 'mobile') return quoteLiteral(`1380000000${r}`);
-      if (n === 'name' || n === 'title') return quoteLiteral(`示例数据 ${r}`);
-      return quoteLiteral(`demo_${r}`);
+      if (n === 'status' || n === 'state') return quoteLiteral('active', engine);
+      if (n === 'email' || n === 'mail') return quoteLiteral(`demo${r}@example.com`, engine);
+      if (n === 'phone' || n === 'mobile') return quoteLiteral(`1380000000${r}`, engine);
+      if (n === 'name' || n === 'title') return quoteLiteral(`示例数据 ${r}`, engine);
+      return quoteLiteral(`demo_${r}`, engine);
     });
     values.push(`(${row.join(', ')})`);
   }

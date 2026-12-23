@@ -453,6 +453,9 @@ export class CommandRunner {
         error: step.error.message,
         finishedAt: state.info.finishedAt,
         durationMs: state.info.durationMs,
+        // 查询失败的报告保留已算出的部分结果（质量提示/降级原因随 spec 落盘），
+        // 但终态是 failed：读取方可以展示，不能当作完整成功。
+        ...(err?.reportResult !== undefined ? { result: err.reportResult } : {}),
       });
       this.store.updateArtifact(state.artifactId, { status: 'error' });
       this.emit(state, { type: 'error', runId: state.info.id, code: step.error.code, message: step.error.message });
@@ -607,12 +610,36 @@ export class CommandRunner {
             spec.meta.notes = [...(spec.meta.notes ?? []), reason];
             // 降级必须让读者看得见：确定性报告只有规模盘点与固定口径指标，
             // 如果它在界面上和 Agent 报告长得一模一样，用户会把它当成分析结论。
-            spec.meta.degraded = reason;
+            spec.meta.degraded = spec.meta.degraded ? `${reason}；${spec.meta.degraded}` : reason;
           }
         } else {
           spec = await generateReport(this.store, this.manager, { sources, topic, tables, period, audience, target }, state.controller.signal);
         }
         throwIfAborted(state.controller.signal);
+        const queryIssues = spec.meta.queryErrors ?? [];
+        if (queryIssues.length) {
+          // 查询失败不是「没数据」：报告仍保留已算出的部分，但运行不能标 succeeded，
+          // 否则读者/调度器会把不完整统计当完整结论。
+          const message = `报告统计不完整：${queryIssues.length} 项查询失败`;
+          this.store.addAudit({
+            actor: 'user',
+            connectionId: sources[0]?.connectionId,
+            database: sources[0]?.database,
+            tool: 'command.report',
+            risk: 'read',
+            approval: 'none',
+            status: 'error',
+            durationMs: Date.now() - started,
+            meta: {
+              runId: state.info.id,
+              artifactId: state.artifactId,
+              sources: sources.map((source) => source.connectionId),
+              queryErrors: queryIssues.length,
+              stages: [...new Set(queryIssues.map((issue) => issue.stage))],
+            },
+          });
+          throw Object.assign(new Error(message), { code: 'REPORT_INCOMPLETE', reportResult: spec });
+        }
         this.store.addAudit({
           actor: 'user',
           connectionId: sources[0]?.connectionId,
@@ -692,10 +719,19 @@ export class CommandRunner {
         if (!source) throw Object.assign(new Error('缺少连接'), { code: 'INVALID_INPUT', status: 400 });
         if (!this.executor) throw Object.assign(new Error('执行器未初始化'), { code: 'COMMAND_FAILED', status: 500 });
         const started = Date.now();
-        const audit = await this.executor.execute(
-          { id: `fix-${state.info.id}`, name: 'audit_database', args: { connectionId: source.connectionId, database: source.database } },
-          { sessionId: `command:${state.info.id}`, connectionId: source.connectionId, database: source.database, signal: state.controller.signal },
-        );
+        // 修复体检也是 AI 工具调用：与主 Agent 同一套业务上下文（表/列禁用）守卫，
+        // 否则被禁用的表或列会从体检发现里回显，甚至出现在修复计划里。
+        const fixDatabase = source.database ?? this.store.getConnection(source.connectionId)?.database;
+        const fixBundle = this.store.agentContextBundle(source.connectionId, fixDatabase);
+        const fixCall = { id: `fix-${state.info.id}`, name: 'audit_database', args: { connectionId: source.connectionId, database: source.database } };
+        const audit = await this.executor.execute(fixCall, {
+          sessionId: `command:${state.info.id}`,
+          connectionId: source.connectionId,
+          database: source.database,
+          disabledTables: fixBundle.disabledTables,
+          disabledColumns: fixBundle.disabledColumns,
+          signal: state.controller.signal,
+        });
         throwIfAborted(state.controller.signal);
         if (!audit.ok) {
           throw Object.assign(new Error(audit.error?.message ?? '体检失败'), { code: audit.error?.code ?? 'FIX_FAILED', status: 400 });

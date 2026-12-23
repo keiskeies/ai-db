@@ -14,6 +14,9 @@ import { t as tr } from '../../i18n';
  * （不传 `connectionId` prop，由 `CapabilityForm` 渲染连接选择器）。
  * 「每 10s 自动刷新」「终止会话」是 UI 行为，不属于表单字段，保持手写。
  */
+/** 自动轮询间隔：一次未返回前不发下一次，避免慢连接上请求堆积（审计 F-OPS-1/H9）。 */
+const MONITOR_POLL_INTERVAL_MS = 10_000;
+
 export function MonitorTool() {
   const activeConnectionId = useApp((s) => s.activeConnectionId);
   const connections = useApp((s) => s.connections);
@@ -28,42 +31,78 @@ export function MonitorTool() {
   const [auto, setAuto] = useState(true);
 
   const connectionId = String(values.connectionId ?? '');
+  // 终止请求结束时用它判断用户是否已切换连接：切走后不能再拿旧连接的 load 回写界面。
+  const connectionRef = useRef(connectionId);
+  connectionRef.current = connectionId;
   // 序列号守卫：切换连接后，在飞旧请求返回时不得覆盖新连接的数据/清除新连接的加载态。
   const loadSeq = useRef(0);
+  // 同一时刻只保留一个监控请求：轮询到达时若上一次还没回来就跳过，慢连接不再堆积请求。
+  // 手动刷新（force）则取消上一次在途请求后立即发起新请求。
+  const loadInFlight = useRef(false);
+  const loadAbort = useRef<AbortController | null>(null);
 
-  const load = useCallback(async () => {
-    const seq = ++loadSeq.current;
+  const load = useCallback(async (force = false) => {
     if (!connectionId) return;
+    if (loadInFlight.current && !force) return;
+    const seq = ++loadSeq.current;
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
+    loadInFlight.current = true;
     setLoading(true);
     try {
-      const { monitor: data } = await api.monitor(connectionId);
-      if (seq !== loadSeq.current) return;
+      const { monitor: data } = await api.monitor(connectionId, controller.signal);
+      if (seq !== loadSeq.current || controller.signal.aborted) return;
       setMonitor(data);
     } catch (err: any) {
-      if (seq === loadSeq.current) notify('error', tr("监控失败"), err?.message);
+      // 主动取消（切换连接/手动刷新）不是失败，不弹错误提示。
+      if (seq === loadSeq.current && !controller.signal.aborted) notify('error', tr("监控失败"), err?.message);
     } finally {
-      if (seq === loadSeq.current) setLoading(false);
+      if (seq === loadSeq.current) {
+        loadInFlight.current = false;
+        if (loadAbort.current === controller) loadAbort.current = null;
+        setLoading(false);
+      }
     }
   }, [connectionId, notify]);
 
   useEffect(() => {
     void load();
+    return () => {
+      loadAbort.current?.abort();
+      loadAbort.current = null;
+      loadInFlight.current = false;
+    };
   }, [load]);
 
   useEffect(() => {
     if (!auto) return;
-    const timer = setInterval(() => void load(), 10000);
+    const timer = setInterval(() => void load(), MONITOR_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [auto, load]);
 
+  // 终止请求可取消：卸载/切换连接后不再回写提示，也避免把已取消当成失败弹错（F-cross-2）。
+  const killAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    killAbort.current?.abort();
+    killAbort.current = null;
+  }, []);
+
   const kill = async (sessionId: string) => {
     if (!(await askConfirm({ message: tr("终止会话 {0}？", [sessionId]), detail: tr("该操作不可撤销，会话会被服务端强制断开。"), danger: true, confirmLabel: tr("终止") }))) return;
+    killAbort.current?.abort();
+    const controller = new AbortController();
+    killAbort.current = controller;
+    const targetConnection = connectionId;
     try {
-      await api.killSession({ connectionId, sessionId });
+      await api.killSession({ connectionId: targetConnection, sessionId }, controller.signal);
+      if (controller.signal.aborted) return;
       notify('success', tr("会话已终止"));
-      await load();
+      if (connectionRef.current === targetConnection) await load(true);
     } catch (err: any) {
-      notify('error', tr("终止失败"), err?.message);
+      if (!controller.signal.aborted) notify('error', tr("终止失败"), err?.message);
+    } finally {
+      if (killAbort.current === controller) killAbort.current = null;
     }
   };
 
@@ -81,11 +120,10 @@ export function MonitorTool() {
               setValues((current) => ({ ...current, [key]: value }));
               if (key === 'connectionId') setMonitor(null);
             }}
-            disabled={loading}
             testIdPrefix="monitor"
           />
         </div>
-        <button className="btn" onClick={() => void load()} disabled={loading}>
+        <button className="btn" onClick={() => void load(true)}>
           {loading ? <Loader2 size={12} className="spin" style={{ animation: 'spin .8s linear infinite' }} /> : <RefreshCw size={12} />}{tr(" 刷新 ")}</button>
         <label className="checkbox"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> {tr(" 每 10s 自动刷新")}</label>
         <span className="spacer" />
@@ -94,6 +132,7 @@ export function MonitorTool() {
       <div className="tool-scroll">
         {!monitor ? <div className="dash-empty">{tr("选择连接以读取指标。")}</div> : null}
         {monitor?.error ? <div className="risk-banner">{monitor.error}</div> : null}
+        {monitor?.sessionsError ? <div className="risk-banner">{tr("会话列表读取失败：{0}", [monitor.sessionsError])}</div> : null}
         <div className="monitor-grid">
           {(monitor?.sections ?? []).map((section: any) => (
             <div key={section.title} className="panel">

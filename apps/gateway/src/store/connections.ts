@@ -256,6 +256,10 @@ export class ConnectionsRepo {
     this.db.exec('DELETE FROM connections WHERE id = ?', [id]);
     // 仪表板卡片是我们自己的元数据：连接没了还留着，就是指向不存在库的死配置
     this.db.exec('DELETE FROM dashboard_cards WHERE connection_id = ?', [id]);
+    // 以下元数据都以连接为归属：连接删除后留着只会指向不存在的库，还会把旧密码/旧假设带回来。
+    this.db.exec('DELETE FROM agent_context WHERE connection_id = ?', [id]);
+    this.db.exec('DELETE FROM database_briefs WHERE connection_id = ?', [id]);
+    this.db.exec('DELETE FROM schema_cache WHERE connection_id = ?', [id]);
   }
 
   touchConnection(id: string): void {
@@ -287,6 +291,25 @@ export class ConnectionsRepo {
       [scopeKey, record.connectionId, record.database ?? null, record.path, record.schemaHash ?? null, record.generatedAt, now],
     );
     return this.getDatabaseBrief(record.connectionId, record.database)!;
+  }
+
+  listDatabaseBriefs(connectionId?: string): DatabaseBriefRecord[] {
+    const rows = connectionId
+      ? this.db.all<Record<string, any>>('SELECT * FROM database_briefs WHERE connection_id = ? ORDER BY scope_key', [connectionId])
+      : this.db.all<Record<string, any>>('SELECT * FROM database_briefs ORDER BY scope_key');
+    return rows.map((row) => ({
+      scopeKey: row.scope_key,
+      connectionId: row.connection_id,
+      database: row.database_name ?? undefined,
+      path: row.path,
+      schemaHash: row.schema_hash ?? undefined,
+      generatedAt: row.generated_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  deleteDatabaseBrief(connectionId: string, database?: string): boolean {
+    return this.db.exec('DELETE FROM database_briefs WHERE scope_key = ?', [`${connectionId}/${database ?? ''}`]).changes > 0;
   }
 
   renameGroup(from: string, to: string): number {

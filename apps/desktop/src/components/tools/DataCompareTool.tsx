@@ -7,6 +7,11 @@ import { askConfirm } from '../AskDialog';
 import { Select, Option } from '../ui';
 import { t as tr } from '../../i18n';
 
+/** 行键：多 schema 下同名表不能互相覆盖（F-CMP-2/F-CMP-9）。 */
+function rowKey(row: { schema?: string; table: string }): string {
+  return row.schema ? `${row.schema}.${row.table}` : row.table;
+}
+
 export function DataCompareTool() {
   const connections = useApp((s) => s.connections);
   const activeConnectionId = useApp((s) => s.activeConnectionId);
@@ -19,30 +24,51 @@ export function DataCompareTool() {
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const controllerRef = useRef<AbortController | null>(null);
+  const compareControllerRef = useRef<AbortController | null>(null);
 
   // 组件卸载时中止在途的替换同步：否则网关继续写目标库而界面已消失。
-  useEffect(() => () => controllerRef.current?.abort(), []);
+  useEffect(() => () => {
+    controllerRef.current?.abort();
+    compareControllerRef.current?.abort();
+  }, []);
 
   const compare = async () => {
+    compareControllerRef.current?.abort();
+    const controller = new AbortController();
+    compareControllerRef.current = controller;
     setLoading(true);
     setResult(null);
     setSelected(new Set());
     try {
-      const { result: compared } = await api.compareData({ sourceId, sourceDatabase: sourceDb || undefined, targetId, targetDatabase: targetDb || undefined });
+      const { result: compared } = await api.compareData(
+        { sourceId, sourceDatabase: sourceDb || undefined, targetId, targetDatabase: targetDb || undefined },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setResult(compared);
-      setSelected(new Set(compared.rows.filter((row: any) => row.status === 'different').map((row: any) => row.table)));
+      setSelected(new Set(compared.rows.filter((row: any) => row.status === 'different').map((row: any) => rowKey(row))));
     } catch (err: any) {
-      notify('error', tr("数据对比失败"), err?.message);
+      if (controller.signal.aborted || err?.name === 'AbortError') {
+        if (compareControllerRef.current === controller) notify('warning', tr("已取消数据对比"));
+      } else notify('error', tr("数据对比失败"), err?.message);
     } finally {
-      setLoading(false);
+      if (compareControllerRef.current === controller) {
+        compareControllerRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   // T9（docs/38）：走 SSE 流式传输而非裸 POST——30s 默认超时曾把大表同步腰斩成
   // 「同步失败」而网关还在后台写；流式带来取消能力与真实终止态归因。
   const sync = async () => {
-    if (!selected.size) return;
-    if (!(await askConfirm({ title: tr("替换目标数据"), message: tr("将用源数据替换目标中 {0} 张表。", [selected.size]), detail: tr("目标表会先清空再写入，原数据不可恢复。"), danger: true, confirmLabel: tr("替换") }))) return;
+    // 多 schema 同名表必须带上 schema 限定名一起提交，否则传输端只能按裸名命中
+    // 所有 schema 的同名表，替换同步会写错目标（F-CMP-2/F-CMP-9）。
+    const selectedTables = (result?.rows ?? [])
+      .filter((row: any) => selected.has(rowKey(row)))
+      .map((row: any) => rowKey(row));
+    if (!selectedTables.length) return;
+    if (!(await askConfirm({ title: tr("替换目标数据"), message: tr("将用源数据替换目标中 {0} 张表。", [selectedTables.length]), detail: tr("目标表会先清空再写入，原数据不可恢复。"), danger: true, confirmLabel: tr("替换") }))) return;
     setLoading(true);
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -51,7 +77,7 @@ export function DataCompareTool() {
     let failedTables = 0;
     try {
       await streamTransfer(
-        { sourceId, sourceDatabase: sourceDb || undefined, targetId, targetDatabase: targetDb || undefined, tables: [...selected], mode: 'replace', createMissing: true },
+        { sourceId, sourceDatabase: sourceDb || undefined, targetId, targetDatabase: targetDb || undefined, tables: selectedTables, mode: 'replace', createMissing: true },
         (event) => {
           if (event.type === 'table-error') failedTables += 1;
           if (event.type === 'done') {
@@ -106,6 +132,11 @@ export function DataCompareTool() {
         </div>
         <button className="btn primary" style={{ alignSelf: 'flex-end' }} onClick={() => void compare()} disabled={loading}>
           {loading ? <Loader2 size={12} className="spin" style={{ animation: 'spin .8s linear infinite' }} /> : <RefreshCw size={12} />}{tr(" 对比 ")}</button>
+        {loading && compareControllerRef.current ? (
+          <button className="btn ghost" data-testid="compare-cancel" style={{ alignSelf: 'flex-end' }} onClick={() => compareControllerRef.current?.abort()}>
+            <Square size={10} /> {tr("取消对比")}
+          </button>
+        ) : null}
       </div>
       <div className="tool-scroll">
         {!result ? (
@@ -119,20 +150,20 @@ export function DataCompareTool() {
               <div className="panel-head">{tr("表 ")}<span className="badge">{result.rows.length}</span><div className="spacer" /><span className="muted">{tr("已选 ")}{selected.size}</span></div>
               <div className="transfer-list">
                 {result.rows.map((row: any) => (
-                  <label key={row.table} className="transfer-row">
+                  <label key={rowKey(row)} className="transfer-row">
                     <input
                       type="checkbox"
-                      checked={selected.has(row.table)}
+                      checked={selected.has(rowKey(row))}
                       onChange={(e) => {
                         const next = new Set(selected);
-                        if (e.target.checked) next.add(row.table);
-                        else next.delete(row.table);
+                        if (e.target.checked) next.add(rowKey(row));
+                        else next.delete(rowKey(row));
                         setSelected(next);
                       }}
                       disabled={row.status === 'same' || row.status === 'missing'}
                     />
                     <span className={`badge ${row.status === 'same' ? 'read' : row.status === 'different' ? 'write' : row.status === 'missing' ? 'destructive' : ''}`}>{row.status}</span>
-                    <span className="mono">{row.table}</span>
+                    <span className="mono">{rowKey(row)}</span>
                     <span className="spacer" />
                     <span className="muted" style={{ fontSize: 10 }}>
                       {row.status === 'missing' ? tr("目标缺少表") : `${row.sourceRows.toLocaleString()} → ${row.targetRows?.toLocaleString?.() ?? '?'}`}
@@ -143,7 +174,7 @@ export function DataCompareTool() {
               </div>
             </div>
             <div className="row" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
-              {/* controllerRef 只在 sync 期间非空；对比中 loading 但无可取消的流，不显示。 */}
+              {/* controllerRef 只在 sync 期间非空；对比中的取消按钮在顶部（compare-cancel）。 */}
               {loading && controllerRef.current ? (
                 <button className="btn ghost" data-testid="compare-sync-cancel" onClick={() => controllerRef.current?.abort()}>
                   <Square size={10} /> {tr(" 取消 ")}

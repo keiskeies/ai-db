@@ -180,8 +180,12 @@ export function JobsTool() {
               <button
                 className="btn small"
                 onClick={async () => {
-                  await api.updateJob(job.id, { enabled: !job.enabled });
-                  await load();
+                  try {
+                    await api.updateJob(job.id, { enabled: !job.enabled });
+                    await load();
+                  } catch (err: any) {
+                    notify('error', tr("更新任务失败"), err?.message);
+                  }
                 }}
               >
                 {job.enabled ? tr("暂停") : tr("启用")}
@@ -190,8 +194,12 @@ export function JobsTool() {
                 className="icon-btn danger"
                 onClick={async () => {
                   if (!(await askConfirm({ message: tr("删除任务「{0}」？", [job.name]), danger: true, confirmLabel: tr("删除") }))) return;
-                  await api.deleteJob(job.id);
-                  await load();
+                  try {
+                    await api.deleteJob(job.id);
+                    await load();
+                  } catch (err: any) {
+                    notify('error', tr("删除任务失败"), err?.message);
+                  }
                 }}
               >
                 <Trash2 size={12} />

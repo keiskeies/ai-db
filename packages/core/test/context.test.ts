@@ -114,6 +114,34 @@ test('bundleAgentContext drops malformed relations instead of emitting broken jo
   assert.deepEqual(bundle.disabledColumns, {});
 });
 
+test('bundleAgentContext drops relations turned off at relation level (F-CTX-4)', () => {
+  const bundle = bundleAgentContext(
+    [
+      entry({ kind: 'relation', table: 'orders', column: 'user_id', refTable: 'users', refColumn: 'id', enabled: false }),
+      entry({ kind: 'relation', table: 'orders', column: 'product_id', refTable: 'products', refColumn: 'id' }),
+    ],
+    { connectionId: 'c1', database: 'shop' },
+  );
+  assert.deepEqual(bundle.relations, [{ leftTable: 'orders', leftColumn: 'product_id', rightTable: 'products', rightColumn: 'id', description: undefined }]);
+  assert.equal(formatRelations(bundle), '- orders.product_id = products.id');
+  assert.ok(!formatRelations(bundle).includes('user_id'), '关闭的关系不能进 prompt');
+});
+
+test('bundleAgentContext drops relations whose either endpoint table is disabled (F-CTX-4)', () => {
+  const bundle = bundleAgentContext(
+    [
+      entry({ kind: 'relation', table: 'orders', column: 'user_id', refTable: 'users', refColumn: 'id' }),
+      entry({ kind: 'relation', table: 'orders', column: 'product_id', refTable: 'products', refColumn: 'id' }),
+      entry({ kind: 'table', table: 'USERS', enabled: false }),
+    ],
+    { connectionId: 'c1', database: 'shop' },
+  );
+  assert.deepEqual(bundle.relations.map((r) => r.leftColumn), ['product_id'], '端点 users 被禁用的关系要滤掉');
+  const prompt = buildSystemPrompt({ databases: schema, mode: 'ask', memories: [], context: bundle });
+  assert.ok(prompt.includes('orders.product_id = products.id'));
+  assert.ok(!prompt.includes('orders.user_id = users.id'), '禁用表相关的 join 关系不能出现在 prompt');
+});
+
 // ---------- compressSchema ----------
 
 test('compressSchema without a bundle is byte-identical to the pre-P1 output', () => {

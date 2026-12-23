@@ -17,40 +17,68 @@ export interface UsersResult {
   note?: string;
 }
 
+export interface UsersExecutionOptions {
+  /** 请求断连/取消信号，透传给所有 manager.query 调用。 */
+  signal?: AbortSignal;
+  /** 路由 requestExecution 生成的执行追踪 id，取消时由 manager.cancelExecution 定位在途查询。 */
+  executionId?: string;
+}
+
 const USER_RE = /^[A-Za-z0-9_.$@-]{1,64}$/;
 const ROLE_RE = /^[A-Za-z0-9_.$@-]{1,64}$/;
 const HOST_RE = /^[A-Za-z0-9_.%:-]{1,128}$/;
 const PRIV_RE = /^[A-Za-z0-9_ ,]+$/;
 const SCOPE_RE = /^[A-Za-z0-9_.%*-]+$/;
 
+function invalid(message: string): never {
+  // 契约已经声明必填/格式后，执行层仍要兜底；返回 400 而不是 500（否则前端只会看到通用错误）。
+  throw Object.assign(new Error(message), { code: 'INVALID_INPUT', status: 400 });
+}
+
 function requireUser(name: unknown): string {
   const text = String(name ?? '').trim();
-  if (!USER_RE.test(text)) throw new Error('用户名不合法（允许字母、数字、_ . $ @ -）');
+  if (!USER_RE.test(text)) invalid('用户名不合法（允许字母、数字、_ . $ @ -）');
   return text;
 }
 
 function requireRole(name: unknown): string {
   const text = String(name ?? '').trim();
-  if (!ROLE_RE.test(text)) throw new Error('角色名不合法');
+  if (!ROLE_RE.test(text)) invalid('角色名不合法');
   return text;
 }
 
 function requirePassword(value: unknown): string {
   const text = String(value ?? '');
-  if (text.length < 4) throw new Error('密码至少 4 位');
+  if (text.length < 4) invalid('密码至少 4 位');
   return text;
 }
 
-export async function listUsers(store: Store, manager: ConnectionManager, connectionId: string): Promise<UsersResult> {
+export async function listUsers(
+  store: Store,
+  manager: ConnectionManager,
+  connectionId: string,
+  opts: UsersExecutionOptions = {},
+): Promise<UsersResult> {
   const conn = store.getConnection(connectionId);
   if (!conn) throw new Error('连接不存在');
   const family = engineMeta(conn.engine).dialect;
   const query = async (sql: string) => {
-    const batch = await manager.query(connectionId, sql, { database: conn.database, maxRows: 500, allowMulti: false, autoLimit: false, actor: 'user' });
+    const batch = await manager.query(connectionId, sql, {
+      database: conn.database,
+      maxRows: 500,
+      allowMulti: false,
+      autoLimit: false,
+      actor: 'user',
+      signal: opts.signal,
+      executionId: opts.executionId,
+    });
     const set = batch.sets[0];
     return { names: set?.columns.map((column) => column.name) ?? [], rows: set?.rows ?? [] };
   };
-  if (family === 'sqlite') return { supported: false, users: [], note: 'SQLite 没有服务器账户体系，权限由文件系统决定。' };
+  // family 只是 SQL 方言：DuckDB 的 dialect 也是 sqlite，但两者都没有服务器账户体系。
+  // 按 engine 分支，避免把 DuckDB 当 SQLite 去读 sqlite_master/pragma_*，也不要给错文案。
+  if (conn.engine === 'sqlite') return { supported: false, users: [], note: 'SQLite 没有服务器账户体系，权限由文件系统决定。' };
+  if (conn.engine === 'duckdb') return { supported: false, users: [], note: 'DuckDB 没有服务器账户体系，用户认证由宿主程序/文件权限控制。' };
   if (family === 'mysql') {
     const result = await query('SELECT User, Host, plugin, account_locked FROM mysql.user ORDER BY User, Host');
     const names = result.names.map((name) => name.toLowerCase());
@@ -129,6 +157,7 @@ export async function manageUser(
   connectionId: string,
   action: 'create' | 'drop' | 'grant',
   payload: { name?: string; host?: string; password?: string; privileges?: string; scope?: string; role?: string },
+  opts: UsersExecutionOptions = {},
 ): Promise<{ sql: string[] }> {
   const conn = store.getConnection(connectionId);
   if (!conn) throw new Error('连接不存在');
@@ -136,23 +165,25 @@ export async function manageUser(
   const name = requireUser(payload.name);
   const statements: string[] = [];
   const isMysql = family === 'mysql';
+  if (conn.engine === 'sqlite') invalid('SQLite 没有服务器账户体系，权限由文件系统决定。');
+  if (conn.engine === 'duckdb') invalid('DuckDB 没有服务器账户体系，用户认证由宿主程序/文件权限控制。');
   if (isMysql) {
     const host = String(payload.host ?? '%').trim() || '%';
-    if (!HOST_RE.test(host)) throw new Error('主机名不合法');
+    if (!HOST_RE.test(host)) invalid('主机名不合法');
     if (action === 'create') {
-      statements.push(`CREATE USER ${quoteLiteral(name)}@${quoteLiteral(host)} IDENTIFIED BY ${quoteLiteral(requirePassword(payload.password))}`);
+      statements.push(`CREATE USER ${quoteLiteral(name, conn.engine)}@${quoteLiteral(host, conn.engine)} IDENTIFIED BY ${quoteLiteral(requirePassword(payload.password), conn.engine)}`);
     } else if (action === 'drop') {
-      statements.push(`DROP USER ${quoteLiteral(name)}@${quoteLiteral(host)}`);
+      statements.push(`DROP USER ${quoteLiteral(name, conn.engine)}@${quoteLiteral(host, conn.engine)}`);
     } else {
       const privileges = String(payload.privileges ?? 'SELECT').trim();
       const scope = String(payload.scope ?? '*.*').trim();
-      if (!PRIV_RE.test(privileges)) throw new Error('权限表达式不合法');
-      if (!SCOPE_RE.test(scope)) throw new Error('权限范围不合法');
-      statements.push(`GRANT ${privileges} ON ${scope} TO ${quoteLiteral(name)}@${quoteLiteral(host)}`);
+      if (!PRIV_RE.test(privileges)) invalid('权限表达式不合法');
+      if (!SCOPE_RE.test(scope)) invalid('权限范围不合法');
+      statements.push(`GRANT ${privileges} ON ${scope} TO ${quoteLiteral(name, conn.engine)}@${quoteLiteral(host, conn.engine)}`);
     }
   } else if (family === 'postgres') {
     const user = quoteIdent(name, conn.engine);
-    if (action === 'create') statements.push(`CREATE ROLE ${user} LOGIN PASSWORD ${quoteLiteral(requirePassword(payload.password))}`);
+    if (action === 'create') statements.push(`CREATE ROLE ${user} LOGIN PASSWORD ${quoteLiteral(requirePassword(payload.password), conn.engine)}`);
     else if (action === 'drop') statements.push(`DROP ROLE ${user}`);
     else {
       const role = requireRole(payload.role ?? payload.privileges);
@@ -161,7 +192,7 @@ export async function manageUser(
   } else if (family === 'mssql') {
     const user = quoteIdent(name, conn.engine);
     if (action === 'create') {
-      statements.push(`CREATE LOGIN ${user} WITH PASSWORD = ${quoteLiteral(requirePassword(payload.password))}`);
+      statements.push(`CREATE LOGIN ${user} WITH PASSWORD = ${quoteLiteral(requirePassword(payload.password), conn.engine)}`);
       statements.push(`CREATE USER ${user} FOR LOGIN ${user}`);
     } else if (action === 'drop') {
       statements.push(`DROP USER IF EXISTS ${user}`);
@@ -173,21 +204,34 @@ export async function manageUser(
   } else if (family === 'oracle' || family === 'dm') {
     const upper = name.toUpperCase();
     const user = quoteIdent(upper, conn.engine);
-    if (action === 'create') statements.push(`CREATE USER ${user} IDENTIFIED BY ${quoteLiteral(requirePassword(payload.password))}`);
+    if (action === 'create') statements.push(`CREATE USER ${user} IDENTIFIED BY ${quoteLiteral(requirePassword(payload.password), conn.engine)}`);
     else if (action === 'drop') statements.push(`DROP USER ${user} CASCADE`);
     else statements.push(`GRANT ${requireRole(payload.role ?? payload.privileges)} TO ${user}`);
   } else if (family === 'clickhouse') {
     const user = quoteIdent(name, conn.engine);
-    if (action === 'create') statements.push(`CREATE USER ${user} IDENTIFIED BY ${quoteLiteral(requirePassword(payload.password))}`);
+    if (action === 'create') statements.push(`CREATE USER ${user} IDENTIFIED BY ${quoteLiteral(requirePassword(payload.password), conn.engine)}`);
     else if (action === 'drop') statements.push(`DROP USER ${user}`);
     else statements.push(`GRANT ${requireRole(payload.role ?? payload.privileges)} TO ${user}`);
   } else {
-    throw new Error('该引擎不支持用户管理');
+    invalid('该引擎不支持用户管理');
   }
   const sql = statements.join(';\n');
   const started = Date.now();
+  let executed = 0;
   try {
-    await manager.query(connectionId, sql, { database: conn.database, allowMulti: true, autoLimit: false, actor: 'user' });
+    // 逐条执行，不再用 allowMulti 把多条语句交给管理器：每条独立过分类/只读/超时拦截。
+    // 说明：多语句（SQL Server create/drop 两条）仍非原子，前序成功、后续失败时不会回滚（与旧行为一致）。
+    for (const statement of statements) {
+      await manager.query(connectionId, statement, {
+        database: conn.database,
+        allowMulti: false,
+        autoLimit: false,
+        actor: 'user',
+        signal: opts.signal,
+        executionId: opts.executionId,
+      });
+      executed += 1;
+    }
     store.addAudit({
       actor: 'user',
       connectionId,
@@ -212,7 +256,7 @@ export async function manageUser(
       approval: 'manual',
       status: 'error',
       durationMs: Date.now() - started,
-      meta: { user: name, error: err.message },
+      meta: { user: name, error: err.message, executedStatements: executed },
     });
     throw err;
   }

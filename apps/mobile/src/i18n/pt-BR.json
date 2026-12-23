@@ -635,5 +635,6 @@
   "默认跟随系统语言，切换后立即生效并保存在本机。": "Por padrão, ele segue o idioma do sistema, que entra em vigor imediatamente após a troca e é salvo na máquina local.",
   "（当前设备）": "(dispositivo atual)",
   "（当前：{0}）": "(atual: {0})",
-  "；主题只保存在本机。": "; o tema está salvo apenas neste dispositivo."
+  "；主题只保存在本机。": "; o tema está salvo apenas neste dispositivo.",
+  "谓词未能拆出，数字是整表行数上限": "O predicado não pôde ser extraído, então o número é um limite superior para toda a tabela"
 }

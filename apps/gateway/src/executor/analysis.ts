@@ -25,11 +25,21 @@ import { QUALITY_CHECK_TIMEOUT_MS } from '../manager';
 import { generateData } from '../features/generate';
 import { reconcileData, type ReconMapping } from '../features/reconcile';
 import { compareSchemas } from '../features/schemaCompare';
+import { disabledColumnNamesFor, filterDisabledObjects } from '../agentContextGuard';
 import { defineTool, ok, ExecutorServices } from './types';
 
 type RenderChartType = 'bar' | 'stacked' | 'line' | 'pie' | 'scatter' | 'heatmap' | 'radar';
 
-async function auditDatabase(s: ExecutorServices, conn: ConnectionConfig, database: string | undefined, started: number, disabledTables: string[] = [], executionId?: string): Promise<ToolResult> {
+async function auditDatabase(
+  s: ExecutorServices,
+  conn: ConnectionConfig,
+  database: string | undefined,
+  started: number,
+  disabledTables: string[] = [],
+  executionId?: string,
+  signal?: AbortSignal,
+  disabledColumns?: Record<string, string[]>,
+): Promise<ToolResult> {
   const schemas = await s.manager.schema(conn.id, database);
   const disabled = new Set(disabledTables.map((name) => name.toLowerCase()));
   const tables = schemas.flatMap((schema) => schema.tables).filter((table) => !disabled.has(table.name.toLowerCase()));
@@ -38,9 +48,14 @@ async function auditDatabase(s: ExecutorServices, conn: ConnectionConfig, databa
   for (const table of tables) {
     if (table.type !== 'table') continue;
     const ref = s.ref(conn.engine, table);
-    const pkCols = (table.columns ?? []).filter((c) => c.primaryKey);
+    // 业务上下文禁用的列：不查询、不出现在 findings 的列名/详情/建议 SQL 里。
+    const banned = disabledColumnNamesFor(disabledColumns, table.name);
+    const columnBlocked = (name: string) => banned.has(name.trim().toLowerCase());
+    const allColumns = table.columns ?? [];
+    const allowedColumns = allColumns.filter((c) => !columnBlocked(c.name));
+    const pkCols = allColumns.filter((c) => c.primaryKey);
     if (!pkCols.length && conn.engine !== 'clickhouse') {
-      const candidate = (table.columns ?? []).find((c) => /^id$/i.test(c.name)) ?? table.columns?.[0];
+      const candidate = allowedColumns.find((c) => /^id$/i.test(c.name)) ?? allowedColumns[0];
       findings.push({
         severity: 'high',
         code: 'NO_PRIMARY_KEY',
@@ -54,6 +69,11 @@ async function auditDatabase(s: ExecutorServices, conn: ConnectionConfig, databa
     }
     if (conn.engine !== 'clickhouse') {
       for (const fk of table.foreignKeys ?? []) {
+        // 外键列本身被禁用、或指向禁用表/被禁用列，都不在体检发现里回显。
+        const refBanned = disabledColumnNamesFor(disabledColumns, fk.refTable);
+        if (disabled.has(fk.refTable.toLowerCase())
+          || fk.columns.some(columnBlocked)
+          || fk.refColumns.some((column) => refBanned.has(column.trim().toLowerCase()))) continue;
         const covered = (table.indexes ?? []).some(
           (idx) => idx.columns.length >= fk.columns.length && fk.columns.every((column, index) => idx.columns[index] === column),
         );
@@ -71,6 +91,9 @@ async function auditDatabase(s: ExecutorServices, conn: ConnectionConfig, databa
       const seen = new Map<string, string>();
       for (const idx of table.indexes ?? []) {
         if (idx.primary) continue;
+        if (idx.columns.some(columnBlocked)) continue;
+        // 索引名常带列名（idx_orders_salary），命中的也跳过，避免间接回显。
+        if (idx.name.toLowerCase().split(/[^a-z0-9]+/).some((token) => token && banned.has(token))) continue;
         const signature = idx.columns.join('|') + '|' + String(idx.unique);
         const previous = seen.get(signature);
         if (previous) {
@@ -97,6 +120,7 @@ async function auditDatabase(s: ExecutorServices, conn: ConnectionConfig, databa
           autoLimit: false,
           actor: 'agent',
           executionId,
+          signal,
         });
         const count = Number(countBatch.sets[0]?.rows?.[0]?.[0] ?? 0);
         if (count === 0) {
@@ -134,11 +158,15 @@ async function checkDataQuality(s: ExecutorServices,
   requestedColumns: string[] | undefined,
   started: number,
   executionId?: string,
+  disabledColumns?: Record<string, string[]>,
+  signal?: AbortSignal,
 ): Promise<ToolResult> {
   if (!tableName) throw new DbError('table 不能为空');
   const { table } = await s.manager.findTable(conn.id, database, tableName);
   const ref = s.ref(conn.engine, table);
-  const allColumns = table.columns ?? [];
+  // 业务上下文禁用的列不参与质检：不查询、不进 columnStats / findings / 建议 SQL。
+  const banned = disabledColumnNamesFor(disabledColumns, table.name);
+  const allColumns = (table.columns ?? []).filter((c) => !banned.has(c.name.trim().toLowerCase()));
   const columns = (requestedColumns?.length ? allColumns.filter((c) => requestedColumns.includes(c.name)) : allColumns).slice(0, 12);
   if (!columns.length) throw new DbError('没有可检查的列');
   const parts: string[] = [`COUNT(*) AS ${quoteIdent('total', conn.engine)}`];
@@ -160,6 +188,7 @@ async function checkDataQuality(s: ExecutorServices,
     executionId,
     // G2：质检 COUNT DISTINCT 全表聚合此前漏传超时；质检口径 120s。
     timeoutMs: QUALITY_CHECK_TIMEOUT_MS,
+    signal,
   });
   const set = batch.sets[0];
   if (!set) throw new DbError('质量检查没有返回结果');
@@ -195,6 +224,7 @@ async function checkDataQuality(s: ExecutorServices,
       executionId,
       // G2：重复主键检查同样是全表分组，质检口径 120s。
       timeoutMs: QUALITY_CHECK_TIMEOUT_MS,
+      signal,
     });
     duplicates = dupBatch.sets[0]?.rows ?? [];
   }
@@ -529,7 +559,9 @@ export const auditDatabaseTool = defineTool('audit_database', async (call, ctx, 
   const a = call.args;
   const started = s.started;
   const conn = s.requireConnection(call, ctx);
-  return auditDatabase(s, conn, s.databaseOf(call, conn), started, ctx.disabledTables, ctx.executionId);
+  const result = await auditDatabase(s, conn, s.databaseOf(call, conn), started, ctx.disabledTables, ctx.executionId, ctx.signal, ctx.disabledColumns);
+  // 聚合结果再做一次递归脱敏：任何带禁用表标识的对象都会被移除（双保险）。
+  return filterDisabledObjects(call, result, ctx.disabledTables ?? [], ctx.disabledColumns ?? {});
 });
 
 export const checkDataQualityTool = defineTool('check_data_quality', async (call, ctx, s) => {
@@ -543,6 +575,8 @@ export const checkDataQualityTool = defineTool('check_data_quality', async (call
     Array.isArray(a.columns) ? (a.columns as string[]) : undefined,
     started,
     ctx.executionId,
+    ctx.disabledColumns,
+    ctx.signal,
   );
 });
 

@@ -19,9 +19,32 @@ import {
 } from '@aidb/core';
 import { DbError } from '../drivers';
 import { QUALITY_CHECK_TIMEOUT_MS } from '../manager';
+import { disabledColumnNamesFor, filterSampleRowsData } from '../agentContextGuard';
 import { defineTool, ok, agentTxKey } from './types';
 
 const SENSITIVE = /pass|secret|token|api[_-]?key|phone|mobile|email|ssn|card|身份证|手机|邮箱/i;
+
+/**
+ * 把一条样例结果按业务上下文裁剪后再做敏感列脱敏：返回新对象，不改驱动的 batch 结果。
+ * 先裁剪再脱敏，脱敏掩码下标才与裁剪后的列对齐。
+ */
+function presentSampleResult(
+  result: QueryResult | undefined,
+  tableName: string,
+  disabledColumns: Record<string, string[]> | undefined,
+  maskSensitive: boolean,
+): QueryResult | undefined {
+  if (!result) return result;
+  const filtered = filterSampleRowsData(result, disabledColumnNamesFor(disabledColumns, tableName));
+  const base = filtered.changed ? filtered.data : result;
+  if (!maskSensitive) return base;
+  const sensitive = base.columns.map((c) => SENSITIVE.test(c.name));
+  if (!sensitive.some(Boolean)) return base;
+  return {
+    ...base,
+    rows: base.rows.map((row) => row.map((v, i) => (sensitive[i] && v !== null ? '••••' : v))),
+  };
+}
 const ORACLE_PLAN_QUERY = 'SELECT PLAN_TABLE_OUTPUT AS plan FROM TABLE(DBMS_XPLAN.DISPLAY())';
 
 export const runSqlTool = defineTool('run_sql', async (call, ctx, s) => {
@@ -322,11 +345,8 @@ export const sampleRowsTool = defineTool('sample_rows', async (call, ctx, s) => 
     signal: ctx.signal,
     });
     const result = batch.sets[0];
-    if (result && a.maskSensitive !== false) {
-      const sensitive = result.columns.map((c) => SENSITIVE.test(c.name));
-      result.rows = result.rows.map((row) => row.map((v, i) => (sensitive[i] && v !== null ? '••••' : v)));
-    }
-    return ok(started, `读取 ${result?.rowCount ?? 0} 行样例`, { object: table.name, ...result });
+    const presented = presentSampleResult(result, table.name, ctx.disabledColumns, a.maskSensitive !== false);
+    return ok(started, `读取 ${result?.rowCount ?? 0} 行样例`, { object: table.name, ...presented });
   }
   if (engineMeta(conn.engine).languages.includes('aql')) {
     const text = `FOR d IN @@collection LIMIT ${limit} RETURN d`;
@@ -339,11 +359,8 @@ export const sampleRowsTool = defineTool('sample_rows', async (call, ctx, s) => 
     signal: ctx.signal,
     });
     const result = batch.sets[0];
-    if (result && a.maskSensitive !== false) {
-      const sensitive = result.columns.map((c) => SENSITIVE.test(c.name));
-      result.rows = result.rows.map((row) => row.map((v, i) => (sensitive[i] && v !== null ? '••••' : v)));
-    }
-    return ok(started, `读取 ${result?.rowCount ?? 0} 行样例`, { object: table.name, ...result });
+    const presented = presentSampleResult(result, table.name, ctx.disabledColumns, a.maskSensitive !== false);
+    return ok(started, `读取 ${result?.rowCount ?? 0} 行样例`, { object: table.name, ...presented });
   }
   if (conn.engine === 'mongodb') {
     const query: MqlQuery = { language: 'mql', collection: table.name, op: 'find', limit };
@@ -356,11 +373,8 @@ export const sampleRowsTool = defineTool('sample_rows', async (call, ctx, s) => 
     signal: ctx.signal,
     });
     const result = batch.sets[0];
-    if (result && a.maskSensitive !== false) {
-      const sensitive = result.columns.map((c) => SENSITIVE.test(c.name));
-      result.rows = result.rows.map((row) => row.map((v, i) => (sensitive[i] && v !== null ? '••••' : v)));
-    }
-    return ok(started, `读取 ${result?.rowCount ?? 0} 条文档样例`, { collection: table.name, ...result });
+    const presented = presentSampleResult(result, table.name, ctx.disabledColumns, a.maskSensitive !== false);
+    return ok(started, `读取 ${result?.rowCount ?? 0} 条文档样例`, { collection: table.name, ...presented });
   }
   if (!isSqlEngine(conn.engine)) {
     const hint =
@@ -379,15 +393,16 @@ export const sampleRowsTool = defineTool('sample_rows', async (call, ctx, s) => 
                   : '请使用该引擎对应的查询工具查看数据';
     throw new DbError(`${engineMeta(conn.engine).label} ${hint}`, { code: 'UNSUPPORTED_ENGINE' });
   }
-  const sql = buildSelectTable(conn.engine, table.name, { schema: s.schemaFor(conn, table), limit });
+  // 业务上下文禁用列时，SQL 样例在 SELECT 列表里就直接不取这些列（不只是回传前剔除）。
+  const banned = disabledColumnNamesFor(ctx.disabledColumns, table.name);
+  const allowed = banned.size ? (table.columns ?? []).map((c) => c.name).filter((name) => !banned.has(name.trim().toLowerCase())) : undefined;
+  if (banned.size && allowed && !allowed.length) throw new DbError('该表的列均已在业务上下文中禁用，不能读取样例', { code: 'COLUMN_DISABLED' });
+  const sql = buildSelectTable(conn.engine, table.name, { schema: s.schemaFor(conn, table), columns: allowed, limit });
   // G2：样例查询此前漏传 timeoutMs，走驱动默认值不受设置约束；普通查询用现有默认口径。
-  const batch = await s.manager.query(conn.id, sql, { database, maxRows: limit, allowMulti: false, autoLimit: false, actor: 'agent', timeoutMs: s.getSettings().queryTimeoutMs, executionId: ctx.executionId });
+  const batch = await s.manager.query(conn.id, sql, { database, maxRows: limit, allowMulti: false, autoLimit: false, actor: 'agent', timeoutMs: s.getSettings().queryTimeoutMs, executionId: ctx.executionId, signal: ctx.signal });
   const result = batch.sets[0];
-  if (result && a.maskSensitive !== false) {
-    const sensitive = result.columns.map((c) => SENSITIVE.test(c.name));
-    result.rows = result.rows.map((row) => row.map((v, i) => (sensitive[i] && v !== null ? '••••' : v)));
-  }
-  return ok(started, `读取 ${result?.rowCount ?? 0} 行样例`, { table: table.name, ...result });
+  const presented = presentSampleResult(result, table.name, ctx.disabledColumns, a.maskSensitive !== false);
+  return ok(started, `读取 ${result?.rowCount ?? 0} 行样例`, { table: table.name, ...presented });
 });
 
 export const profileColumnTool = defineTool('profile_column', async (call, ctx, s) => {

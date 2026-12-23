@@ -9,10 +9,56 @@ import type {
 import { StoreDb, iso } from './db';
 import type { PipelineCredentialSecret } from '../pipeline/types';
 
+/** 与 jobs 能力契约（packages/core/src/capabilities/jobs.json）的 min 保持一致。 */
+const MIN_JOB_INTERVAL_SECONDS = 30;
+const JOB_TYPES = ['query', 'backup', 'pipeline'] as const;
+
+/** 400 业务错误：与 routes 的 throw Object.assign(new Error(...), {code,status,field}) 约定一致。 */
+function jobInputError(field: string, message: string): Error {
+  return Object.assign(new Error(message), { code: 'INVALID_INPUT', status: 400, field });
+}
+
+function assertJobType(type: unknown): asserts type is JobInfo['type'] {
+  if (!JOB_TYPES.includes(type as JobInfo['type'])) throw jobInputError('type', '类型只能是 query / backup / pipeline');
+}
+
+/** 间隔秒数必须是 ≥30 的有限数字；不做 Math.max 钳制，越界直接 400。 */
+function assertJobInterval(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw jobInputError('intervalSeconds', '间隔秒数必须是数字');
+  if (value < MIN_JOB_INTERVAL_SECONDS) throw jobInputError('intervalSeconds', `间隔秒数不能小于 ${MIN_JOB_INTERVAL_SECONDS}`);
+  return value;
+}
+
+/** query 必须有 SQL；backup 不要求。pipeline 的载荷在 normalizeJobPayload 里处理。 */
+function assertJobConsistency(type: JobInfo['type'], sql: string | undefined): void {
+  if (type === 'query') {
+    if (typeof sql !== 'string' || !sql.trim()) throw jobInputError('sql', 'SQL必填');
+  }
+}
+
 export class JobsRepo {
   constructor(private db: StoreDb) {}
 
   // ---------- jobs ----------
+  /**
+   * pipeline 载荷的写入不变量：至少一条、逐条非空字符串、去空白去重，且必须指向已保存的流水线。
+   * 只在运行时才发现「流水线已被删除」会让任务到点才失败并留下历史，所以在写入层就拒绝。
+   */
+  private normalizeJobPayload(type: JobInfo['type'], payload: JobInfo['payload'] | undefined): JobInfo['payload'] | undefined {
+    if (type !== 'pipeline') return payload;
+    const raw = payload && Array.isArray(payload.pipelineIds) ? payload.pipelineIds : [];
+    const ids: string[] = [];
+    for (const value of raw) {
+      if (typeof value !== 'string' || !value.trim()) throw jobInputError('payload', '数据流任务至少要选一条流水线');
+      const id = value.trim();
+      if (!ids.includes(id)) ids.push(id);
+    }
+    if (!ids.length) throw jobInputError('payload', '数据流任务至少要选一条流水线');
+    const missing = ids.filter((id) => !this.getPipeline(id));
+    if (missing.length) throw jobInputError('payload', `所选的流水线不存在：${missing.join('、')}`);
+    return { pipelineIds: ids };
+  }
+
   private rowToJob(row: Record<string, any>): JobInfo {
     let payload: JobInfo['payload'];
     if (row.payload) {
@@ -52,9 +98,15 @@ export class JobsRepo {
   createJob(input: { name: string; connectionId: string; database?: string; type: 'query' | 'backup' | 'pipeline'; sql?: string; payload?: JobInfo['payload']; intervalSeconds: number; enabled?: boolean }): JobInfo {
     const id = randomUUID();
     const now = iso();
+    // 不钳制（Math.max）——超出范围的入参必须显式失败，不能悄悄变成别的值。
+    const intervalSeconds = assertJobInterval(input.intervalSeconds);
+    assertJobType(input.type);
+    if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw jobInputError('enabled', '启用必须是布尔值');
+    assertJobConsistency(input.type, input.sql);
+    const payload = this.normalizeJobPayload(input.type, input.payload);
     this.db.exec(
       'INSERT INTO jobs (id,name,connection_id,database_name,type,sql,payload,interval_seconds,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-      [id, input.name, input.connectionId, input.database ?? null, input.type, input.sql ?? null, input.payload ? JSON.stringify(input.payload) : null, Math.max(30, input.intervalSeconds), input.enabled === false ? 0 : 1, now, now],
+      [id, input.name, input.connectionId, input.database ?? null, input.type, input.sql ?? null, payload ? JSON.stringify(payload) : null, intervalSeconds, input.enabled === false ? 0 : 1, now, now],
     );
     return this.getJob(id)!;
   }
@@ -62,15 +114,27 @@ export class JobsRepo {
   updateJob(id: string, patch: Partial<Pick<JobInfo, 'name' | 'database' | 'sql' | 'payload' | 'intervalSeconds' | 'enabled' | 'type'>>): JobInfo {
     const row = this.getJob(id);
     if (!row) throw new Error('任务不存在');
+    const type = patch.type ?? row.type;
+    assertJobType(type);
+    if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') throw jobInputError('enabled', '启用必须是布尔值');
+    const intervalSeconds = patch.intervalSeconds === undefined ? assertJobInterval(row.intervalSeconds) : assertJobInterval(patch.intervalSeconds);
+    // 显式 null 是「清空」而不是「未提供」，不能用 ?? 合并；不兼容字段一律清掉，
+    // 否则备份/数据流任务会残留旧 SQL，切回查询时又会悄悄沿用早已过期的语句。
+    let sql = patch.sql !== undefined ? patch.sql : row.sql;
+    let payload = patch.payload !== undefined ? patch.payload : row.payload;
+    if (type !== 'query') sql = undefined;
+    if (type !== 'pipeline') payload = undefined;
+    assertJobConsistency(type, sql ?? undefined);
+    payload = this.normalizeJobPayload(type, payload ?? undefined);
     this.db.exec(
       'UPDATE jobs SET name=?, database_name=?, type=?, sql=?, payload=?, interval_seconds=?, enabled=?, updated_at=? WHERE id=?',
       [
         patch.name ?? row.name,
         patch.database ?? row.database ?? null,
-        patch.type ?? row.type,
-        patch.sql ?? row.sql ?? null,
-        patch.payload !== undefined ? JSON.stringify(patch.payload) : row.payload ? JSON.stringify(row.payload) : null,
-        Math.max(30, patch.intervalSeconds ?? row.intervalSeconds),
+        type,
+        sql ?? null,
+        payload ? JSON.stringify(payload) : null,
+        intervalSeconds,
         (patch.enabled ?? row.enabled) ? 1 : 0,
         iso(),
         id,

@@ -95,11 +95,11 @@ export function windowCondition(engine: Engine, ref: string, from: string, to: s
   next.setUTCDate(next.getUTCDate() + 1);
   const exclusive = next.toISOString().slice(0, 10);
   if (!ISO_DATE.test(from) || !ISO_DATE.test(exclusive)) return '';
-  return `${ref} >= ${quoteLiteral(from)} AND ${ref} < ${quoteLiteral(exclusive)}`;
+  return `${ref} >= ${quoteLiteral(from, engine)} AND ${ref} < ${quoteLiteral(exclusive, engine)}`;
 }
 
-function literal(value: string | number): string {
-  return typeof value === 'number' && Number.isFinite(value) ? String(value) : quoteLiteral(String(value));
+function literal(value: string | number, engine?: Engine): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : quoteLiteral(String(value), engine);
 }
 
 export interface JoinEdge {
@@ -257,7 +257,7 @@ function measureExpr(engine: Engine, measure: MeasureSpec, ref: (column: ColumnR
   if (measure.where) {
     // 堆叠图的分项：一条查询出多列，「各状态金额」不必拆成 N 次往返。
     // 缺这一段的行是 NULL，绘图端会把整行丢掉（x 轴少一个类别），所以补成 0。
-    const cond = `${ref(measure.where.col)} IN (${measure.where.values.map(literal).join(', ')})`;
+    const cond = `${ref(measure.where.col)} IN (${measure.where.values.map((value) => literal(value, engine)).join(', ')})`;
     if (measure.fn === 'count') return `COUNT(CASE WHEN ${cond} THEN 1 END)`;
     if (measure.fn === 'count_distinct') return `COUNT(DISTINCT CASE WHEN ${cond} THEN ${ref(measure.col!)} END)`;
     return `COALESCE(${measure.fn.toUpperCase()}(CASE WHEN ${cond} THEN ${ref(measure.col!)} ELSE NULL END), 0)`;
@@ -277,22 +277,22 @@ function filterCondition(engine: Engine, filter: FilterSpec, ref: (column: Colum
     case 'not_null':
       return `${column} IS NOT NULL`;
     case 'between':
-      return `${column} BETWEEN ${literal(values[0] ?? 0)} AND ${literal(values[1] ?? 0)}`;
+      return `${column} BETWEEN ${literal(values[0] ?? 0, engine)} AND ${literal(values[1] ?? 0, engine)}`;
     case 'in':
-      return values.length ? `${column} IN (${values.map(literal).join(', ')})` : '';
+      return values.length ? `${column} IN (${values.map((value) => literal(value, engine)).join(', ')})` : '';
     case 'like':
-      return values.length ? `${column} LIKE ${quoteLiteral(`%${String(values[0])}%`)}` : '';
+      return values.length ? `${column} LIKE ${quoteLiteral(`%${String(values[0])}%`, engine)}` : '';
     case 'ne':
-      return `${column} <> ${literal(values[0] ?? '')}`;
+      return `${column} <> ${literal(values[0] ?? '', engine)}`;
     case 'gt':
-      return `${column} > ${literal(values[0] ?? '')}`;
+      return `${column} > ${literal(values[0] ?? '', engine)}`;
     case 'gte':
-      return `${column} >= ${literal(values[0] ?? '')}`;
+      return `${column} >= ${literal(values[0] ?? '', engine)}`;
     case 'lt':
-      return `${column} < ${literal(values[0] ?? '')}`;
+      return `${column} < ${literal(values[0] ?? '', engine)}`;
     case 'lte':
-      return `${column} <= ${literal(values[0] ?? '')}`;
+      return `${column} <= ${literal(values[0] ?? '', engine)}`;
     default:
-      return `${column} = ${literal(values[0] ?? '')}`;
+      return `${column} = ${literal(values[0] ?? '', engine)}`;
   }
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ArrowLeftRight, Loader2, Play } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useApp } from '../../store';
@@ -10,16 +10,23 @@ import { t as tr } from '../../i18n';
 interface DiffChange {
   kind: string;
   table: string;
+  schema?: string;
   column?: string;
   detail: string;
   sql?: string;
   destructive?: boolean;
+  manual?: boolean;
 }
 interface DiffTable {
   name: string;
+  schema?: string;
   status: 'added' | 'removed' | 'changed' | 'unchanged';
   changes: DiffChange[];
   sql: string[];
+}
+
+function tableLabel(table: { schema?: string; name: string }): string {
+  return table.schema ? `${table.schema}.${table.name}` : table.name;
 }
 
 export function SchemaCompareTool() {
@@ -34,35 +41,68 @@ export function SchemaCompareTool() {
   const [diff, setDiff] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  // F-CMP-8：是否生成 DROP（默认与 /diff 约定一致：不删除），以及表范围过滤、只生成 SQL。
+  const [includeDrops, setIncludeDrops] = useState(false);
+  const [tableFilter, setTableFilter] = useState('');
+  const [sqlOnly, setSqlOnly] = useState(false);
+  const compareControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => compareControllerRef.current?.abort(), []);
+
+  const parseTableFilter = (): string[] | undefined => {
+    const items = tableFilter.split(/[,，\n]/).map((item) => item.trim()).filter(Boolean);
+    return items.length ? items : undefined;
+  };
 
   const compare = async () => {
     if (!sourceId || !targetId) return;
+    compareControllerRef.current?.abort();
+    const controller = new AbortController();
+    compareControllerRef.current = controller;
     setLoading(true);
     setDiff(null);
     try {
-      const result = await api.compareSchemas({
-        sourceId,
-        sourceDatabase: sourceDatabase || undefined,
-        targetId,
-        targetDatabase: targetDatabase || undefined,
-      });
+      const result = await api.compareSchemas(
+        {
+          sourceId,
+          sourceDatabase: sourceDatabase || undefined,
+          targetId,
+          targetDatabase: targetDatabase || undefined,
+          includeDrops,
+          tables: parseTableFilter(),
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setDiff(result.diff);
     } catch (err: any) {
-      notify('error', tr("结构对比失败"), err?.message);
+      if (controller.signal.aborted || err?.name === 'AbortError') notify('warning', tr("已取消结构对比"));
+      else notify('error', tr("结构对比失败"), err?.message);
     } finally {
-      setLoading(false);
+      if (compareControllerRef.current === controller) {
+        compareControllerRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const sync = async () => {
-    if (!diff?.sql?.length) return;
-    const destructive = diff.tables.some((table: DiffTable) => table.changes.some((change) => change.destructive));
+    if (!diff?.sql?.length || sqlOnly) return;
+    const destructiveChanges: DiffChange[] = diff.tables.flatMap((table: DiffTable) =>
+      table.changes.filter((change) => change.destructive && change.sql),
+    );
+    const manualChanges: DiffChange[] = diff.tables.flatMap((table: DiffTable) => table.changes.filter((change) => change.manual));
+    const destructive = destructiveChanges.length > 0;
+    const detailLines = [
+      ...(destructive ? [tr("建议先备份目标库。"), ...destructiveChanges.map((change) => `• ${change.detail}`)] : []),
+      ...(manualChanges.length ? [tr("另有 {0} 项变更无法自动生成 SQL，需手工处理。", [manualChanges.length])] : []),
+    ].join('\n');
     const ok = await askConfirm({
       title: tr("同步结构到目标库"),
       message: destructive
-        ? tr("共 {0} 条语句，其中存在删除表/列/索引的破坏性变更。", [diff.summary.statements])
-        : tr("将执行 {0} 条变更语句到目标库。", [diff.summary.statements]),
-      detail: destructive ? tr("建议先备份目标库。") : undefined,
+        ? tr("共 {0} 条语句，其中 {1} 条为破坏性变更（会删除目标表/列/索引/外键）。", [diff.sql.length, destructiveChanges.length])
+        : tr("将执行 {0} 条变更语句到目标库。", [diff.sql.length]),
+      detail: detailLines || undefined,
       danger: destructive,
       confirmLabel: tr("同步"),
     });
@@ -70,7 +110,7 @@ export function SchemaCompareTool() {
     setSyncing(true);
     try {
       await api.syncSchema({ connectionId: targetId, database: targetDatabase || undefined, statements: diff.sql });
-      notify('success', tr("结构同步完成"), tr("{0} 条语句", [diff.summary.statements]));
+      notify('success', tr("结构同步完成"), tr("{0} 条语句", [diff.sql.length]));
       await loadSchema(targetId, true);
       await compare();
     } catch (err: any) {
@@ -108,6 +148,31 @@ export function SchemaCompareTool() {
         </div>
         <button className="btn primary" style={{ alignSelf: 'flex-end' }} onClick={() => void compare()} disabled={loading || !sourceId || !targetId}>
           {loading ? <Loader2 size={12} className="spin" style={{ animation: 'spin .8s linear infinite' }} /> : <ArrowLeftRight size={12} />}{tr(" 对比 ")}</button>
+        {loading ? (
+          <button className="btn ghost" data-testid="schema-compare-cancel" style={{ alignSelf: 'flex-end' }} onClick={() => compareControllerRef.current?.abort()}>
+            {tr("取消对比")}
+          </button>
+        ) : null}
+      </div>
+
+      <div className="tool-row" style={{ flexWrap: 'wrap', alignItems: 'flex-end' }}>
+        <div className="field" style={{ flex: 1, minWidth: 240 }}>
+          <label>{tr("表范围（可选）")}</label>
+          <input
+            className="input mono"
+            value={tableFilter}
+            onChange={(e) => setTableFilter(e.target.value)}
+            placeholder={tr("留空对比全部表；可填表名或 schema.table，逗号分隔")}
+          />
+        </div>
+        <label className="checkbox" style={{ alignSelf: 'center' }}>
+          <input type="checkbox" checked={includeDrops} onChange={(e) => setIncludeDrops(e.target.checked)} />
+          {tr("包含删除（DROP）")}
+        </label>
+        <label className="checkbox" style={{ alignSelf: 'center' }}>
+          <input type="checkbox" checked={sqlOnly} onChange={(e) => setSqlOnly(e.target.checked)} />
+          {tr("仅生成 SQL，不同步")}
+        </label>
       </div>
 
       <div className="tool-scroll">
@@ -120,16 +185,17 @@ export function SchemaCompareTool() {
             </div>
             <div className="diff-list">
               {diff.tables.filter((table: DiffTable) => table.status !== 'unchanged').map((table: DiffTable) => (
-                <div key={table.name} className="diff-item">
+                <div key={tableLabel(table)} className="diff-item">
                   <div className="diff-head">
                     <span className={`badge ${table.status === 'added' ? 'read' : table.status === 'removed' ? 'destructive' : 'write'}`}>{table.status.toUpperCase()}</span>
-                    <strong className="mono">{table.name}</strong>
+                    <strong className="mono">{tableLabel(table)}</strong>
                     <span className="muted" style={{ fontSize: 10 }}>{table.changes.length}{tr(" 项变更")}</span>
                     {table.changes.some((change) => change.destructive) ? <AlertTriangle size={11} style={{ color: 'var(--warning)' }} /> : null}
                   </div>
                   {table.changes.map((change, index) => (
                     <div key={index} className="diff-change">
                       <span className="muted">{change.destructive ? '⚠' : '·'} {change.detail}</span>
+                      {change.manual ? <span className="badge write" style={{ marginLeft: 6 }}>{tr("需手工处理")}</span> : null}
                       {change.sql ? <pre className="sql-block" style={{ marginTop: 3 }}>{change.sql}</pre> : null}
                     </div>
                   ))}
@@ -142,7 +208,8 @@ export function SchemaCompareTool() {
                 <div className="tool-section-title">{tr("同步 SQL")}</div>
                 <pre className="sql-block" style={{ maxHeight: 240, overflow: 'auto' }}>{diff.sql.join('\n\n')}</pre>
                 <div className="row" style={{ justifyContent: 'flex-end', marginTop: 6 }}>
-                  <button className="btn primary" onClick={() => void sync()} disabled={syncing}>
+                  {sqlOnly ? <span className="muted">{tr("已开启仅生成 SQL：不会同步到目标。")}</span> : null}
+                  <button className="btn primary" onClick={() => void sync()} disabled={syncing || sqlOnly}>
                     {syncing ? <Loader2 size={12} className="spin" style={{ animation: 'spin .8s linear infinite' }} /> : <Play size={12} />}{tr(" 同步到目标 ")}</button>
                 </div>
               </div>

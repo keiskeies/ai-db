@@ -1,9 +1,30 @@
-import { buildCreateTable, buildInsert, buildSelectTable, engineMeta, type Engine } from '@aidb/core';
+import { buildCreateTable, buildInsert, buildSelectTable, engineMeta, engineUsesSchema, type DatabaseSchema, type Engine, type TableInfo } from '@aidb/core';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
 import { supportsRowStream, supportsTransaction, type RowBatch } from '../drivers/types';
 import { throwIfAborted } from '../drivers/timeout';
 import { connectionSchema, q, tableRef } from './common';
+
+type TransferTableEntry = { table: TableInfo; schema?: string };
+
+/**
+ * 把 manager.schema 的分组结果展开成可选择的表项，并回填所属 schema。
+ * PostgreSQL/Oracle/SQL Server 等按 schema 分组的引擎里，表自身未必带 schema
+ * （驱动 describe 常省略），分组名才是权威归属；目标表查找、DDL 与 SELECT 都依赖它，
+ * 否则多 schema 同名表会互相串读串写。不使用 schema 的引擎（SQLite 等）保持为空，
+ * 避免把 mongodb/redis 的分组名（default/0）误当成 SQL schema 传给 DDL。
+ */
+function transferTableEntries(schemas: DatabaseSchema[], engine: Engine): TransferTableEntry[] {
+  return schemas.flatMap((group) =>
+    group.tables
+      .filter((table) => table.type === 'table')
+      .map((table) => {
+        if (!engineUsesSchema(engine)) return { table, schema: undefined };
+        const schema = table.schema ?? group.name;
+        return { table: { ...table, schema }, schema };
+      }),
+  );
+}
 
 /**
  * 每次 INSERT 的绑定参数上限（mssql 2100、oracle 65535），单行绑定量为列数。
@@ -86,6 +107,8 @@ export type TransferTruncatedBy = 'rows' | 'bytes';
 
 export interface TransferTableResult {
   table: string;
+  /** 所属 schema；仅按 schema 分组的引擎（PostgreSQL/SQL Server/Oracle 等）有值。 */
+  schema?: string;
   status: 'ok' | 'error' | 'skipped';
   rows: number;
   created: boolean;
@@ -108,11 +131,12 @@ export type TransferPhase = 'create' | 'read' | 'truncate' | 'write';
 
 export type TransferEvent =
   | { type: 'start'; mode: 'append' | 'replace'; tables: string[] }
-  | { type: 'table-start'; table: string; index: number; total: number }
-  | { type: 'phase-start'; table: string; phase: TransferPhase }
+  | { type: 'table-start'; table: string; schema?: string; index: number; total: number }
+  | { type: 'phase-start'; table: string; schema?: string; phase: TransferPhase }
   | {
       type: 'phase-done';
       table: string;
+      schema?: string;
       phase: TransferPhase;
       durationMs: number;
       rows?: number;
@@ -123,12 +147,13 @@ export type TransferEvent =
       truncatedBy?: TransferTruncatedBy | null;
       ddl?: string;
     }
-  | { type: 'progress'; table: string; rows: number; totalRows: number }
+  | { type: 'progress'; table: string; schema?: string; rows: number; totalRows: number }
   /** 取消请求到达但当前批/当前事务尚未 settle 时发出（docs/38 T13），UI 据此显示「正在取消…」。 */
-  | { type: 'cancelling'; table: string }
+  | { type: 'cancelling'; table: string; schema?: string }
   | {
       type: 'table-done';
       table: string;
+      schema?: string;
       result: TransferTableResult;
       durationMs: number;
       columns: number;
@@ -137,7 +162,7 @@ export type TransferEvent =
       limitReached: boolean;
       truncatedBy?: TransferTruncatedBy | null;
     }
-  | { type: 'table-error'; table: string; error: string; phase: TransferPhase; durationMs: number; rows: number }
+  | { type: 'table-error'; table: string; schema?: string; error: string; phase: TransferPhase; durationMs: number; rows: number }
   | { type: 'error'; code: string; message: string }
   | { type: 'done'; result: TransferResult; durationMs: number };
 
@@ -178,6 +203,7 @@ export async function transferData(
     sourceDatabase?: string;
     targetId: string;
     targetDatabase?: string;
+    /** 表选择：裸名匹配所有 schema 的同名表；`schema.table` 精确定位，大小写不敏感；留空=全部表。 */
     tables?: string[];
     mode?: 'append' | 'replace';
     createMissing?: boolean;
@@ -216,8 +242,15 @@ export async function transferData(
     manager.schema(opts.targetId, opts.targetDatabase, true),
   ]);
   checkAbort();
-  const sourceTables = sourceSchemas.flatMap((schema) => schema.tables).filter((table) => table.type === 'table');
-  const selected = opts.tables?.length ? sourceTables.filter((table) => opts.tables!.includes(table.name)) : sourceTables;
+  const sourceTables = transferTableEntries(sourceSchemas, source.engine);
+  const requested = opts.tables?.length ? new Set(opts.tables.map((name) => name.trim().toLowerCase())) : null;
+  const selected = requested
+    ? sourceTables.filter((entry) => {
+        const name = entry.table.name.toLowerCase();
+        if (requested.has(name)) return true;
+        return entry.schema !== undefined && requested.has(`${entry.schema.toLowerCase()}.${name}`);
+      })
+    : sourceTables;
   if (!selected.length) throw new Error('没有可传输的表');
   // docs/38 T6：显式越界不再静默夹逼——status/code 由 server 侧 httpErrorBody 透传为 400。
   if (opts.limit !== undefined && opts.limit > TRANSFER_MAX_LIMIT) {
@@ -243,15 +276,23 @@ export async function transferData(
       circuitSkipMessage = `源/目标连接疑似不可用，已跳过剩余 ${selected.length - tableIndex - 1} 张表`;
     }
   };
-  await emit({ type: 'start', mode, tables: selected.map((table) => table.name) });
+  // 目标端是否按 schema 寻址：schema 引擎按「与源同名 schema」落表，源无 schema 时用目标默认 schema。
+  const targetUsesSchema = engineUsesSchema(target.engine);
+  await emit({ type: 'start', mode, tables: selected.map((entry) => entry.table.name) });
 
   for (let index = 0; index < selected.length; index += 1) {
     checkAbort();
-    const srcTable = selected[index];
+    const srcEntry = selected[index];
+    const srcTable = srcEntry.table;
+    const srcSchema = srcEntry.schema;
+    const desiredTargetSchema = targetUsesSchema ? (srcSchema ?? connectionSchema(target)) : undefined;
+    // 事件沿用裸表名（旧客户端/测试契约），schema 只作为附加字段出现。
+    const schemaTag = srcSchema ? { schema: srcSchema } : {};
     // docs/38 T15：熔断打开后剩余表不再执行，统一置 skipped（状态枚举与 UI 计数已就绪）。
     if (circuitBroken) {
       results.push({
         table: srcTable.name,
+        ...schemaTag,
         status: 'skipped',
         rows: 0,
         created: false,
@@ -274,7 +315,7 @@ export async function transferData(
       cancellingEmitted = true;
       try {
         // 绕过 emit()：它前后的 checkAbort 在取消已触发时会先抛出，事件永远发不出去。
-        opts.onEvent?.({ type: 'cancelling', table: srcTable.name });
+        opts.onEvent?.({ type: 'cancelling', table: srcTable.name, ...schemaTag });
       } catch {
         // 进度通道故障不能反噬取消/回滚主流程。
       }
@@ -293,7 +334,7 @@ export async function transferData(
       executionId: opts.executionId,
       signal: opts.signal,
       ...extra,
-      ...(useTx ? { sessionId: txId, requireTransaction: true } : {}),
+      ...(useTx ? { sessionId: txId, requireTransaction: true, atomicWrite: true as const } : {}),
     });
     let txBeginAttempted = false;
     let committed = false;
@@ -309,9 +350,13 @@ export async function transferData(
         throw Object.assign(new Error(`传输${context}后回滚失败：${rollbackErr?.message ?? rollbackErr}`), { code: 'TRANSFER_ROLLBACK_FAILED', cause: rollbackErr });
       }
     };
-    await emit({ type: 'table-start', table: srcTable.name, index, total: selected.length });
+    await emit({ type: 'table-start', table: srcTable.name, ...schemaTag, index, total: selected.length });
     try {
-      let targetTable = targetSchemas.flatMap((schema) => schema.tables).find((table) => table.name.toLowerCase() === srcTable.name.toLowerCase());
+      // 目标表必须按 (schema, name) 匹配：不同 schema 下的同名表不能互相顶替。
+      let targetTable = transferTableEntries(targetSchemas, target.engine).find(
+        (entry) => entry.table.name.toLowerCase() === srcTable.name.toLowerCase()
+          && entry.schema?.toLowerCase() === desiredTargetSchema?.toLowerCase(),
+      )?.table;
       if (!targetTable) {
         if (opts.createMissing === false) throw new Error('目标缺少该表');
         // 新建 SQL Server 身份列表时，连 CREATE 也放进同一事务；未提交结构不会
@@ -334,13 +379,13 @@ export async function transferData(
           await manager.beginTransaction(txId, opts.targetId, runOpts());
         }
         phase = 'create';
-        await emit({ type: 'phase-start', table: srcTable.name, phase });
+        await emit({ type: 'phase-start', table: srcTable.name, ...schemaTag, phase });
         const createStarted = Date.now();
         const ddl = buildCreateTable(target.engine, {
           table: srcTable.name,
           columns: (srcTable.columns ?? []).map((column) => ({ ...column })),
           indexes: (srcTable.indexes ?? []).filter((index) => !index.primary).map((index) => ({ name: index.name, columns: index.columns, unique: index.unique })),
-          schema: connectionSchema(target),
+          schema: desiredTargetSchema,
           comment: srcTable.comment,
         });
         // docs/38 T1：DDL 与 DELETE 是单发大语句，放宽到 300s；批写走 runOpts 默认 120s。
@@ -350,28 +395,32 @@ export async function transferData(
         await emit({
           type: 'phase-done',
           table: srcTable.name,
+          ...schemaTag,
           phase,
           durationMs: Date.now() - createStarted,
           columns: srcTable.columns?.length ?? 0,
           ddl,
         });
         if (createsIdentityTable) {
-          targetTable = { ...srcTable, schema: connectionSchema(target) };
+          targetTable = { ...srcTable, schema: desiredTargetSchema };
         } else {
           // docs/38 T15 顺带项：建表后定向单表确认可得时可替代全量重刷；manager/驱动
           // 当前没有 describeTable 级 API（schema 走缓存），保持全量重刷，失败路径行为不变。
           const refreshed = await manager.schema(opts.targetId, opts.targetDatabase, true);
           checkAbort();
-          targetTable = refreshed.flatMap((schema) => schema.tables).find((table) => table.name.toLowerCase() === srcTable.name.toLowerCase());
+          targetTable = transferTableEntries(refreshed, target.engine).find(
+            (entry) => entry.table.name.toLowerCase() === srcTable.name.toLowerCase()
+              && entry.schema?.toLowerCase() === desiredTargetSchema?.toLowerCase(),
+          )?.table;
           if (!targetTable) throw new Error('目标表创建后仍未找到');
         }
       }
 
       phase = 'read';
-      await emit({ type: 'phase-start', table: srcTable.name, phase });
+      await emit({ type: 'phase-start', table: srcTable.name, ...schemaTag, phase });
       const readStarted = Date.now();
       const sourceSql = buildSelectTable(source.engine, srcTable.name, {
-        schema: connectionSchema(source, srcTable),
+        schema: srcSchema,
       });
       // 流式驱动逐批读源表：整表 LONGTEXT 不再一次性进堆（maxRows 只是取回后 slice，
       // 挡不住驱动层全量缓冲）。不支持流式的驱动保持整批读的老路径。
@@ -421,6 +470,7 @@ export async function transferData(
         await emit({
           type: 'phase-done',
           table: srcTable.name,
+          ...schemaTag,
           phase,
           durationMs: Date.now() - readStarted,
           rows: streamed ? undefined : firstBatch.rows.length,
@@ -464,13 +514,13 @@ export async function transferData(
           checkAbort();
           if (mode === 'replace' && !created) {
             phase = 'truncate';
-            await emit({ type: 'phase-start', table: srcTable.name, phase });
+            await emit({ type: 'phase-start', table: srcTable.name, ...schemaTag, phase });
             const truncateStarted = Date.now();
             // docs/38 T1：整表 DELETE 是单发大语句，放宽到 300s。
             await manager.query(opts.targetId, `DELETE FROM ${targetRef}`, runOpts({ allowMulti: false, autoLimit: false, timeoutMs: TRANSFER_STATEMENT_TIMEOUT_MS }));
             checkAbort();
             truncated = true;
-            await emit({ type: 'phase-done', table: srcTable.name, phase, durationMs: Date.now() - truncateStarted });
+            await emit({ type: 'phase-done', table: srcTable.name, ...schemaTag, phase, durationMs: Date.now() - truncateStarted });
           }
 
           let identityInsertAttempted = false;
@@ -491,7 +541,7 @@ export async function transferData(
             const typeOf = new Map((targetTable.columns ?? []).map((c) => [c.name.toLowerCase(), c.type]));
             phase = 'write';
             writeStarted = Date.now();
-            await emit({ type: 'phase-start', table: srcTable.name, phase });
+            await emit({ type: 'phase-start', table: srcTable.name, ...schemaTag, phase });
             let lastProgressAt = 0;
             const batchSize = insertBatchSize(target.engine, columns.length);
             let pending = firstBatch.rows;
@@ -530,7 +580,7 @@ export async function transferData(
                 if (now - lastProgressAt >= 80) {
                   lastProgressAt = now;
                   // 流式读完整表前总数未知：totalRows 给 0，UI 只显示已写行数。
-                  await emit({ type: 'progress', table: srcTable.name, rows: inserted, totalRows: streamed ? 0 : firstBatch.rows.length });
+                  await emit({ type: 'progress', table: srcTable.name, ...schemaTag, rows: inserted, totalRows: streamed ? 0 : firstBatch.rows.length });
                 }
               }
               if (iteratorDone) break;
@@ -559,7 +609,7 @@ export async function transferData(
                 rowCount: inserted,
               });
             }
-            await emit({ type: 'progress', table: srcTable.name, rows: inserted, totalRows: inserted });
+            await emit({ type: 'progress', table: srcTable.name, ...schemaTag, rows: inserted, totalRows: inserted });
           } finally {
             if (identityInsertAttempted) {
               // 清理语句不能继承已触发的 signal/executionId，否则 manager 会在执行前拒绝 OFF。
@@ -584,17 +634,19 @@ export async function transferData(
           await emit({
             type: 'phase-done',
             table: srcTable.name,
+            ...schemaTag,
             phase,
             durationMs: Date.now() - writeStarted,
             rows: inserted,
             batches: batchCount,
             truncatedBy,
           });
-          const result: TransferTableResult = { table: srcTable.name, status: 'ok', rows: inserted, created, truncated, truncatedBy };
+          const result: TransferTableResult = { table: srcTable.name, ...schemaTag, status: 'ok', rows: inserted, created, truncated, truncatedBy };
           results.push(result);
           await emit({
             type: 'table-done',
             table: srcTable.name,
+            ...schemaTag,
             result,
             durationMs: Date.now() - tableStarted,
             columns: columns.length,
@@ -608,14 +660,14 @@ export async function transferData(
             // docs/38 T13：回滚前告诉 UI「正在取消」，回滚顺序保持不变。
             emitCancelling();
             await rollbackTx('取消');
-            if (committed) results.push({ table: srcTable.name, status: 'ok', rows: inserted, created, truncated });
+            if (committed) results.push({ table: srcTable.name, ...schemaTag, status: 'ok', rows: inserted, created, truncated });
             throw err instanceof TransferAbortedError ? err : new TransferAbortedError();
           }
           await rollbackTx('失败');
           const message = err?.message ?? '传输失败';
           noteConnFailure(err, index);
-          results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
-          await emit({ type: 'table-error', table: srcTable.name, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
+          results.push({ table: srcTable.name, ...schemaTag, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
+          await emit({ type: 'table-error', table: srcTable.name, ...schemaTag, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
         }
       } catch (err: any) {
         if (err?.code === 'TRANSFER_ROLLBACK_FAILED') throw err;
@@ -635,8 +687,8 @@ export async function transferData(
         }
         const message = err?.message ?? '传输失败';
         noteConnFailure(err, index);
-        results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
-        await emit({ type: 'table-error', table: srcTable.name, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
+        results.push({ table: srcTable.name, ...schemaTag, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
+        await emit({ type: 'table-error', table: srcTable.name, ...schemaTag, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
       }
     } catch (err: any) {
       if (err?.code === 'TRANSFER_ROLLBACK_FAILED') throw err;
@@ -646,8 +698,8 @@ export async function transferData(
       }
       const message = err?.message ?? '传输失败';
       noteConnFailure(err, index);
-      results.push({ table: srcTable.name, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
-      await emit({ type: 'table-error', table: srcTable.name, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
+      results.push({ table: srcTable.name, ...schemaTag, status: 'error', rows: inserted, created, truncated, error: message, ...(typeof err?.code === 'string' ? { code: err.code } : {}), ...(truncatedBy ? { truncatedBy } : {}) });
+      await emit({ type: 'table-error', table: srcTable.name, ...schemaTag, error: message, phase, durationMs: Date.now() - tableStarted, rows: inserted });
     } finally {
       // beginTransaction 的确认丢失也可能已开启事务；任何退出路径都先尝试回滚，
       // 再关闭源端迭代器，避免取消/异常留下目标会话或流式连接。

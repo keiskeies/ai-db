@@ -26,6 +26,7 @@ import type { SkillWorker } from './skillWorker';
 import type { Store } from './store';
 import { toolRegistry } from './executor/registry';
 import type { ExecutorServices, ToolContext } from './executor/types';
+import { disabledColumnError, disabledColumnTarget } from './agentContextGuard';
 
 export type { ToolContext } from './executor/types';
 
@@ -316,6 +317,11 @@ export class ToolExecutor {
   }
 
   private async dispatch(call: ToolCall, ctx: ToolContext, started: number): Promise<ToolResult> {
+    // 列级禁用兜底（F-CTX-2）：宿主已按库作用域传入 disabledColumns，这里对所有列参数工具统一再拦一次。
+    if (ctx.disabledColumns && Object.keys(ctx.disabledColumns).length) {
+      const hit = disabledColumnTarget(call, ctx.disabledColumns);
+      if (hit) return disabledColumnError(hit.table, hit.column);
+    }
     if (SQL_ONLY_TOOLS.has(call.name)) {
       const conn = this.requireConnection(call, ctx);
       // manage_index / alter_table 在支持这些能力的文档与搜索引擎上走结构化通道，不是 SQL DDL

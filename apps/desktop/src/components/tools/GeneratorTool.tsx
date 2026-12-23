@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Loader2, Sparkles, Wand2 } from 'lucide-react';
+import { AlertTriangle, Loader2, Sparkles, Wand2 } from 'lucide-react';
 import { applyCapabilityDefaults, CAPABILITIES, getCapability, type Capability } from '@aidb/core';
 import { api } from '../../lib/api';
 import { useApp } from '../../store';
@@ -113,6 +113,16 @@ export function GeneratorTool() {
             <div className="tool-summary">
               {result.table} · {result.columns.length}{tr(" 列 · ")}{result.dryRun ? tr("预览") : tr("已插入 {0} 行", [result.inserted])}
             </div>
+            {Array.isArray(result.warnings) && result.warnings.length > 0 && (
+              <div className="bench-warn" data-testid="generate-warnings" role="status">
+                {result.warnings.map((warning: string, index: number) => (
+                  <div key={index} style={{ display: 'flex', gap: 5, alignItems: 'flex-start' }}>
+                    <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>{warning}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="mini-table-wrap">
               <table className="tool-table">
                 <thead><tr>{result.columns.map((column: string) => <th key={column}>{column}</th>)}</tr></thead>

@@ -108,10 +108,22 @@ function phrasePlaceholders(phrase: string): string[] {
   return [...phrase.matchAll(/\{([a-zA-Z][a-zA-Z0-9]*)\}/g)].map((match) => match[1]);
 }
 
-/** 字段在当前表单取值下是否可见（`showWhen` 未满足时既不渲染也不校验）。 */
+/**
+ * 字段在当前表单取值下是否可见（`showWhen` 未满足时既不渲染也不校验）。
+ *
+ * 渲染器与服务端校验器必须共用这一份判断：
+ * - `equals` 为数组：任一元素与取值严格相等即匹配（多动作共用一个字段）；
+ * - `equals === '__any'`：依赖字段 trim 后非空即可（对齐 pipeline spec 的约定）；
+ * - 其余：严格相等，不做类型强转，也不回退字段默认值（调用方先用
+ *   `applyCapabilityDefaults()` 补齐有效取值）。
+ */
 export function fieldVisible(field: CapabilityField, values: Record<string, unknown>): boolean {
   if (!field.showWhen) return true;
-  return values[field.showWhen.field] === field.showWhen.equals;
+  const actual = values[field.showWhen.field];
+  const expected = field.showWhen.equals;
+  if (expected === '__any') return String(actual ?? '').trim().length > 0;
+  if (Array.isArray(expected)) return expected.some((item) => actual === item);
+  return actual === expected;
 }
 
 /**
@@ -176,6 +188,17 @@ export function assertCapabilities(
       if (!field.showWhen) continue;
       if (!keys.has(field.showWhen.field)) fail(`${capability.id}.${field.key} 的 showWhen 指向不存在的字段：${field.showWhen.field}`);
       if (field.showWhen.field === field.key) fail(`${capability.id}.${field.key} 的 showWhen 不能指向自己`);
+      // equals 只能是标量（string/number/boolean）或非空数组；'__any' 是约定的「非空即可」。
+      const equals = field.showWhen.equals;
+      if (Array.isArray(equals)) {
+        const scalar = (item: unknown): boolean =>
+          ['string', 'boolean'].includes(typeof item) || (typeof item === 'number' && Number.isFinite(item));
+        if (!equals.length || !equals.every(scalar)) {
+          fail(`${capability.id}.${field.key} 的 showWhen.equals 必须是非空数组或字符串/数字/布尔值`);
+        }
+      } else if (typeof equals === 'number' ? !Number.isFinite(equals) : !['string', 'boolean'].includes(typeof equals)) {
+        fail(`${capability.id}.${field.key} 的 showWhen.equals 必须是非空数组或字符串/数字/布尔值`);
+      }
     }
 
     // 状态
@@ -225,6 +248,54 @@ export interface CapabilityValidation {
   errors?: CapabilityValidationIssue[];
 }
 
+/** 单个字段的取值归一化（按契约的 type/min/max/options）；供全量校验与部分更新共用。 */
+function normalizeFieldInput(field: CapabilityField, input: unknown): { ok: true; value: unknown } | { ok: false; message: string } {
+  switch (field.type) {
+    case 'connection':
+    case 'database':
+    case 'table':
+    case 'text': {
+      if (typeof input !== 'string') return { ok: false, message: `${field.label.zh}必须是字符串` };
+      return { ok: true, value: input.trim() };
+    }
+    case 'code': {
+      if (typeof input !== 'string') return { ok: false, message: `${field.label.zh}必须是字符串` };
+      return { ok: true, value: input };
+    }
+    case 'tables': {
+      if (!Array.isArray(input) || !input.every((item) => typeof item === 'string' && item.trim())) {
+        return { ok: false, message: `${field.label.zh}必须是字符串数组` };
+      }
+      return { ok: true, value: (input as string[]).map((item) => item.trim()) };
+    }
+    case 'number': {
+      const numeric = typeof input === 'number' ? input : Number(input);
+      if (!Number.isFinite(numeric)) return { ok: false, message: `${field.label.zh}必须是数字` };
+      if (field.min !== undefined && numeric < field.min) return { ok: false, message: `${field.label.zh}不能小于 ${field.min}` };
+      if (field.max !== undefined && numeric > field.max) return { ok: false, message: `${field.label.zh}不能大于 ${field.max}` };
+      return { ok: true, value: numeric };
+    }
+    case 'boolean': {
+      if (typeof input !== 'boolean') return { ok: false, message: `${field.label.zh}必须是布尔值` };
+      return { ok: true, value: input };
+    }
+    case 'enum': {
+      const text = String(input);
+      if (!(field.options ?? []).some((option) => option.value === text)) {
+        return { ok: false, message: `${field.label.zh}只能是 ${(field.options ?? []).map((o) => o.value).join(' / ')}` };
+      }
+      return { ok: true, value: text };
+    }
+    case 'json': {
+      if (!isPlainObject(input)) return { ok: false, message: `${field.label.zh}必须是对象` };
+      return { ok: true, value: input };
+    }
+    default: {
+      return { ok: false, message: `未知字段类型：${field.type}` };
+    }
+  }
+}
+
 /**
  * 运行时入参校验与默认值归一化。
  *
@@ -265,81 +336,82 @@ export function validateCapabilityInput(capability: Capability, body: unknown): 
       continue;
     }
 
-    switch (field.type) {
-      case 'connection':
-      case 'database':
-      case 'table':
-      case 'text': {
-        if (typeof input !== 'string') {
-          errors.push({ field: field.key, message: `${field.label.zh}必须是字符串` });
-          break;
-        }
-        value[field.key] = input.trim();
-        break;
-      }
-      case 'code': {
-        if (typeof input !== 'string') {
-          errors.push({ field: field.key, message: `${field.label.zh}必须是字符串` });
-          break;
-        }
-        value[field.key] = input;
-        break;
-      }
-      case 'tables': {
-        if (!Array.isArray(input) || !input.every((item) => typeof item === 'string' && item.trim())) {
-          errors.push({ field: field.key, message: `${field.label.zh}必须是字符串数组` });
-          break;
-        }
-        value[field.key] = (input as string[]).map((item) => item.trim());
-        break;
-      }
-      case 'number': {
-        const numeric = typeof input === 'number' ? input : Number(input);
-        if (!Number.isFinite(numeric)) {
-          errors.push({ field: field.key, message: `${field.label.zh}必须是数字` });
-          break;
-        }
-        if (field.min !== undefined && numeric < field.min) {
-          errors.push({ field: field.key, message: `${field.label.zh}不能小于 ${field.min}` });
-          break;
-        }
-        if (field.max !== undefined && numeric > field.max) {
-          errors.push({ field: field.key, message: `${field.label.zh}不能大于 ${field.max}` });
-          break;
-        }
-        value[field.key] = numeric;
-        break;
-      }
-      case 'boolean': {
-        if (typeof input !== 'boolean') {
-          errors.push({ field: field.key, message: `${field.label.zh}必须是布尔值` });
-          break;
-        }
-        value[field.key] = input;
-        break;
-      }
-      case 'enum': {
-        const text = String(input);
-        if (!(field.options ?? []).some((option) => option.value === text)) {
-          errors.push({ field: field.key, message: `${field.label.zh}只能是 ${(field.options ?? []).map((o) => o.value).join(' / ')}` });
-          break;
-        }
-        value[field.key] = text;
-        break;
-      }
-      case 'json': {
-        if (!isPlainObject(input)) {
-          errors.push({ field: field.key, message: `${field.label.zh}必须是对象` });
-          break;
-        }
-        value[field.key] = input;
-        break;
-      }
-      default: {
-        errors.push({ field: field.key, message: `未知字段类型：${field.type}` });
-      }
-    }
+    const checked = normalizeFieldInput(field, input);
+    if (checked.ok) value[field.key] = checked.value;
+    else errors.push({ field: field.key, message: checked.message });
   }
 
   return errors.length ? { ok: false, errors } : { ok: true, value };
 }
+
+/**
+ * 部分更新校验（PUT /jobs/:id 等）：只校验请求里出现的字段，未出现的字段沿用 `current`。
+ *
+ * 与 `validateCapabilityInput` 的差别：
+ * - 未传的必填字段不报错（沿用 current），也不往返回值里补默认值；
+ * - 返回值只含「请求里出现且校验通过」的字段，可直接交给 store 的 update；
+ * - showWhen 与跨字段约束基于 `current + patch` 合并后的有效取值判断；
+ * - 显式 `undefined` / `null` / 纯空白字符串视为「未提供」——沿用 current，不写返回值、不补默认值；
+ * - 与 POST 一致：query 类型的合并结果必须有非空 sql，pipeline 类型必须有非空 pipelineIds。
+ */
+export function validateCapabilityPatch(
+  capability: Capability,
+  patch: unknown,
+  current: Record<string, unknown>,
+): CapabilityValidation {
+  if (!isPlainObject(patch)) {
+    return { ok: false, errors: [{ field: '$', message: 'body 必须是对象' }] };
+  }
+  const base: Record<string, unknown> = isPlainObject(current) ? current : {};
+  const errors: CapabilityValidationIssue[] = [];
+  const value: Record<string, unknown> = {};
+  const legacyFields = new Map<string, CapabilityField>();
+  for (const field of capability.fields) {
+    if (field.legacyKey) legacyFields.set(field.legacyKey, field);
+  }
+  // 把旧字段名归一到契约字段名；显式 undefined / null 不进 merged，保证沿用 current。
+  const provided: Record<string, unknown> = {};
+  for (const [key, input] of Object.entries(patch)) {
+    if (input === undefined || input === null) continue;
+    if (typeof input === 'string' && !input.trim()) continue; // 空串 = 未提供，沿用 current
+    const legacy = legacyFields.get(key);
+    if (legacy) {
+      if (!Object.prototype.hasOwnProperty.call(patch, legacy.key)) provided[legacy.key] = input;
+    } else {
+      provided[key] = input;
+    }
+  }
+  const merged = applyCapabilityDefaults(capability, { ...base, ...provided });
+
+  for (const field of capability.fields) {
+    if (!Object.prototype.hasOwnProperty.call(provided, field.key)) continue;
+    if (!fieldVisible(field, merged)) continue;
+    const input = provided[field.key];
+    // 部分更新里「空」= 不改这一项（沿用 current）；必填/默认值都不在此处补。
+    if (typeof input === 'string' && !input.trim()) continue;
+    const checked = normalizeFieldInput(field, input);
+    if (checked.ok) value[field.key] = checked.value;
+    else errors.push({ field: field.key, message: checked.message });
+  }
+  if (errors.length) return { ok: false, errors };
+
+  // 跨字段约束与 POST 路径（routes.ts 的 /jobs）保持一致：
+  // query 必须有 SQL；pipeline 必须有至少一条 pipelineIds；backup 两者都不要求。
+  if (merged.type === 'pipeline') {
+    const rawPayload = merged.payload;
+    const rawIds = isPlainObject(rawPayload) ? rawPayload.pipelineIds : undefined;
+    const ids = Array.isArray(rawIds) && rawIds.length > 0 && rawIds.every((id) => typeof id === 'string' && id.trim())
+      ? (rawIds as string[]).map((id) => id.trim())
+      : null;
+    if (!ids) return { ok: false, errors: [{ field: 'payload', message: '数据流任务至少要选一条流水线' }] };
+    if (Object.prototype.hasOwnProperty.call(provided, 'payload') && value.payload !== undefined) {
+      value.payload = { pipelineIds: ids };
+    }
+  } else if (merged.type === 'query') {
+    const sql = merged.sql;
+    if (typeof sql !== 'string' || !sql.trim()) return { ok: false, errors: [{ field: 'sql', message: 'SQL必填' }] };
+  }
+
+  return { ok: true, value };
+}
+

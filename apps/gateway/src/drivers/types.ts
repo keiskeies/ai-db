@@ -183,7 +183,7 @@ export function supportsKeyDetail(driver: Driver): driver is RedisKeyDriver {
   return typeof (driver as RedisKeyDriver).describeKey === 'function';
 }
 
-/** 固定得住单条连接的驱动才能做跨请求事务（目前只有 MySQL）。 */
+/** 固定得住单条连接的驱动才能做跨请求事务（MySQL / PostgreSQL / Oracle / SQL Server / SQLite / DM 六驱动；协议别名按各自 transport 复用 MySQL / PostgreSQL 实现）。 */
 export interface TransactionDriver extends Driver {
   beginTransaction(sessionId: string, database?: string): Promise<void>;
   runInTransaction(sessionId: string, sql: string, params: unknown[], opts?: RunOptions): Promise<QueryResult>;

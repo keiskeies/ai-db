@@ -174,6 +174,7 @@ type DialectId = 'sqlite' | 'mysql' | 'postgres' | 'mssql' | 'oracle' | 'clickho
 - **工作方式**：`POST /tx/begin` 用 `sessionId` 开启事务，驱动从连接池签出并**固定一条连接**（SQLite 是单连接，不需要固定但同一时刻只允许一个事务）；之后带同一 `sessionId` 的 `/query` 都走这条连接，`/tx/commit`、`/tx/rollback` 才不会作用到别的连接上。
 - **Agent**：`begin_transaction` / `commit_transaction` / `rollback_transaction` 三个工具，事务键是 `agent:<sessionId>`，与 UI 的会话命名空间隔离；事务开启后 `run_sql` 自动带上该键。
 - **边界**：只读连接拒绝开启事务（403 `READONLY`）；会话结束后再提交返回 404；`sessionId` 属于别的连接时按普通查询执行，不会报错；关闭连接时该连接的事务会话一并清除；空闲超过 15 分钟（`AIDB_TX_IDLE_MS` 可调）的事务由后台定时器回滚，后续事务操作也会补一次回收，避免长期占用池内连接。
+- **内部原子写入**：流水线写入、数据对比的一致快照、传输替换、备份恢复与一致性备份这些内部路径，另外允许复用 MySQL / PostgreSQL 事务驱动的协议兼容别名（`supportsTransactionalWrites()`）：mariadb、oceanbase、tidb、polardb、tdsql、greatsql、goldendb（MySQL 协议）与 timescale、kingbase、opengauss、gaussdb、highgo、vastbase、ivorysql（PostgreSQL 协议）。这些别名与上述六个引擎共用同一事务驱动实现，但产品没有逐个实测它们的交互式事务语义；`capabilities.transactions` 保持只对六个引擎为真，UI 的 `POST /tx/begin` 与 Agent 事务工具不向别名开放。内部调用通过 `beginTransaction` 的 `atomicWrite: true` 开启，并在事务会话上记录该标志，同一会话的后续语句与清理语句沿用固定连接。一致性备份（`dumpDatabase`）同样按 `supportsTransactionalWrites()` 放行别名，并另行走只读备份事务：即使连接设为只读也允许开启，但事务内的每条语句仍逐句做只读校验，只允许读取快照；该会话不写 BEGIN/COMMIT/ROLLBACK 查询历史，也不接受普通 `/query` 或 `/tx/begin` 使用。普通只读连接仍拒绝开启事务（403 `READONLY`）。明确排除：doris、starrocks、gbase8a（MySQL 协议但 `capabilities.ddl` 为假）、duckdb（驱动未实现 TransactionDriver，dialect 为 sqlite 且 `capabilities.ddl` 为假）、cockroachdb（PostgreSQL 协议但默认隔离级别不同，需单独验证）、clickhouse / tdengine / influxdb（分析或时序型，无行级事务）。
 - **其它引擎**仍即时提交，不做伪事务包装。
 
 ## 8. Agent 工具
@@ -277,6 +278,7 @@ type DialectId = 'sqlite' | 'mysql' | 'postgres' | 'mssql' | 'oracle' | 'clickho
 | InfluxDB 3 | `influxdb.test.ts`、`influx-write.test.ts` | `AIDB_TEST_INFLUXDB_PORT`（写入文件另含 Mongo 门控） | opt-in；需按测试初始化 3.x 服务 |
 | TDengine | `tdengine.test.ts` | `AIDB_TEST_TDENGINE_PORT`、`AIDB_TEST_TDENGINE_USER`、`AIDB_TEST_TDENGINE_PASSWORD` | opt-in |
 | Milvus | `milvus.test.ts` | `AIDB_TEST_MILVUS_PORT` | opt-in；需 etcd/MinIO 等 standalone 依赖 |
+| PostgreSQL `iterateRows` 游标全保真读 | `pg-iterate-rows.test.ts` | `AIDB_TEST_PG_TX_PORT`、`AIDB_TEST_PG_TX_PASSWORD` | opt-in / 未覆盖；workflow 已有 PostgreSQL 服务但未选中该文件，真库读 5000 行未纳入当前 manual 列表 |
 
 ### 10.5 明确未覆盖
 

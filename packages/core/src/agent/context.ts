@@ -33,6 +33,8 @@ export function bundleAgentContext(entries: AgentContextEntry[], opts: BundleOpt
     const hasSemantics = Boolean(entry.alias?.trim() || entry.description?.trim());
 
     if (entry.kind === 'relation') {
+      // 关系级开关关闭时，这条关系不进入模型上下文（F-CTX-4）。
+      if (entry.enabled === false) continue;
       const refTable = entry.refTable?.trim();
       const leftColumn = entry.column?.trim();
       const rightColumn = entry.refColumn?.trim();
@@ -67,6 +69,15 @@ export function bundleAgentContext(entries: AgentContextEntry[], opts: BundleOpt
     if (!entry.enabled) disabledTables.add(table);
     if (hasSemantics) bundle.tableMeta[table] = { alias: entry.alias?.trim() || undefined, description: entry.description?.trim() || undefined };
   }
+
+  // 关系两端只要有一端表被禁用，这条关系就不该再进入模型上下文（F-CTX-4）。
+  // 表名可按 schema.table 记录，比较时两边都取最后一段。
+  const disabledBare = new Set([...disabledTables].map((table) => table.split('.').pop() ?? table));
+  bundle.relations = bundle.relations.filter((relation) => {
+    const left = lower(relation.leftTable).split('.').pop() ?? '';
+    const right = lower(relation.rightTable).split('.').pop() ?? '';
+    return !disabledBare.has(left) && !disabledBare.has(right);
+  });
 
   bundle.disabledTables = [...disabledTables].sort();
   for (const [table, columns] of disabledColumns) bundle.disabledColumns[table] = [...columns].sort();

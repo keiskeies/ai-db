@@ -12,6 +12,9 @@ export interface ClickHouseOptions {
   ssl?: boolean;
 }
 
+/** 缺省查询预算：与 core DEFAULT_SETTINGS.queryTimeoutMs（30s）一致，防止漏传 timeoutMs 时 fetch 永久挂起。 */
+export const CLICKHOUSE_DEFAULT_TIMEOUT_MS = 30_000;
+
 function literal(value: unknown): string {
   if (value === null || value === undefined) return 'NULL';
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'NULL';
@@ -31,11 +34,16 @@ export class ClickHouseDriver implements Driver {
   engine = 'clickhouse' as const;
   constructor(private opts: ClickHouseOptions) {}
 
-  private async request(sql: string, database?: string, timeoutMs?: number): Promise<string> {
+  private async request(sql: string, database?: string, timeoutMs?: number, signal?: AbortSignal): Promise<string> {
     const url = new URL(`${this.opts.ssl ? 'https' : 'http'}://${authorityHost(this.opts.host)}:${this.opts.port}/`);
     const db = database || this.opts.database;
     if (db) url.searchParams.set('database', db);
     url.searchParams.set('default_format', 'JSONCompact');
+    // 未显式传 timeoutMs 时不再把 undefined 交给 fetch（等于永久等待）：兜底 30s，
+    // 与 core DEFAULT_SETTINGS.queryTimeoutMs 的口径一致；调用方（如 /monitor）可传更短预算。
+    const budgetMs = timeoutMs && timeoutMs > 0 ? timeoutMs : CLICKHOUSE_DEFAULT_TIMEOUT_MS;
+    const timeoutSignal = AbortSignal.timeout(budgetMs);
+    const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     let res: Response;
     try {
       res = await fetch(url, {
@@ -46,15 +54,26 @@ export class ClickHouseDriver implements Driver {
           ...(this.opts.password ? { 'X-ClickHouse-Key': this.opts.password } : {}),
         },
         body: sql,
-        signal: timeoutMs && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+        signal: requestSignal,
       });
     } catch (err: any) {
+      if (signal?.aborted) throw new DbError('工具执行已取消', { code: 'ABORTED' });
       if (err?.name === 'TimeoutError') {
-        throw new DbError(`ClickHouse 查询超时（${timeoutMs}ms）`, { code: 'CLICKHOUSE_TIMEOUT', status: 504 });
+        throw new DbError(`ClickHouse 查询超时（${budgetMs}ms）`, { code: 'CLICKHOUSE_TIMEOUT', status: 504 });
       }
       throw new DbError(`ClickHouse 连接失败：${err.message}`, { code: 'CLICKHOUSE_NETWORK' });
     }
-    const text = await res.text();
+    let text: string;
+    try {
+      // 响应头先到、响应体卡住时 aborts 的是 res.text()，同样要映射成超时错误而不是漏出去。
+      text = await res.text();
+    } catch (err: any) {
+      if (signal?.aborted) throw new DbError('工具执行已取消', { code: 'ABORTED' });
+      if (err?.name === 'TimeoutError') {
+        throw new DbError(`ClickHouse 查询超时（${budgetMs}ms）`, { code: 'CLICKHOUSE_TIMEOUT', status: 504 });
+      }
+      throw new DbError(`ClickHouse 连接失败：${err?.message ?? '读取响应失败'}`, { code: 'CLICKHOUSE_NETWORK' });
+    }
     if (!res.ok) {
       throw new DbError(text.slice(0, 600) || `ClickHouse HTTP ${res.status}`, { code: 'CLICKHOUSE_ERROR' });
     }
@@ -137,7 +156,7 @@ export class ClickHouseDriver implements Driver {
     const started = Date.now();
     const prepared = params.length ? interpolate(sql, params) : sql;
     try {
-      const text = await this.request(prepared, opts.database, opts.timeoutMs);
+      const text = await this.request(prepared, opts.database, opts.timeoutMs, opts.signal);
       if (!text.trim()) {
         return { columns: [], rows: [], rowCount: 0, affected: 0, durationMs: Date.now() - started, statement: prepared };
       }

@@ -8,6 +8,8 @@ import type {
   ColumnInfo,
   ConnectionConfig,
   DatabaseSchema,
+  ForeignKeyInfo,
+  IndexInfo,
   LlmProvider,
   Memory,
   TableInfo,
@@ -15,6 +17,7 @@ import type {
   TableTiers,
 } from '@aidb/core';
 import { classifyTable } from '@aidb/core';
+import { disabledColumnsInSql } from '../agentContextGuard';
 
 /**
  * AI_DB.md 是一份“老员工交接手册”，不是数据字典：
@@ -167,6 +170,290 @@ function cell(value: unknown): string {
   return String(value ?? '')
     .replace(/\|/g, '\\|')
     .replace(/\r?\n/g, ' ');
+}
+
+export interface ContextFilters {
+  /** 小写、去掉 schema 前缀的禁用表名。 */
+  tables: Set<string>;
+  /** 小写裸表名 → 该表被禁用的列（小写）。 */
+  columns: Map<string, Set<string>>;
+}
+
+function bareObjectName(name: string): string {
+  return lastSegment(String(name ?? '')).toLowerCase();
+}
+
+/** 把 AgentContextBundle 的禁用清单归一化成便于比对的集合；没有禁用项时返回 undefined。 */
+export function contextFilters(bundle?: AgentContextBundle): ContextFilters | undefined {
+  if (!bundle) return undefined;
+  const tables = new Set<string>();
+  for (const name of bundle.disabledTables ?? []) {
+    const bare = bareObjectName(name);
+    if (bare) tables.add(bare);
+  }
+  const columns = new Map<string, Set<string>>();
+  for (const [table, list] of Object.entries(bundle.disabledColumns ?? {})) {
+    const bare = bareObjectName(table);
+    if (!bare) continue;
+    const set = columns.get(bare) ?? new Set<string>();
+    for (const column of list ?? []) {
+      const value = String(column).trim().toLowerCase();
+      if (value) set.add(value);
+    }
+    if (set.size) columns.set(bare, set);
+  }
+  if (!tables.size && !columns.size) return undefined;
+  return { tables, columns };
+}
+
+function isDisabledTable(filters: ContextFilters, table: string): boolean {
+  return filters.tables.has(bareObjectName(table));
+}
+
+function isDisabledColumn(filters: ContextFilters, table: string, column: string): boolean {
+  return Boolean(filters.columns.get(bareObjectName(table))?.has(column.toLowerCase()));
+}
+
+type ColumnBearing = { name: string; columns?: ColumnInfo[]; indexes?: IndexInfo[]; foreignKeys?: ForeignKeyInfo[] };
+
+function filterColumnsForContext<T extends ColumnBearing>(table: T, filters: ContextFilters): T {
+  const cols = filters.columns.get(bareObjectName(table.name)) ?? new Set<string>();
+  const hasBlockedFk = (table.foreignKeys ?? []).some((fk) => {
+    if (isDisabledTable(filters, fk.refTable)) return true;
+    const refCols = filters.columns.get(bareObjectName(fk.refTable));
+    return Boolean(refCols?.size && (fk.refColumns ?? []).some((column) => refCols.has(column.toLowerCase())));
+  });
+  if (!cols.size && !hasBlockedFk) return table;
+  const hasIndexes = Boolean(table.indexes);
+  const hasForeignKeys = Boolean(table.foreignKeys);
+  const next: T = { ...table };
+  if (cols.size && table.columns) next.columns = table.columns.filter((column) => !cols.has(column.name.toLowerCase()));
+  if (hasIndexes) {
+    if (cols.size) {
+      const indexes = table.indexes!.filter((index) => !(index.columns ?? []).some((column) => cols.has(column.toLowerCase())));
+      next.indexes = indexes.length ? indexes : undefined;
+    }
+  }
+  if (hasForeignKeys) {
+    const foreignKeys = table.foreignKeys!.filter((fk) => {
+      if ((fk.columns ?? []).some((column) => cols.has(column.toLowerCase()))) return false;
+      if (isDisabledTable(filters, fk.refTable)) return false;
+      const refCols = filters.columns.get(bareObjectName(fk.refTable));
+      if (refCols?.size && (fk.refColumns ?? []).some((column) => refCols.has(column.toLowerCase()))) return false;
+      return true;
+    });
+    next.foreignKeys = foreignKeys.length ? foreignKeys : undefined;
+  }
+  return next;
+}
+
+/** 按业务上下文隐藏禁用表/列后的 schema；没有禁用项时返回原数组引用。 */
+export function filterSchemasForContext(schemas: DatabaseSchema[], bundle?: AgentContextBundle): DatabaseSchema[] {
+  const filters = contextFilters(bundle);
+  if (!filters) return schemas;
+  return schemas.map((schema) => {
+    const tables = (schema.tables ?? [])
+      .filter((table) => !isDisabledTable(filters, table.name))
+      .map((table) => filterColumnsForContext(table, filters));
+    const next: DatabaseSchema = { ...schema, tables };
+    if (schema.objects) {
+      next.objects = schema.objects
+        .filter((object) => !isDisabledTable(filters, object.name))
+        .map((object) => filterColumnsForContext(object as ColumnBearing & typeof object, filters));
+    }
+    return next;
+  });
+}
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const mentionRegexCache = new WeakMap<ContextFilters, RegExp | null>();
+
+function mentionRegex(filters: ContextFilters): RegExp | null {
+  const cached = mentionRegexCache.get(filters);
+  if (cached !== undefined) return cached;
+  const names = new Set<string>();
+  for (const table of filters.tables) names.add(table);
+  for (const [table, cols] of filters.columns) {
+    for (const column of cols) {
+      names.add(column);
+      names.add(`${table}.${column}`);
+    }
+  }
+  const parts = [...names].filter((name) => name.length >= 2).sort((a, b) => b.length - a.length).map(escapeRegexLiteral);
+  const regex = parts.length ? new RegExp(`(?<![A-Za-z0-9_])(?:${parts.join('|')})(?![A-Za-z0-9_])`, 'i') : null;
+  mentionRegexCache.set(filters, regex);
+  return regex;
+}
+
+/** 文本里是否出现禁用表名或禁用列名（词边界、大小写不敏感；1 个字符的名字不参与，避免误伤）。 */
+export function mentionsDisabled(text: string, filters: ContextFilters | undefined): boolean {
+  if (!text || !filters) return false;
+  const regex = mentionRegex(filters);
+  return regex ? regex.test(text) : false;
+}
+
+function mentionsIdentifier(text: string, name: string): boolean {
+  if (name.length < 2) return false;
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegexLiteral(name)}(?![A-Za-z0-9_])`, 'i').test(text);
+}
+
+function leaksDisabledText(text: string, bundle: AgentContextBundle | undefined, filters: ContextFilters): boolean {
+  if (mentionsDisabled(text, filters)) return true;
+  return Boolean(bundle && disabledColumnsInSql(text, bundle.disabledColumns));
+}
+
+function pruneTiersForContext(tiers: TableTiers, filters: ContextFilters | undefined): TableTiers {
+  if (!filters) return tiers;
+  const out: TableTiers = {};
+  for (const [name, info] of Object.entries(tiers)) {
+    if (!filters.tables.has(bareObjectName(name))) out[name] = info;
+  }
+  return out;
+}
+
+function scopedBriefInput(input: BriefInput): BriefInput {
+  const filters = contextFilters(input.bundle);
+  if (!filters) return input;
+  const keepMemory = (memory: Memory): boolean => !leaksDisabledText(`${memory.title}\n${memory.content}`, input.bundle, filters);
+  const history = (input.history ?? []).filter((item) => !leaksDisabledText(item.sql, input.bundle, filters));
+  return {
+    ...input,
+    schemas: filterSchemasForContext(input.schemas, input.bundle),
+    glossary: input.glossary?.filter(keepMemory),
+    sqlExamples: input.sqlExamples?.filter(keepMemory),
+    history,
+  };
+}
+
+function filterTextBlocks(text: string, filters: ContextFilters): string {
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && !/^\s*```/.test(lines[j])) j += 1;
+      const end = j < lines.length ? j : lines.length - 1;
+      const chunk = lines.slice(i, end + 1);
+      // 代码块里只要出现禁用对象就整块丢掉：删半条 SQL 只会留下更误导的残句。
+      if (!chunk.some((item) => mentionsDisabled(item, filters))) out.push(...chunk);
+      i = end + 1;
+      continue;
+    }
+    if (!mentionsDisabled(line, filters)) out.push(line);
+    i += 1;
+  }
+  return out.join('\n');
+}
+
+function scrubAutoBody(body: string, filters: ContextFilters): string {
+  // 核心表手册按 ### 表名 分块：标题命中禁用名时整块丢弃，否则子列会变成无主残片。
+  const chunks = body.split(/(?=^### )/m);
+  const kept: string[] = [];
+  for (const chunk of chunks) {
+    const heading = chunk.split('\n')[0] ?? '';
+    if (/^### /.test(chunk) && mentionsDisabled(heading, filters)) continue;
+    kept.push(filterTextBlocks(chunk, filters));
+  }
+  return kept.join('');
+}
+
+function scrubAutoBlocks(markdown: string, filters: ContextFilters): string {
+  return markdown.replace(
+    /<!-- aidb:auto:([a-z-]+) hash=([a-f0-9]+) -->([\s\S]*?)<!-- \/aidb:auto:\1 -->/g,
+    (block: string, name: string, _oldHash: string, body: string) => {
+      const next = scrubAutoBody(body, filters).trim().replace(/\n{3,}/g, '\n\n');
+      const normalized = body.trim().replace(/\n{3,}/g, '\n\n');
+      // 正文字节没变、但存量 hash 已经和正文对不上（如调用方先重写了 inventory 指纹）时也要重算。
+      if (next === normalized && _oldHash === hash(next)) return block;
+      return `<!-- aidb:auto:${name} hash=${hash(next)} -->\n${next}\n<!-- /aidb:auto:${name} -->`;
+    },
+  );
+}
+
+function scrubManualBlocks(markdown: string, filters: ContextFilters): string {
+  return markdown.replace(
+    /<!-- aidb:manual:([a-z-]+) -->([\s\S]*?)<!-- \/aidb:manual:\1 -->/g,
+    (block: string, name: string, body: string) => {
+      const next = filterTextBlocks(body, filters);
+      if (next === body) return block;
+      // 标记必须原样保留：保留下来的手工段落下一轮还要按 aidb:manual 段落读回来。
+      return `<!-- aidb:manual:${name} -->${next}<!-- /aidb:manual:${name} -->`;
+    },
+  );
+}
+
+function scrubTiersFrontmatter(markdown: string, filters: ContextFilters): string {
+  const match = /^table_tiers: "(.*)"\s*$/m.exec(markdown);
+  if (!match) return markdown;
+  const tiers = pruneTiersForContext(parseTableTiers(match[1]), filters);
+  if (Object.keys(tiers).length === Object.keys(parseTableTiers(match[1])).length) return markdown;
+  const line = Object.keys(tiers).length
+    ? `table_tiers: "${serializeTiers(tiers).replace(/"/g, '\\"')}"`
+    : '';
+  return markdown.replace(match[0], line);
+}
+
+function scrubInventory(markdown: string, filters: ContextFilters): string {
+  const match = /<!-- aidb:inventory\s*\n([\s\S]*?)\n-->/.exec(markdown);
+  if (!match) return markdown;
+  try {
+    const parsed = JSON.parse(match[1]);
+    const tables = parsed?.tables;
+    if (!tables || typeof tables !== 'object') return markdown;
+    let changed = false;
+    for (const key of Object.keys(tables)) {
+      if (isDisabledTable(filters, key)) {
+        delete tables[key];
+        changed = true;
+      }
+    }
+    if (!changed) return markdown;
+    const block = `<!-- aidb:inventory\n${JSON.stringify(parsed)}\n-->`;
+    return markdown.replace(match[0], block);
+  } catch {
+    return markdown;
+  }
+}
+
+/** 从已落盘的 AI_DB.md 中抹掉当前上下文已禁用的表/列。只在确有禁用项时调用。 */
+export function scrubMarkdown(markdown: string, bundle?: AgentContextBundle): string {
+  const filters = contextFilters(bundle);
+  if (!filters) return markdown;
+  // 先洗 inventory：它是机器可读的 JSON 一行，若先跑按行过滤会把整段 JSON 删掉（只剩空注释），
+  // 后面的 drift 就无法比对。这里只删表项，再让其余段落按文本行过滤。
+  let out = scrubInventory(markdown, filters);
+  out = scrubAutoBlocks(out, filters);
+  out = scrubManualBlocks(out, filters);
+  out = scrubTiersFrontmatter(out, filters);
+  return out;
+}
+
+/** 禁用列之后 schema 指纹会变：把 inventory 里这些表的指纹换成当前（裁剪后）schema 的指纹，避免误报 STALE。 */
+function rebaseInventory(markdown: string, schemas: DatabaseSchema[]): string {
+  const match = /<!-- aidb:inventory\s*\n([\s\S]*?)\n-->/.exec(markdown);
+  if (!match) return markdown;
+  try {
+    const parsed = JSON.parse(match[1]);
+    const tables = parsed?.tables;
+    if (!tables || typeof tables !== 'object') return markdown;
+    let changed = false;
+    for (const fact of flattenTables(schemas)) {
+      if (tables[fact.displayName] === undefined) continue;
+      if (tables[fact.displayName] !== fact.fingerprint) {
+        tables[fact.displayName] = fact.fingerprint;
+        changed = true;
+      }
+    }
+    if (!changed) return markdown;
+    return markdown.replace(match[0], `<!-- aidb:inventory\n${JSON.stringify(parsed)}\n-->`);
+  } catch {
+    return markdown;
+  }
 }
 
 function normalizeType(type: string): string {
@@ -620,6 +907,9 @@ export function joinEdges(
     }
   }
   for (const relation of bundle?.relations ?? []) {
+    const filters = contextFilters(bundle);
+    if (filters && (isDisabledTable(filters, relation.leftTable) || isDisabledTable(filters, relation.rightTable))) continue;
+    if (filters && (isDisabledColumn(filters, relation.leftTable, relation.leftColumn) || isDisabledColumn(filters, relation.rightTable, relation.rightColumn))) continue;
     add({
       from: relation.leftTable,
       fromColumn: relation.leftColumn,
@@ -631,6 +921,9 @@ export function joinEdges(
     });
   }
   for (const join of annotations?.joins ?? []) {
+    const filters = contextFilters(bundle);
+    if (filters && (isDisabledTable(filters, join.leftTable) || isDisabledTable(filters, join.rightTable))) continue;
+    if (filters && (isDisabledColumn(filters, join.leftTable, join.leftColumn) || isDisabledColumn(filters, join.rightTable, join.rightColumn))) continue;
     add({
       from: join.leftTable,
       fromColumn: join.leftColumn,
@@ -656,10 +949,10 @@ function resolvePath(input: BriefInput): string {
   return defaultBriefPath(input.home, input.connection);
 }
 
-function databaseSegment(connection: ConnectionConfig): string {
-  if (!connection.database) return 'default';
+function databaseSegmentFor(database?: string): string {
+  if (!database) return 'default';
   // SQLite/DuckDB 的 database 是文件路径，取文件名做目录，别把整条路径塞进文件夹名。
-  const base = basename(connection.database);
+  const base = basename(database);
   return safeSegment(base.replace(/\.(sqlite3?|db|duckdb)$/i, '')) || 'default';
 }
 
@@ -698,18 +991,28 @@ function annotationFacts(
   }
   if (bundle) {
     lines.push('', '### User-maintained context (authoritative)');
+    const filters = contextFilters(bundle);
     for (const [table, meta] of Object.entries(bundle.tableMeta)) {
+      if (filters && isDisabledTable(filters, table)) continue;
       lines.push(`- table ${table}${meta.alias ? ` alias=${meta.alias}` : ''}${meta.description ? `: ${meta.description}` : ''}`);
     }
     for (const relation of bundle.relations) {
+      if (filters && (isDisabledTable(filters, relation.leftTable) || isDisabledTable(filters, relation.rightTable))) continue;
+      if (filters && (isDisabledColumn(filters, relation.leftTable, relation.leftColumn) || isDisabledColumn(filters, relation.rightTable, relation.rightColumn))) continue;
       lines.push(`- relation ${relation.leftTable}.${relation.leftColumn} -> ${relation.rightTable}.${relation.rightColumn}${relation.description ? `: ${relation.description}` : ''}`);
     }
     for (const [table, columns] of Object.entries(bundle.columnMeta)) {
+      if (filters && isDisabledTable(filters, table)) continue;
       for (const [column, meta] of Object.entries(columns)) {
+        if (filters && isDisabledColumn(filters, table, column)) continue;
         if (meta.alias || meta.description) lines.push(`- column ${table}.${column}${meta.alias ? ` alias=${meta.alias}` : ''}${meta.description ? `: ${meta.description}` : ''}`);
       }
     }
-    if (bundle.disabledTables.length) lines.push(`- disabled tables (never use): ${bundle.disabledTables.join(', ')}`);
+    // 禁用表/列的名字本身也是信息：绝不回显给模型，只报数量。
+    if (filters) {
+      const hiddenColumns = [...filters.columns.values()].reduce((sum, cols) => sum + cols.size, 0);
+      if (filters.tables.size || hiddenColumns) lines.push(`- ${filters.tables.size} table(s) and ${hiddenColumns} column(s) are hidden by the user's context settings; do not mention or query them.`);
+    }
   }
   if (glossary.length) {
     lines.push('', '### Glossary (verified)');
@@ -892,7 +1195,25 @@ export async function annotateBrief(
   }
   const parsed = parseJson(text);
   if (!parsed) return { annotations: empty, error: '模型注解不是有效 JSON，已跳过' };
-  return { annotations: sanitizeAnnotations(parsed, facts, core) };
+  return { annotations: filterAnnotationsForContext(sanitizeAnnotations(parsed, facts, core), input.bundle) };
+}
+
+/** 注解是模型输出，照样可能写出已禁用对象：洗一遍再进文档。 */
+function filterAnnotationsForContext(annotations: BriefAnnotations, bundle: AgentContextBundle | undefined): BriefAnnotations {
+  const filters = contextFilters(bundle);
+  if (!filters) return annotations;
+  const clean = (text: string | undefined): boolean => Boolean(text) && !leaksDisabledText(text!, bundle, filters);
+  const { business, ...rest } = annotations;
+  return {
+    ...rest,
+    ...(business && clean(business) ? { business } : {}),
+    tables: annotations.tables.filter((item) => !mentionsDisabled(item.table, filters) && !mentionsDisabled(item.purpose ?? '', filters) && !mentionsDisabled(item.grain ?? '', filters) && !mentionsDisabled(item.notes ?? '', filters)),
+    joins: annotations.joins.filter((item) => !leaksDisabledText(`${item.leftTable}.${item.leftColumn} ${item.rightTable}.${item.rightColumn} ${item.note ?? ''}`, bundle, filters)),
+    metrics: annotations.metrics.filter((item) => !clean(item.name) && !clean(item.definition) && !clean(item.sql)),
+    recipes: annotations.recipes.filter((item) => !clean(item.question) && !clean(item.sql) && !(item.tables ?? []).some((table) => mentionsDisabled(table, filters))),
+    pitfalls: annotations.pitfalls.filter((item) => !leaksDisabledText(item, bundle, filters)),
+    performance: annotations.performance.filter((item) => !leaksDisabledText(item, bundle, filters)),
+  };
 }
 
 interface ParsedDocument {
@@ -972,11 +1293,10 @@ function keyColumns(table: TableInfo, bundle: AgentContextBundle | undefined): C
 }
 
 function tableDisableNotes(bundle: AgentContextBundle | undefined, table: string): string[] {
-  if (!bundle) return [];
-  const notes: string[] = [];
-  if (bundle.disabledTables.includes(table)) notes.push('该表已被用户在 Agent 上下文中禁用，不要查询。');
-  for (const column of bundle.disabledColumns[table] ?? []) notes.push(`列 \`${column}\` 已被禁用，不要读取或聚合。`);
-  return notes;
+  // 禁用项已被从渲染用的 schema 里摘掉，渲染层不再需要注记；保留此函数只为兼容内部调用。
+  void bundle;
+  void table;
+  return [];
 }
 
 function autoPitfalls(facts: TableFact[], bundle?: AgentContextBundle): string[] {
@@ -987,6 +1307,7 @@ function autoPitfalls(facts: TableFact[], bundle?: AgentContextBundle): string[]
   const statusColumns: string[] = [];
   for (const fact of facts) {
     for (const column of fact.table.columns ?? []) {
+      if (bundle && isDisabledColumn(contextFilters(bundle) ?? { tables: new Set(), columns: new Map() }, fact.name, column.name)) continue;
       if (/cents?$/i.test(column.name)) cents.push(`${fact.name}.${column.name}`);
       if (/(^|_)(deleted_at|is_deleted|delete_flag|is_removed)($|_)/i.test(column.name)) softDelete.push(`${fact.name}.${column.name}`);
       if (/(^|_)(tenant_id|org_id|company_id)($|_)/i.test(column.name)) tenant.push(`${fact.name}.${column.name}`);
@@ -997,9 +1318,12 @@ function autoPitfalls(facts: TableFact[], bundle?: AgentContextBundle): string[]
   if (softDelete.length) out.push(`存在软删除标记：${softDelete.slice(0, 8).join('、')}。默认查询要过滤已删除行，除非用户明确要求包含。`);
   if (tenant.length) out.push(`多租户列：${tenant.slice(0, 8).join('、')}。查询必须带租户条件，否则会跨租户串数据。`);
   if (statusColumns.length) out.push(`状态/类型列（如 ${statusColumns.slice(0, 5).join('、')}）的具体枚举值以列注释与实际数据为准，不要猜测。`);
-  if (bundle?.disabledTables.length) out.push(`用户已禁用表：${bundle.disabledTables.join('、')}。不要查询这些表。`);
-  const disabledColumns = Object.entries(bundle?.disabledColumns ?? {}).flatMap(([table, columns]) => columns.map((column) => `${table}.${column}`));
-  if (disabledColumns.length) out.push(`用户已禁用列：${disabledColumns.slice(0, 10).join('、')}。不要读取或聚合。`);
+  // 这里刻意不写禁用对象的名字：只报数量，避免禁用的表名/列名经由 digest 重新进入提示词。
+  const filters = contextFilters(bundle);
+  if (filters) {
+    const hiddenColumns = [...filters.columns.values()].reduce((sum, cols) => sum + cols.size, 0);
+    if (filters.tables.size || hiddenColumns) out.push(`另有 ${filters.tables.size} 张表、${hiddenColumns} 个列已被用户在 Agent 上下文中禁用（不在本文档中展示；查询会被执行层拦截）。`);
+  }
   const noPk = facts.filter((fact) => fact.table.type === 'table' && !(fact.table.columns ?? []).some((column) => column.primaryKey)).map((fact) => fact.name);
   if (noPk.length) out.push(`没有主键的表：${noPk.slice(0, 10).join('、')}。按行更新/去重前先确认唯一键。`);
   return out;
@@ -1322,20 +1646,24 @@ function frontmatter(input: BriefInput, meta: BriefMeta): string {
 }
 
 export async function composeDatabaseBrief(input: BriefInput): Promise<BriefResult> {
-  const facts = flattenTables(input.schemas);
-  const historyCounts = historyTableCounts(input.history ?? []);
-  const core = selectCoreTables(input.schemas, input.bundle, historyCounts);
-  const existing: ParsedDocument = input.existing
-    ? parseDocument(input.existing)
+  // 禁用表/列在执行层已被拦截；brief 也不要把它们写进提示词。先按当前上下文裁剪一份
+  // 输入（无禁用时返回原引用，老 brief 的逐字节输出不变）。
+  const scoped = scopedBriefInput(input);
+  const facts = flattenTables(scoped.schemas);
+  const historyCounts = historyTableCounts(scoped.history ?? []);
+  const core = selectCoreTables(scoped.schemas, input.bundle, historyCounts);
+  const existingMarkdown = input.existing === undefined ? undefined : scrubMarkdown(input.existing, input.bundle);
+  const existing: ParsedDocument = existingMarkdown
+    ? parseDocument(existingMarkdown)
     : { frontmatter: {}, auto: new Map(), manual: new Map(), leftover: '' };
-  const { annotations, error } = await annotateBrief(input, facts, core);
-  const edges = joinEdges(facts, input.bundle, annotations);
-  const schemaHash = schemaFingerprint(input.schemas);
+  const { annotations, error } = await annotateBrief(scoped, facts, core);
+  const edges = joinEdges(facts, scoped.bundle, annotations);
+  const schemaHash = schemaFingerprint(scoped.schemas);
   const annotationsLabel: 'model' | 'none' = annotations.business || annotations.tables.length || annotations.joins.length || annotations.metrics.length ? 'model' : 'none';
   // 分档：自动分类 → 与人工档位表、上次落盘三方合并。人工删过的行不会被规则复活。
-  const autoTiers = computeTableTiers(input.schemas, input.bundle, historyCounts);
-  const tiers = resolveTiers(autoTiers, parseTableTiers(existing.frontmatter.table_tiers), parseManualTierRows(input.existing ?? ''));
-  const { sections, preserved, manualBlocks } = buildSections(input, facts, core, edges, annotations, annotationsLabel, schemaHash, existing, tiers);
+  const autoTiers = computeTableTiers(scoped.schemas, scoped.bundle, historyCounts);
+  const tiers = resolveTiers(autoTiers, parseTableTiers(existing.frontmatter.table_tiers), parseManualTierRows(existingMarkdown ?? ''));
+  const { sections, preserved, manualBlocks } = buildSections(scoped, facts, core, edges, annotations, annotationsLabel, schemaHash, existing, tiers);
   const reviewed = existing.frontmatter.reviewed === 'true';
   const meta: BriefMeta = {
     schemaHash,
@@ -1360,7 +1688,7 @@ export async function composeDatabaseBrief(input: BriefInput): Promise<BriefResu
       views: facts.filter((fact) => fact.table.type === 'view').length,
       coreTables: core.map((fact) => fact.name),
       joins: edges.length,
-      metrics: (input.sqlExamples?.length ?? 0) + annotations.metrics.length,
+      metrics: (scoped.sqlExamples?.length ?? 0) + annotations.metrics.length,
       recipes: annotations.recipes.length,
       annotations: annotationsLabel,
       ...(error ? { annotationError: error } : {}),
@@ -1458,14 +1786,21 @@ function digestOf(markdown: string): string {
   return parts.join('\n\n');
 }
 
-export function loadBrief(markdown: string, path: string, schemas: DatabaseSchema[]): LoadedBrief {
-  const drift = briefDrift(markdown, schemas);
-  const inventory = [...(inventoryOf(markdown)?.keys() ?? [])];
+export function loadBrief(markdown: string, path: string, schemas: DatabaseSchema[], bundle?: AgentContextBundle): LoadedBrief {
+  // bundle 带禁用表/列时，注入提示词前再按当前上下文裁一次（可能在 /init 之后才禁用）。
+  // 没有任何禁用时原样返回，markdown 逐字节不变。
+  const scopedMarkdown = scrubMarkdown(markdown, bundle);
+  const scopedSchemas = filterSchemasForContext(schemas, bundle);
+  const filters = contextFilters(bundle);
+  const rehashed = filters ? scrubAutoBlocks(rebaseInventory(scopedMarkdown, scopedSchemas), filters) : scopedMarkdown;
+  const rebased = rehashed;
+  const drift = briefDrift(rebased, scopedSchemas);
+  const inventory = [...(inventoryOf(scopedMarkdown)?.keys() ?? [])];
   return {
     path,
-    markdown,
-    digest: digestOf(markdown),
-    meta: parseBriefMeta(markdown),
+    markdown: rebased,
+    digest: digestOf(rebased),
+    meta: parseBriefMeta(rebased),
     drift,
     inventory,
   };
@@ -1518,9 +1853,13 @@ export function briefPathFromRegistry(input: {
 
 /** 默认路径存在但注册表还没记录时（例如用户手动放了一份），也允许自动加载。 */
 export function defaultBriefPath(home: string, connection: ConnectionConfig): string {
-  return join(home, 'context', safeSegment(connection.id), databaseSegment(connection), 'AI_DB.md');
+  return join(home, 'context', safeSegment(connection.id), databaseSegmentFor(connection.database), 'AI_DB.md');
 }
 
+/** 按会话实际使用的 database（而非连接默认库）算 brief 默认路径；工作区多库导出/导入用它。 */
+export function briefPathForDatabase(home: string, connection: ConnectionConfig, database?: string): string {
+  return join(home, 'context', safeSegment(connection.id), databaseSegmentFor(database), 'AI_DB.md');
+}
 export function briefExists(path: string): boolean {
   return existsSync(path);
 }

@@ -1,9 +1,10 @@
-import { supportsTransactions } from '@aidb/core';
+import { supportsTransactionalWrites } from '@aidb/core';
 import type { GatewayConfig } from '../config';
 import type { ToolExecutor } from '../executor';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
 import { dumpDatabase } from '../services';
+import { evaluateContextGuard } from '../agentContextGuard';
 
 export interface FixExecuteResult {
   artifactId: string;
@@ -21,7 +22,7 @@ export async function executeFixPlan(
   manager: ConnectionManager,
   config: GatewayConfig,
   artifactId: string,
-  opts: { confirm: string; backup: boolean; steps?: number[]; dryRun?: boolean },
+  opts: { confirm: string; backup: boolean; steps?: number[]; dryRun?: boolean; signal?: AbortSignal; executionId?: string },
   executor?: ToolExecutor,
 ): Promise<FixExecuteResult> {
   if (opts.confirm !== 'EXECUTE') {
@@ -46,15 +47,40 @@ export async function executeFixPlan(
   const conn = store.getConnection(connectionId);
   if (!conn) throw Object.assign(new Error('目标连接不存在'), { code: 'SOURCE_UNAVAILABLE', status: 404 });
   if (conn.readonly) throw Object.assign(new Error('目标连接为只读，不能执行修复'), { code: 'SOURCE_READONLY', status: 403 });
+  if (opts.signal?.aborted) throw Object.assign(new Error('修复执行已取消'), { code: 'ABORTED', status: 499 });
   const needsBackup = plan.some((step) => step.requiresBackup || step.risk === 'ddl' || step.risk === 'destructive');
+  // 修复步骤直接走 manager.query，不走 executor；业务上下文（表/列禁用）必须在发 SQL 前自己兜住，
+  // 否则计划生成后被禁用的对象仍能被修复步骤读改。判定与主 Agent 共用 evaluateContextGuard。
+  const targetDatabase = result?.connection?.database ?? conn.database;
+  const contextBundle = store.agentContextBundle(connectionId, targetDatabase);
+  const guardOf = (sql: string) =>
+    evaluateContextGuard(
+      { id: `fix-step-${artifactId}`, name: 'run_sql', args: { connectionId, database: targetDatabase, sql } },
+      contextBundle,
+      true,
+    ).blocked;
   if (opts.dryRun) {
+    // 预览也要如实反映会被拦截的步骤，避免 dryRun 全绿、真正执行才 403。
     return {
       artifactId,
       executed: 0,
       failed: 0,
-      results: plan.map((step) => ({ sql: step.sql, risk: step.risk, ok: true, rows: 0, durationMs: 0 })),
+      results: plan.map((step) => {
+        const blocked = guardOf(step.sql);
+        return blocked
+          ? { sql: step.sql, risk: step.risk, ok: false, error: blocked.error?.message ?? '引用了已被业务上下文禁用的对象', durationMs: 0 }
+          : { sql: step.sql, risk: step.risk, ok: true, rows: 0, durationMs: 0 };
+      }),
       dryRun: true,
     };
+  }
+  const blockedIndex = plan.findIndex((step) => Boolean(guardOf(step.sql)));
+  if (blockedIndex >= 0) {
+    const blocked = guardOf(plan[blockedIndex].sql)!;
+    throw Object.assign(new Error(`修复计划第 ${blockedIndex + 1} 步被业务上下文拦截：${blocked.error?.message ?? '对象已禁用'}`), {
+      code: blocked.error?.code ?? 'COLUMN_DISABLED',
+      status: 403,
+    });
   }
   if (needsBackup && !opts.backup) {
     throw Object.assign(new Error('该计划包含 DDL / 破坏性步骤，必须先备份目标库'), { code: 'BACKUP_REQUIRED', status: 400 });
@@ -62,14 +88,15 @@ export async function executeFixPlan(
 
   let backupPath: string | undefined;
   if (opts.backup) {
-    const backup = await dumpDatabase(store, manager, config, connectionId, result?.connection?.database, `fix:${artifact.title}`);
+    const backup = await dumpDatabase(store, manager, config, connectionId, result?.connection?.database, `fix:${artifact.title}`, opts.signal, opts.executionId);
     backupPath = backup.path;
   }
 
   const results: FixExecuteResult['results'] = [];
   let executed = 0;
   let failed = 0;
-  const canTransact = supportsTransactions(conn.engine) && plan.every((step) => step.risk !== 'ddl' && step.risk !== 'destructive');
+  // 修复步骤的内部原子执行：复用 MySQL / PostgreSQL 事务驱动的协议兼容别名也可在一个事务里跑完或回滚。
+  const canTransact = supportsTransactionalWrites(conn.engine) && plan.every((step) => step.risk !== 'ddl' && step.risk !== 'destructive');
   const txSession = `fix:${artifactId}:${Date.now()}`;
   if (canTransact) {
     await manager.beginTransaction(txSession, connectionId, {
@@ -78,11 +105,18 @@ export async function executeFixPlan(
       autoLimit: false,
       timeoutMs: store.getSettings().queryTimeoutMs,
       actor: 'user',
+      atomicWrite: true,
+      signal: opts.signal,
+      executionId: opts.executionId,
     });
   }
   for (const step of plan) {
     const started = Date.now();
     try {
+      const blocked = guardOf(step.sql);
+      if (blocked) {
+        throw Object.assign(new Error(blocked.error?.message ?? '引用了已被业务上下文禁用的对象'), { code: blocked.error?.code ?? 'COLUMN_DISABLED' });
+      }
       const batch = await manager.query(connectionId, step.sql, {
         database: result?.connection?.database,
         allowMulti: false,
@@ -90,6 +124,8 @@ export async function executeFixPlan(
         timeoutMs: store.getSettings().queryTimeoutMs,
         actor: 'user',
         ...(canTransact ? { sessionId: txSession } : {}),
+        signal: opts.signal,
+        executionId: opts.executionId,
       });
       const rows = batch.sets.reduce((sum, set) => sum + (set.rowCount ?? 0), 0);
       results.push({ sql: step.sql, risk: step.risk, ok: true, rows, durationMs: Date.now() - started });
@@ -136,9 +172,18 @@ export async function executeFixPlan(
   }
   let verification: FixExecuteResult['verification'];
   if (executor && executed > 0 && !failed) {
+    const verifyBundle = store.agentContextBundle(connectionId, targetDatabase);
     const audit = await executor.execute(
       { id: `fix-verify-${artifactId}`, name: 'audit_database', args: { connectionId, database: result?.connection?.database } },
-      { sessionId: `fix:${artifactId}`, connectionId, database: result?.connection?.database },
+      {
+        sessionId: `fix:${artifactId}`,
+        connectionId,
+        database: result?.connection?.database,
+        disabledTables: verifyBundle.disabledTables,
+        disabledColumns: verifyBundle.disabledColumns,
+        signal: opts.signal,
+        executionId: opts.executionId,
+      },
     );
     const findings = Array.isArray((audit.data as { findings?: unknown[] } | undefined)?.findings)
       ? (audit.data as { findings: unknown[] }).findings.length

@@ -18,6 +18,7 @@ import type {
   ReportExecutive,
   ReportLayout,
   ReportMetric,
+  ReportQueryIssue,
   ReportSection,
   ReportSourceRef,
   ReportSpec,
@@ -26,6 +27,7 @@ import type {
 } from '@aidb/core';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
+import { throwIfAborted } from '../drivers/timeout';
 import { connectionSchema } from './common';
 import { flattenTables, type TableFact } from './databaseBrief';
 import { businessTimeOf, columnsOf, dimensionLabel, dimensionOf, factScore, moneyOf, softDeleteFilter, tableLabel, tableRef } from './dashboardGenerate';
@@ -93,6 +95,50 @@ export interface ReportInput {
    * 环比/同比只能回答「和过去比」，回答不了「和计划比」。
    */
   target?: string;
+}
+
+/** 确定性统计中的一次查询失败：是「没数据」还是「没查成」，读者必须能分清。 */
+export type { ReportQueryIssue };
+
+/** 确定性统计阶段的运行上下文：取消信号、查询预算与失败登记。 */
+interface ReportRunContext {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  issues: ReportQueryIssue[];
+}
+
+const MAX_QUERY_ISSUES = 20;
+
+function errorMessage(err: unknown): string {
+  if (err && typeof err === 'object' && 'message' in err) return String((err as { message?: unknown }).message ?? '');
+  return String(err);
+}
+
+function errorCode(err: unknown): string | undefined {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    return code === undefined || code === null ? undefined : String(code);
+  }
+  return undefined;
+}
+
+function issueKey(issue: ReportQueryIssue): string {
+  return `${issue.stage}\u0000${issue.target ?? ''}\u0000${issue.code ?? ''}\u0000${issue.message}`;
+}
+
+/** 记录一次查询失败。同一失败位置只留一条，最多保留 MAX_QUERY_ISSUES 条，避免大库刷屏。 */
+function recordQueryIssue(ctx: ReportRunContext | undefined, stage: string, target: string | undefined, err: unknown): void {
+  if (!ctx) return;
+  const issue: ReportQueryIssue = {
+    stage,
+    ...(target ? { target } : {}),
+    ...(errorCode(err) ? { code: errorCode(err) } : {}),
+    message: errorMessage(err) || '未知错误',
+  };
+  const key = issueKey(issue);
+  if (ctx.issues.some((existing) => issueKey(existing) === key)) return;
+  if (ctx.issues.length >= MAX_QUERY_ISSUES) return;
+  ctx.issues.push(issue);
 }
 
 /**
@@ -189,6 +235,7 @@ async function attributionOf(
   period: ResolvedPeriod,
   topN = 6,
   trace?: EvidenceTrace,
+  ctx?: ReportRunContext,
 ): Promise<Attribution | undefined> {
   const previous = period.previous;
   if (!previous || !fact.dimension) return undefined;
@@ -202,8 +249,8 @@ async function attributionOf(
   const sqlOf = (start: string, end: string) =>
     `SELECT ${dim} AS dim_value, ${fact.measure} AS metric FROM ${fact.table} ${windowOf(start, end)} GROUP BY dim_value ORDER BY metric DESC LIMIT ${DIMENSION_LIMIT}`;
   const [current, baseline] = await Promise.all([
-    rowsQuery(manager, conn, database, sqlOf(period.current.from, period.current.to), 50, trace),
-    rowsQuery(manager, conn, database, sqlOf(previous.from, previous.to), 50, trace),
+    rowsQuery(manager, conn, database, sqlOf(period.current.from, period.current.to), 50, trace, ctx),
+    rowsQuery(manager, conn, database, sqlOf(previous.from, previous.to), 50, trace, ctx),
   ]);
   if (!current.rows.length && !baseline.rows.length) return undefined;
   const merged = new Map<string, { current: number; baseline: number }>();
@@ -279,7 +326,13 @@ function detectAnomalies(points: Array<{ label: string; value: number }>, thresh
     .slice(0, 3);
 }
 
-async function countRows(manager: ConnectionManager, conn: ConnectionConfig, table: TableInfo, database?: string): Promise<number | null> {
+async function countRows(
+  manager: ConnectionManager,
+  conn: ConnectionConfig,
+  table: TableInfo,
+  database?: string,
+  ctx?: ReportRunContext,
+): Promise<number | null> {
   try {
     const batch = await manager.query(conn.id, buildCount(conn.engine, table.name, connectionSchema(conn, table)), {
       database,
@@ -287,10 +340,14 @@ async function countRows(manager: ConnectionManager, conn: ConnectionConfig, tab
       allowMulti: false,
       autoLimit: false,
       actor: 'user',
+      ...(ctx?.signal ? { signal: ctx.signal } : {}),
+      ...(ctx?.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
     });
     const value = batch.sets[0]?.rows[0]?.[0];
     return value === undefined || value === null ? null : Number(value);
-  } catch {
+  } catch (err) {
+    throwIfAborted(ctx?.signal);
+    recordQueryIssue(ctx, 'countRows', table.name, err);
     return null;
   }
 }
@@ -356,15 +413,26 @@ async function scalarQuery(
   database: string | undefined,
   sql: string,
   trace?: EvidenceTrace,
+  ctx?: ReportRunContext,
 ): Promise<{ value: number | null; ref?: string }> {
   try {
-    const batch = await manager.query(conn.id, sql, { database, maxRows: 5, allowMulti: false, autoLimit: false, actor: 'user' });
+    const batch = await manager.query(conn.id, sql, {
+      database,
+      maxRows: 5,
+      allowMulti: false,
+      autoLimit: false,
+      actor: 'user',
+      ...(ctx?.signal ? { signal: ctx.signal } : {}),
+      ...(ctx?.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
+    });
     const value = batch.sets[0]?.rows[0]?.[0];
     const numeric = Number(value);
     const clean = value === null || value === undefined || !Number.isFinite(numeric) ? null : numeric;
     if (!trace) return { value: clean };
     return { value: clean, ref: trace.record({ tool: 'run_sql', sql, rowCount: batch.sets[0]?.rowCount, durationMs: batch.durationMs }) };
-  } catch {
+  } catch (err) {
+    throwIfAborted(ctx?.signal);
+    recordQueryIssue(ctx, 'scalarQuery', sql.replace(/\s+/g, ' ').slice(0, 120), err);
     return { value: null };
   }
 }
@@ -377,10 +445,19 @@ async function rowsQuery(
   sql: string,
   maxRows = 24,
   trace?: EvidenceTrace,
+  ctx?: ReportRunContext,
 ): Promise<{ rows: Array<Array<unknown>>; ref?: string }> {
   try {
     // 报告里的分组聚合可能命中超大表；把行数上限下推成 LIMIT，别把整组结果拉回来。
-    const batch = await manager.query(conn.id, sql, { database, maxRows, allowMulti: false, autoLimit: true, actor: 'user' });
+    const batch = await manager.query(conn.id, sql, {
+      database,
+      maxRows,
+      allowMulti: false,
+      autoLimit: true,
+      actor: 'user',
+      ...(ctx?.signal ? { signal: ctx.signal } : {}),
+      ...(ctx?.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
+    });
     const rows = batch.sets[0]?.rows ?? [];
     if (!trace) return { rows };
     return {
@@ -393,7 +470,9 @@ async function rowsQuery(
         durationMs: batch.durationMs,
       }),
     };
-  } catch {
+  } catch (err) {
+    throwIfAborted(ctx?.signal);
+    recordQueryIssue(ctx, 'rowsQuery', sql.replace(/\s+/g, ' ').slice(0, 120), err);
     return { rows: [] };
   }
 }
@@ -435,6 +514,7 @@ async function businessFactsOf(
   limit = 4,
   trace?: EvidenceTrace,
   target?: { label?: string; value: number },
+  ctx?: ReportRunContext,
 ): Promise<{ facts: BusinessFact[]; series: BusinessSeries[]; calibers: string[]; risks: string[]; attributions: Attribution[] }> {
   const engine = conn.engine;
   const out: BusinessFact[] = [];
@@ -474,6 +554,7 @@ async function businessFactsOf(
   const chainView = period.baselineKind === 'year' ? chainWindow(period.current) : undefined;
 
   for (const fact of usable) {
+    throwIfAborted(ctx?.signal);
     if (out.length >= limit && series.length >= 2) break;
     const time = factTimeOf(fact);
     if (!time) continue;
@@ -489,7 +570,7 @@ async function businessFactsOf(
       return clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     };
     const aggregate = (fn: string, start: string, end: string) =>
-      scalarQuery(manager, conn, database, `SELECT ${fn} FROM ${table} ${whereFor(start, end)}`, trace);
+      scalarQuery(manager, conn, database, `SELECT ${fn} FROM ${table} ${whereFor(start, end)}`, trace, ctx);
 
     /**
      * 环比之外的补充基线：同比、前一区间，以及两期天数不等时的日均口径。
@@ -521,6 +602,7 @@ async function businessFactsOf(
       }
       const seen = new Set<string>([primaryWindow]);
       for (const window of [sliceWindow, yoyWindow, chainView]) {
+        throwIfAborted(ctx?.signal);
         if (!window || altBudget <= 0) continue;
         altBudget -= 1;
         const key = `${window.from}~${window.to}`;
@@ -529,7 +611,7 @@ async function businessFactsOf(
         // 窗口型基线最多两条：同长切片与同比（或环比视角），再多就是在重复问同一个问题。
         if (windowBaselines >= 2) break;
         windowBaselines += 1;
-        const hit = await scalarQuery(manager, conn, database, `SELECT ${measure} FROM ${table} ${whereFor(window.from, window.to)}`, trace);
+        const hit = await scalarQuery(manager, conn, database, `SELECT ${measure} FROM ${table} ${whereFor(window.from, window.to)}`, trace, ctx);
         // 查不到或为 0 一律跳过：那里多半根本没有那一年的数据，不是真的腰斩。
         if (hit.value === null || hit.value === 0) continue;
         const value = scale(hit.value);
@@ -610,6 +692,7 @@ async function businessFactsOf(
         `SELECT ${bucket} AS period, COUNT(*) AS cnt FROM ${table} ${softDelete} GROUP BY period ORDER BY period DESC LIMIT 12`,
         12,
         trace,
+        ctx,
       );
       const points = trend.rows
         .reverse()
@@ -633,6 +716,7 @@ async function businessFactsOf(
           `SELECT ${quoteIdent(dim, engine)} AS dim_value, COUNT(*) AS cnt FROM ${table} ${whereFor(from, to)} GROUP BY dim_value ORDER BY cnt DESC LIMIT 9`,
           9,
           trace,
+          ctx,
         );
         const composition = grouped.rows;
         const points = composition
@@ -661,7 +745,11 @@ async function businessFactsOf(
         attributionDone = true;
         countFact.dimension = dim;
         countFact.dimensionLabel = dimensionLabel(fact, dim);
-        const attribution = await attributionOf(manager, conn, database, countFact, period, 6, trace).catch(() => undefined);
+        const attribution = await attributionOf(manager, conn, database, countFact, period, 6, trace, ctx).catch((err) => {
+          throwIfAborted(ctx?.signal);
+          recordQueryIssue(ctx, 'attribution', countFact.label, err);
+          return undefined;
+        });
         if (attribution) attributions.push(attribution);
       }
     }
@@ -674,6 +762,7 @@ async function businessFactsOf(
         `SELECT ${buildTimeBucketExpr(engine, time, 'day')} AS bucket, COUNT(*) AS cnt FROM ${table} ${whereFor(from, to)} GROUP BY bucket ORDER BY cnt DESC LIMIT 8`,
         8,
         trace,
+        ctx,
       );
       const distribution = daily.rows;
       const points = distribution
@@ -725,20 +814,25 @@ function signed(value: number): string {
 }
 
 /** 概览结论：一行说清本期最值得记住的数字，而不是罗列所有指标。 */
-function executiveHeadline(period: ResolvedPeriod, facts: BusinessFact[]): string {
+function executiveHeadline(period: ResolvedPeriod, facts: BusinessFact[], queryIssueCount = 0): string {
   const range = `${period.current.from} ~ ${period.current.to}`;
-  if (!facts.length) return `统计区间 ${range}：未识别出带业务时间的核心表，以下仅为数据规模盘点。`;
+  if (!facts.length) {
+    // 查询失败造成的「没有指标」不能写成「库里没有可识别的事实表」：会把读者引向错误方向。
+    if (queryIssueCount > 0) return `统计区间 ${range}：有 ${queryIssueCount} 项查询失败，未能识别出可用的业务指标，以下仅为不完整的数据规模盘点。`;
+    return `统计区间 ${range}：未识别出带业务时间的核心表，以下仅为数据规模盘点。`;
+  }
   const top = facts[0];
   if (!top || top.baseline === undefined) return `统计区间 ${range}：${top?.label ?? '核心指标'} 为 ${top?.value.toLocaleString('zh-CN') ?? '—'}${top?.unit ?? ''}。`;
   const delta = top.value - top.baseline;
   const percent = top.baseline ? (delta / Math.abs(top.baseline)) * 100 : null;
   const trend = percent === null ? signed(delta) : `${signed(delta)}（${percent > 0 ? '+' : ''}${percent.toFixed(1)}%）`;
-  return `统计区间 ${range}：${top.label} ${top.value.toLocaleString('zh-CN')}${top.unit ?? ''}，${top.baselineLabel ?? '对比上期'} ${trend}。`;
+  const fault = queryIssueCount > 0 ? `（另有 ${queryIssueCount} 项查询失败，部分指标缺失）` : '';
+  return `统计区间 ${range}：${top.label} ${top.value.toLocaleString('zh-CN')}${top.unit ?? ''}，${top.baselineLabel ?? '对比上期'} ${trend}。${fault}`;
 }
 
 /** 管理层摘要：先给三条能直接复述的结论，再给数据。 */
-function executiveSummary(period: ResolvedPeriod, facts: BusinessFact[], seriesCount: number, analyticsRisks: string[] = []): ReportExecutive {
-  const headline = executiveHeadline(period, facts);
+function executiveSummary(period: ResolvedPeriod, facts: BusinessFact[], seriesCount: number, analyticsRisks: string[] = [], queryIssueCount = 0): ReportExecutive {
+  const headline = executiveHeadline(period, facts, queryIssueCount);
   // 头条放第一条指标，要点从第二条开始——否则同一句话会在摘要里出现两遍。
   const ranked = facts.filter((fact) => fact.baseline !== undefined);
   const withBaseline = ranked.length > 1 ? ranked.slice(1) : ranked;
@@ -750,11 +844,18 @@ function executiveSummary(period: ResolvedPeriod, facts: BusinessFact[], seriesC
   });
   if (!takeaways.length && facts[0]) takeaways.push(`${facts[0].label}：${facts[0].value.toLocaleString('zh-CN')}${facts[0].unit ?? ''}（本期无同口径基线）。`);
   const risks: string[] = [];
-  if (!facts.length) risks.push('没有可用的业务指标：以下章节只是数据规模盘点，不能当作经营结论。');
+  const faultRisk = queryIssueCount > 0 ? `有 ${queryIssueCount} 项查询失败，部分指标或章节缺失：本报告为不完整统计，不能当作完整经营结论。` : undefined;
+  if (!facts.length) {
+    risks.push(
+      faultRisk
+        ? `查询失败导致没有可用的业务指标：以下章节只是不完整的数据规模盘点，不能当作经营结论。`
+        : '没有可用的业务指标：以下章节只是数据规模盘点，不能当作经营结论。',
+    );
+  }
   if (period.partial) risks.push('统计区间尚未结束，环比数字会随最后一天的数据继续变化。');
   else if (seriesCount === 0) risks.push('未生成趋势图，无法判断本期是常态还是异常。');
   // 异常点与口径风险排在最前：它们决定前面那些数字能不能直接读。
-  const merged = [...analyticsRisks, ...risks].slice(0, 6);
+  const merged = [...(faultRisk ? [faultRisk] : []), ...analyticsRisks, ...risks].slice(0, 6);
   return { headline, takeaways, ...(merged.length ? { risks: [...new Set(merged)] } : {}) };
 }
 
@@ -801,6 +902,7 @@ Write the reading: what the data shows, what changed against the baseline, and w
     }
     return text.trim() ? { text: text.trim() } : { error: 'empty response' };
   } catch (err: any) {
+    throwIfAborted(signal);
     return { error: err?.message ?? 'model failed' };
   }
 }
@@ -822,7 +924,16 @@ export async function generateReport(
   let glossary: Memory[] = [];
   let sqlExamples: Memory[] = [];
   const tracing = newTrace();
+  // 查询失败要写进报告，而不是静默变成「没有数据」；取消信号/查询预算贯通每次查询。
+  const settings = store.getSettings();
+  const issues: ReportQueryIssue[] = [];
+  const ctx: ReportRunContext = {
+    signal,
+    ...(settings.queryTimeoutMs > 0 ? { timeoutMs: settings.queryTimeoutMs } : {}),
+    issues,
+  };
   for (const [index, source] of input.sources.entries()) {
+    throwIfAborted(signal);
     const conn = store.getConnection(source.connectionId);
     if (!conn) throw Object.assign(new Error(`连接不存在：${source.connectionId}`), { code: 'SOURCE_UNAVAILABLE', status: 404 });
     if (!engineMeta(conn.engine).languages.includes('sql')) {
@@ -831,7 +942,10 @@ export async function generateReport(
         status: 400,
       });
     }
-    const schemas = await manager.schema(conn.id, source.database, true);
+    const schemas = await manager.schema(conn.id, source.database, true, undefined, {
+      ...(signal ? { signal } : {}),
+      ...(ctx.timeoutMs ? { timeoutMs: ctx.timeoutMs } : {}),
+    });
     databases.push(...schemas);
     if (index === 0) {
       const database = source.database ?? conn.database;
@@ -847,7 +961,8 @@ export async function generateReport(
     const tables: SourceData['tables'] = [];
     let totalRows = 0;
     for (const table of candidates.slice(0, 12)) {
-      const rows = await countRows(manager, conn, table, source.database);
+      throwIfAborted(signal);
+      const rows = await countRows(manager, conn, table, source.database, ctx);
       if (rows !== null) totalRows += rows;
       tables.push({ name: table.name, columns: table.columns?.length ?? 0, rows });
     }
@@ -855,13 +970,14 @@ export async function generateReport(
     const factPool = flattenTables(schemas).filter(
       (fact) => !selectedTables.size || selectedTables.has(fact.table.name.toLowerCase()),
     );
-    const business = await businessFactsOf(manager, conn, source.database ?? conn.database, factPool, period, 4, tracing.trace, target).catch(() => ({
-      facts: [] as BusinessFact[],
-      series: [] as BusinessSeries[],
-      calibers: [] as string[],
-      risks: [] as string[],
-      attributions: [] as Attribution[],
-    }));
+    let business: Awaited<ReturnType<typeof businessFactsOf>>;
+    try {
+      business = await businessFactsOf(manager, conn, source.database ?? conn.database, factPool, period, 4, tracing.trace, target, ctx);
+    } catch (err) {
+      throwIfAborted(signal);
+      recordQueryIssue(ctx, 'businessFacts', source.label?.trim() || conn.name, err);
+      business = { facts: [], series: [], calibers: [], risks: [], attributions: [] };
+    }
     sources.push({
       ref: {
         key: `s${index + 1}`,
@@ -899,7 +1015,7 @@ export async function generateReport(
   const sourceRefs = sources.map((source) => source.ref);
   const allFacts = sources.flatMap((source) => source.facts);
   const allSeries = sources.flatMap((source) => source.series);
-  const executive = executiveSummary(period, allFacts, allSeries.length, sources.flatMap((source) => source.risks));
+  const executive = executiveSummary(period, allFacts, allSeries.length, sources.flatMap((source) => source.risks), issues.length);
 
   const scaleMetrics: ReportMetric[] = [
     { label: '数据源', value: sources.length },
@@ -918,7 +1034,13 @@ export async function generateReport(
           : `本报告覆盖 ${sources[0]?.ref.label ?? '当前数据源'} 的 ${totalTables} 张表，统计区间 ${period.current.from} ~ ${period.current.to}。`,
     },
   );
-  if (!allFacts.length) {
+  if (issues.length) {
+    overview.push({
+      kind: 'callout',
+      tone: 'warning',
+      text: `有 ${issues.length} 项查询失败，以下指标缺失：${issues.slice(0, 3).map((issue) => `${issue.stage}${issue.target ? ` ${issue.target}` : ''}（${issue.message}）`).join('；')}${issues.length > 3 ? ' 等' : ''}。本报告统计不完整，不能当作完整经营结论。`,
+    });
+  } else if (!allFacts.length) {
     overview.push({
       kind: 'callout',
       tone: 'warning',
@@ -1082,7 +1204,15 @@ export async function generateReport(
     },
   };
   const coverage = checkReportCoverage(spec, reportBrief);
-  const qualityNotes = [...new Set([...coverage.notes, ...coverage.errors])];
+  const issueNotes = issues.map(
+    (issue) => `查询失败（${issue.stage}${issue.target ? ` · ${issue.target}` : ''}）：${issue.message}${issue.code ? ` [${issue.code}]` : ''}`,
+  );
+  const qualityNotes = [...new Set([...coverage.notes, ...coverage.errors, ...issueNotes])];
   if (qualityNotes.length) spec.meta.qualityNotes = qualityNotes;
+  if (issues.length) {
+    spec.meta.queryErrors = issues;
+    const degraded = `报告统计不完整：${issues.length} 项查询失败，部分指标缺失。`;
+    spec.meta.degraded = spec.meta.degraded ? `${spec.meta.degraded}；${degraded}` : degraded;
+  }
   return spec;
 }

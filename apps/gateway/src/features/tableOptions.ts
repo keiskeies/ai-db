@@ -14,12 +14,18 @@ export interface TableOptionsResult {
 }
 
 /** 表设计器「选项」标签页的数据源：读取各引擎的表级选项，只读展示。 */
+export interface TableOptionsExecutionOptions {
+  signal?: AbortSignal;
+  executionId?: string;
+}
+
 export async function describeTableOptions(
   store: Store,
   manager: ConnectionManager,
   connectionId: string,
   table: string,
   database?: string,
+  opts: TableOptionsExecutionOptions = {},
 ): Promise<TableOptionsResult> {
   const conn = store.getConnection(connectionId);
   if (!conn) throw new Error('连接不存在');
@@ -31,6 +37,8 @@ export async function describeTableOptions(
       allowMulti: false,
       autoLimit: false,
       actor: 'user',
+      signal: opts.signal,
+      executionId: opts.executionId,
     });
     return batch.sets[0];
   };
@@ -46,7 +54,7 @@ export async function describeTableOptions(
 
   if (conn.engine === 'mysql' || conn.engine === 'mariadb') {
     if (!db) throw new Error('缺少数据库上下文');
-    const [row] = await rowsOf(`SHOW TABLE STATUS LIKE ${quoteLiteral(table)}`);
+    const [row] = await rowsOf(`SHOW TABLE STATUS LIKE ${quoteLiteral(table, conn.engine)}`);
     if (!row) return { supported: false, options: [], note: '未找到该表' };
     const collation = pick(row, 'Collation');
     const options: TableOptionItem[] = [
@@ -73,7 +81,7 @@ export async function describeTableOptions(
       `SELECT c.relname, pg_get_userbyid(c.relowner) AS owner, c.reltuples::bigint AS row_estimate, am.amname AS access_method, ts.spcname AS tablespace, obj_description(c.oid) AS comment
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
        LEFT JOIN pg_am am ON am.oid = c.relam LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
-       WHERE n.nspname = current_schema() AND c.relname = ${quoteLiteral(table)}`,
+       WHERE n.nspname = current_schema() AND c.relname = ${quoteLiteral(table, conn.engine)}`,
     );
     if (!row) return { supported: false, options: [], note: '未找到该表' };
     const options: TableOptionItem[] = [
@@ -87,7 +95,7 @@ export async function describeTableOptions(
   }
 
   if (conn.engine === 'sqlite') {
-    const [meta] = await rowsOf(`SELECT type, sql FROM sqlite_master WHERE name = ${quoteLiteral(table)} LIMIT 1`);
+    const [meta] = await rowsOf(`SELECT type, sql FROM sqlite_master WHERE name = ${quoteLiteral(table, conn.engine)} LIMIT 1`);
     if (!meta) return { supported: false, options: [], note: '未找到该表' };
     const pragma = await rowsOf('PRAGMA page_size');
     const encoding = await rowsOf('PRAGMA encoding');

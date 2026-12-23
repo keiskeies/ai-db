@@ -73,8 +73,13 @@ const workflowRun = (jobName: string, stepName: string): string => {
 const needsOf = (job: WorkflowJob): string[] => typeof job.needs === 'string' ? [job.needs] : job.needs ?? [];
 
 const sha256 = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
-const shellProbe = spawnSync('bash', ['-c', 'command -v sha256sum >/dev/null'], { encoding: 'utf8' });
-const gateShellUsable = shellProbe.status === 0;
+// 门禁脚本两段都要跑：第一段是 node heredoc，第二段是 sha256sum。Windows 上 PATH 里
+// 的 bash 可能是没有 Node 的 WSL；Git Bash 同时带两者。逐个探测，找到能跑完整门禁的 shell。
+const gateShellCandidates = process.platform === 'win32'
+  ? ['bash', join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'bash.exe'), join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'usr', 'bin', 'bash.exe')]
+  : ['bash'];
+const gateShell = gateShellCandidates.find((candidate) => spawnSync(candidate, ['-c', 'command -v sha256sum >/dev/null && command -v node >/dev/null'], { encoding: 'utf8' }).status === 0);
+const gateShellUsable = gateShell !== undefined;
 const unsignedPolicy = 'no signing certificate is configured in the release environment';
 
 const writeManifest = (dir: string, name: string, body: Record<string, unknown>) => {
@@ -158,7 +163,7 @@ const buildStaging = (electronBuilderLog: (platform: string) => string | null, r
 };
 
 // 用 bash -s 从 stdin 取脚本：工作流那一段（含 node heredoc）原样跑，不做路径转换。
-const runStagingGate = (staged: StagedRelease) => spawnSync('bash', ['-s'], {
+const runStagingGate = (staged: StagedRelease) => spawnSync(gateShell ?? 'bash', ['-s'], {
   cwd: staged.root,
   encoding: 'utf8',
   input: workflowRun('release', 'Verify SBOM, signing manifests and checksums'),

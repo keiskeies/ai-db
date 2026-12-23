@@ -92,12 +92,16 @@ export function ReportsTool() {
     void load().catch((err: any) => notify('error', tr("加载报告列表失败"), err?.message));
   }, []);
 
-  const waitFor = async (runId: string): Promise<void> => {
+  // SSE 只负责进度；最终状态必须以 run 为准。查询不完整时运行会 failed 但保留部分结果，
+  // 不能因为流正常结束就提示「报告已生成」——那会让读者把不完整统计当完整结论。
+  const waitFor = async (runId: string): Promise<{ status: string; error?: string; artifactId?: string }> => {
     setProgress(tr("排队中…"));
     await streamCommandRun(runId, (event) => {
       const text = eventText(event);
       if (text) setProgress(text);
     });
+    const { run } = await api.commandRun(runId);
+    return { status: run.status, error: run.error?.message, artifactId: run.artifactId };
   };
 
   const choose = async (id: string) => {
@@ -124,9 +128,11 @@ export function ReportsTool() {
       };
       // 标题交给网关生成（主题 + 日期）；这里传固定标题会让同名报告无法区分。
       const { run } = await api.startCommand('report', input);
-      await waitFor(run.id);
-      await load(run.artifactId);
-      notify('success', tr("报告已生成"), run.artifactId ? tr("可在右侧查看并导出") : undefined);
+      const finished = await waitFor(run.id);
+      await load(finished.artifactId ?? run.artifactId);
+      if (finished.status === 'succeeded') notify('success', tr("报告已生成"), run.artifactId ? tr("可在右侧查看并导出") : undefined);
+      else if (finished.status === 'canceled') notify('warning', tr("报告生成已取消"));
+      else notify('warning', tr("报告生成失败"), finished.error);
     } catch (err: any) {
       notify('error', tr("报告生成失败"), err?.message);
     } finally {
@@ -140,9 +146,11 @@ export function ReportsTool() {
     setBusy(selectedId);
     try {
       const { run } = await api.rerunArtifact(selectedId);
-      await waitFor(run.id);
+      const finished = await waitFor(run.id);
       await load(selectedId);
-      notify('success', tr("报告已刷新"));
+      if (finished.status === 'succeeded') notify('success', tr("报告已刷新"));
+      else if (finished.status === 'canceled') notify('warning', tr("刷新已取消"));
+      else notify('warning', tr("刷新失败"), finished.error);
     } catch (err: any) {
       notify('error', tr("刷新失败"), err?.message);
     } finally {

@@ -18,6 +18,7 @@ import {
   str,
   obj,
   num,
+  requestExecution,
   type ApiDeps,
 } from './shared';
 
@@ -237,21 +238,28 @@ export function createCommandsRouter(deps: ApiDeps): Router {
     '/artifacts/:id/fix/execute',
     ah(async (req, res) => {
       const body = obj(req.body, 'body');
-      res.json(
-        await executeFixPlan(
-          store,
-          manager,
-          config,
-          req.params.id,
-          {
-            confirm: String(body.confirm ?? ''),
-            backup: body.backup === true,
-            dryRun: body.dryRun === true,
-            steps: Array.isArray(body.steps) ? body.steps.map(Number).filter((value) => Number.isInteger(value) && value >= 0) : undefined,
-          },
-          executor,
-        ),
-      );
+      const execution = requestExecution(manager, res);
+      try {
+        res.json(
+          await executeFixPlan(
+            store,
+            manager,
+            config,
+            req.params.id,
+            {
+              confirm: String(body.confirm ?? ''),
+              backup: body.backup === true,
+              dryRun: body.dryRun === true,
+              steps: Array.isArray(body.steps) ? body.steps.map(Number).filter((value) => Number.isInteger(value) && value >= 0) : undefined,
+              signal: execution.signal,
+              executionId: execution.executionId,
+            },
+            executor,
+          ),
+        );
+      } finally {
+        execution.release();
+      }
     }),
   );
 

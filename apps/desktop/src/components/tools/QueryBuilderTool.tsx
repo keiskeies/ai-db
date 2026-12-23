@@ -12,6 +12,11 @@ function quote(name: string, engine: string): string {
   return '"' + name.replace(/"/g, '""') + '"';
 }
 
+/** 列选项的稳定键：用 JSON 编码，表名/列名含点号（或任何分隔符）都不会被拆错（F-CMP-7）。 */
+function columnKey(table: string, column: string): string {
+  return JSON.stringify([table, column]);
+}
+
 export function QueryBuilderTool() {
   const activeConnectionId = useApp((s) => s.activeConnectionId);
   const connections = useApp((s) => s.connections);
@@ -26,6 +31,8 @@ export function QueryBuilderTool() {
   const [joinType, setJoinType] = useState<'INNER' | 'LEFT'>('LEFT');
   const [joinLeft, setJoinLeft] = useState('');
   const [joinRight, setJoinRight] = useState('');
+  // 复合外键在首列之外还需要匹配的列对；全部用 columnKey 表达，绝不按 `.` 拆字符串。
+  const [joinExtras, setJoinExtras] = useState<Array<{ left: string; right: string }>>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [where, setWhere] = useState('');
   const [orderBy, setOrderBy] = useState('');
@@ -41,19 +48,48 @@ export function QueryBuilderTool() {
     if (!t1 || !tables.some((table) => table.name === t1)) {
       const first = tables[0];
       setT1(first.name);
-      setSelected(new Set(first.columns?.slice(0, 5).map((column) => `${first.name}.${column.name}`) ?? []));
+      setSelected(new Set(first.columns?.slice(0, 5).map((column) => columnKey(first.name, column.name)) ?? []));
     }
   }, [tables, t1]);
 
   useEffect(() => {
-    if (!table1 || !table2) return;
-    const fk = (table1.foreignKeys ?? []).find((item) => item.refTable.toLowerCase() === table2.name.toLowerCase());
+    if (!table1 || !table2) {
+      setJoinLeft('');
+      setJoinRight('');
+      setJoinExtras([]);
+      return;
+    }
+    const fk = (table1.foreignKeys ?? []).find(
+      (item) => item.refTable.toLowerCase() === table2.name.toLowerCase() && item.columns.length > 0 && item.refColumns.length > 0,
+    );
     if (fk) {
-      setJoinLeft(`${table1.name}.${fk.columns[0]}`);
-      setJoinRight(`${table2.name}.${fk.refColumns[0]}`);
+      setJoinLeft(columnKey(table1.name, fk.columns[0]));
+      setJoinRight(columnKey(table2.name, fk.refColumns[0]));
+      // 复合外键：按全部列自动生成 AND 连接条件，而不是只用第一列（F-CMP-7）。
+      const count = Math.min(fk.columns.length, fk.refColumns.length);
+      setJoinExtras(
+        Array.from({ length: Math.max(0, count - 1) }, (_, index) => ({
+          left: columnKey(table1.name, fk.columns[index + 1]),
+          right: columnKey(table2.name, fk.refColumns[index + 1]),
+        })),
+      );
     } else {
-      setJoinLeft(`${table1.name}.id`);
-      setJoinRight(`${table2.name}.id`);
+      // 无外键时的兜底：优先两侧同名的 id 列，其次各自第一列；仍找不到就留空让用户选择。
+      const leftColumns = table1.columns ?? [];
+      const rightColumns = table2.columns ?? [];
+      const idLeft = leftColumns.find((column) => column.name.toLowerCase() === 'id');
+      const idRight = rightColumns.find((column) => column.name.toLowerCase() === 'id');
+      const firstLeft = idLeft ?? leftColumns[0];
+      const sameName = firstLeft ? rightColumns.find((column) => column.name.toLowerCase() === firstLeft.name.toLowerCase()) : undefined;
+      const firstRight = idLeft && idRight ? idRight : (sameName ?? rightColumns[0]);
+      if (firstLeft && firstRight) {
+        setJoinLeft(columnKey(table1.name, firstLeft.name));
+        setJoinRight(columnKey(table2.name, firstRight.name));
+      } else {
+        setJoinLeft('');
+        setJoinRight('');
+      }
+      setJoinExtras([]);
     }
   }, [table1?.name, table2?.name]);
 
@@ -61,7 +97,7 @@ export function QueryBuilderTool() {
     const options: Array<{ key: string; table: string; column: string; type: string }> = [];
     for (const table of [table1, table2].filter(Boolean) as TableInfo[]) {
       for (const column of table.columns ?? []) {
-        options.push({ key: `${table.name}.${column.name}`, table: table.name, column: column.name, type: column.type });
+        options.push({ key: columnKey(table.name, column.name), table: table.name, column: column.name, type: column.type });
       }
     }
     return options;
@@ -70,23 +106,30 @@ export function QueryBuilderTool() {
   const sql = useMemo(() => {
     if (!table1) return '';
     const chosen = columnOptions.filter((option) => selected.has(option.key));
+    const byKey = (key: string) => columnOptions.find((option) => option.key === key);
     const selectList = chosen.length
       ? chosen.map((option) => `${quote(option.table, engine)}.${quote(option.column, engine)} AS ${quote(`${option.table}_${option.column}`, engine)}`).join(', ')
       : '*';
     let query = `SELECT ${selectList}\nFROM ${quote(table1.name, engine)}`;
-    if (table2 && joinLeft && joinRight) {
-      const [lt, lc] = joinLeft.split('.');
-      const [rt, rc] = joinRight.split('.');
-      query += `\n${joinType} JOIN ${quote(table2.name, engine)} ON ${quote(lt, engine)}.${quote(lc, engine)} = ${quote(rt, engine)}.${quote(rc, engine)}`;
+    if (table2) {
+      const conditions = [{ left: joinLeft, right: joinRight }, ...joinExtras]
+        .map((pair) => {
+          const left = byKey(pair.left);
+          const right = byKey(pair.right);
+          if (!left || !right) return '';
+          return `${quote(left.table, engine)}.${quote(left.column, engine)} = ${quote(right.table, engine)}.${quote(right.column, engine)}`;
+        })
+        .filter(Boolean);
+      if (conditions.length) query += `\n${joinType} JOIN ${quote(table2.name, engine)} ON ${conditions.join(' AND ')}`;
     }
     if (where.trim()) query += `\nWHERE ${where.trim()}`;
     if (orderBy) {
-      const [table, column] = orderBy.split('.');
-      query += `\nORDER BY ${quote(table, engine)}.${quote(column, engine)} ${direction}`;
+      const order = byKey(orderBy);
+      if (order) query += `\nORDER BY ${quote(order.table, engine)}.${quote(order.column, engine)} ${direction}`;
     }
     query += `\nLIMIT ${Math.max(1, Math.min(10000, limit))};`;
     return query;
-  }, [table1, table2, joinType, joinLeft, joinRight, selected, where, orderBy, direction, limit, engine, columnOptions]);
+  }, [table1, table2, joinType, joinLeft, joinRight, joinExtras, selected, where, orderBy, direction, limit, engine, columnOptions]);
 
   if (!conn) return <div className="dash-empty">{tr("请选择一个连接。")}</div>;
 
@@ -132,13 +175,37 @@ export function QueryBuilderTool() {
                   <label>{tr("连接条件")}</label>
                   <div className="row gap-4">
                     <Select className="select" value={joinLeft} onChange={(e) => setJoinLeft(e.target.value)} style={{ flex: 1 }}>
-                      {columnOptions.filter((option) => option.table === t1).map((option) => <Option key={option.key} value={option.key}>{option.key}</Option>)}
+                      {columnOptions.filter((option) => option.table === t1).map((option) => <Option key={option.key} value={option.key}>{option.table}.{option.column}</Option>)}
                     </Select>
                     <span className="muted">=</span>
                     <Select className="select" value={joinRight} onChange={(e) => setJoinRight(e.target.value)} style={{ flex: 1 }}>
-                      {columnOptions.filter((option) => option.table === t2).map((option) => <Option key={option.key} value={option.key}>{option.key}</Option>)}
+                      {columnOptions.filter((option) => option.table === t2).map((option) => <Option key={option.key} value={option.key}>{option.table}.{option.column}</Option>)}
                     </Select>
                   </div>
+                  {joinExtras.length ? (
+                    <div className="row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4, marginTop: 4 }}>
+                      {joinExtras.map((pair, index) => {
+                        const left = columnOptions.find((option) => option.key === pair.left);
+                        const right = columnOptions.find((option) => option.key === pair.right);
+                        return (
+                          <div key={index} className="row gap-4">
+                            <span className="mono muted" style={{ flex: 1, fontSize: 11 }}>
+                              {left ? `${left.table}.${left.column}` : '?'} = {right ? `${right.table}.${right.column}` : '?'}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              style={{ padding: '2px 6px' }}
+                              onClick={() => setJoinExtras(joinExtras.filter((_, i) => i !== index))}
+                            >
+                              {tr("移除")}
+                            </button>
+                          </div>
+                        );
+                      })}
+                      <span className="muted" style={{ fontSize: 10 }}>{tr("复合外键：按全部列匹配，条件之间用 AND")}</span>
+                    </div>
+                  ) : null}
                 </div>
               </>
             ) : null}

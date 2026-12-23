@@ -635,5 +635,6 @@
   "默认跟随系统语言，切换后立即生效并保存在本机。": "Theo mặc định, nó tuân theo ngôn ngữ hệ thống, có hiệu lực ngay sau khi chuyển đổi và được lưu trên máy cục bộ.",
   "（当前设备）": "(thiết bị hiện tại)",
   "（当前：{0}）": "(hiện tại: {0})",
-  "；主题只保存在本机。": "; chủ đề chỉ được lưu trên thiết bị này."
+  "；主题只保存在本机。": "; chủ đề chỉ được lưu trên thiết bị này.",
+  "谓词未能拆出，数字是整表行数上限": "Không thể trích xuất vị ngữ, vì vậy số này là giới hạn trên của toàn bộ bảng"
 }

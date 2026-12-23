@@ -57,12 +57,21 @@ export class JobScheduler {
     this.logger('error', 'scheduler_run_failed', { correlationId: currentCorrelationId(), jobId: kind === 'job' ? id : undefined, artifactId: kind === 'artifact' ? id : undefined, scope: kind === 'dashboard' ? id : undefined, kind, code });
   }
 
-  private withTaskTimeout<T>(work: (signal: AbortSignal) => Promise<T>, label: string, settled: () => void): Promise<T> {
+  private withTaskTimeout<T>(work: (signal: AbortSignal) => Promise<T>, label: string, settled: () => void, parentSignal?: AbortSignal): Promise<T> {
     const controller = new AbortController();
     this.controllers.add(controller);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     let timeoutError: DbError | undefined;
+    // 外部取消（HTTP 断开 / Agent 停止）与超时共用同一条 abort → cancelExecution → 等底层结算的链路。
+    // 已 aborted 的 signal 不会再触发 abort 事件，所以先单独判断一次。
+    const abortForParent = () => controller.abort(new DbError('工具执行已取消', { code: 'ABORTED' }));
+    let onParentAbort: (() => void) | undefined;
+    if (parentSignal?.aborted) controller.abort(new DbError('工具执行已取消', { code: 'ABORTED' }));
+    else if (parentSignal) {
+      onParentAbort = abortForParent;
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
 
     // 超时只负责请求取消；promise 必须等底层 work（包括其 finally/后处理）真正结算。
     // 否则调用方会误以为工作已经停止，提前释放运行槽或让下一次定时任务重叠进来。
@@ -94,6 +103,7 @@ export class JobScheduler {
         }
       } finally {
         if (timer) clearTimeout(timer);
+        if (onParentAbort) parentSignal?.removeEventListener('abort', onParentAbort);
         this.controllers.delete(controller);
         settled();
       }
@@ -127,7 +137,10 @@ export class JobScheduler {
     for (const job of jobs) {
       if (this.running.has(job.id)) continue;
       const last = job.lastRunAt ? new Date(job.lastRunAt).getTime() : 0;
-      if (now - last < job.intervalSeconds * 1000) continue;
+      // 旧数据或手工改库可能留下 NaN / undefined / 极小间隔：非有限值退回 1 小时，最小 30 秒，
+      // 避免 NaN 比较永远为 false 导致每个 tick 都尝试触发。
+      const interval = Number.isFinite(job.intervalSeconds) ? Math.max(30, job.intervalSeconds) : 3600;
+      if (now - last < interval * 1000) continue;
       void this.runJob(job.id).catch(() => undefined);
     }
     await this.tickArtifacts(now);
@@ -139,7 +152,8 @@ export class JobScheduler {
     for (const schedule of this.store.listArtifactSchedules()) {
       if (!schedule.enabled || this.artifactRunning.has(schedule.artifactId)) continue;
       const last = schedule.lastRunAt ? new Date(schedule.lastRunAt).getTime() : 0;
-      if (now - last < Math.max(60, schedule.intervalSeconds) * 1000) continue;
+      const interval = Number.isFinite(schedule.intervalSeconds) ? Math.max(60, schedule.intervalSeconds) : 3600;
+      if (now - last < interval * 1000) continue;
       this.artifactRunning.add(schedule.artifactId);
       void this.track(this.withTaskTimeout(
         (signal) => this.artifactRunner!(schedule.artifactId, signal),
@@ -169,7 +183,8 @@ export class JobScheduler {
       const scope = `${schedule.connectionId}/${schedule.database ?? ''}`;
       if (this.dashboardRunning.has(scope)) continue;
       const last = schedule.lastRunAt ? new Date(schedule.lastRunAt).getTime() : 0;
-      if (now - last < Math.max(60, schedule.intervalSeconds) * 1000) continue;
+      const interval = Number.isFinite(schedule.intervalSeconds) ? Math.max(60, schedule.intervalSeconds) : 3600;
+      if (now - last < interval * 1000) continue;
       this.dashboardRunning.add(scope);
       void this.track(this.withTaskTimeout(
         (signal) => this.dashboardRunner!(schedule.connectionId, schedule.database, signal),
@@ -190,12 +205,13 @@ export class JobScheduler {
     }
   }
 
-  async runJob(id: string): Promise<{ ok: boolean; message: string }> {
+  /** opts.signal：HTTP 客户端断开 / Agent 停止时用的外部取消信号，与超时走同一条取消链路。 */
+  async runJob(id: string, opts: { signal?: AbortSignal } = {}): Promise<{ ok: boolean; message: string }> {
     if (this.stopped) throw new Error('调度器已停止');
-    return this.track(this.executeJob(id));
+    return this.track(this.executeJob(id, opts.signal));
   }
 
-  private async executeJob(id: string): Promise<{ ok: boolean; message: string }> {
+  private async executeJob(id: string, parentSignal?: AbortSignal): Promise<{ ok: boolean; message: string }> {
     if (this.running.has(id)) throw new Error('任务正在运行');
     const job = this.store.getJob(id);
     if (!job) throw new Error('任务不存在');
@@ -279,7 +295,7 @@ export class JobScheduler {
           signal.removeEventListener('abort', onAbort);
           this.manager.releaseExecution(executionId);
         }
-      }, '调度任务', () => this.running.delete(id));
+      }, '调度任务', () => this.running.delete(id), parentSignal);
       this.store.markJobRun(id, 'ok');
       return { ok: true, message };
     } catch (err: any) {
@@ -291,7 +307,9 @@ export class JobScheduler {
         database: job.database,
         tool: `job.${job.type}`,
         sql: job.sql,
-        risk: job.type === 'query' ? 'write' : 'read',
+        // 失败也可能已经发生部分写入（批量写入/多语句脚本中途报错），
+        // 风险口径与成功分支保持一致：query / pipeline 都是 write，不能按类型降级成 read。
+        risk: 'write',
         approval: 'scheduled',
         status: 'error',
         durationMs: Date.now() - started,

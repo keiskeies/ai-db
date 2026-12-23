@@ -1,6 +1,7 @@
 import { checkExpression, describeExpressionFunctions } from './expr';
 import { checkJsonPath } from './jsonpath';
-import type { Risk } from '../types';
+import { classifyStatement, splitStatements } from '../sql/classify';
+import type { Engine, Risk } from '../types';
 
 /**
  * 数据流（pipeline）的步骤目录与契约。
@@ -466,6 +467,10 @@ function withoutBindings(value: string): string {
 export interface ValidatePipelineOptions {
   /** 已声明的参数名；绑定了未声明的 params.x 时报错。 */
   strictParams?: boolean;
+  /** 当前连接引擎。db.query 的只读分类必须与运行期同一方言（未知时按保守方向拆分）。 */
+  engine?: Engine;
+  /** 按步骤的连接取引擎：流水线里不同步骤可指向不同连接。 */
+  engineFor?: (connectionId: string) => Engine | undefined;
 }
 
 /** 结构 + 字段级校验；返回问题清单而不是抛异常，好让界面逐条标注。 */
@@ -544,6 +549,25 @@ export function validatePipelineSpec(input: unknown, options: ValidatePipelineOp
               message: `${at}：主键列 ${key} 不在要写入的列里（可写：${Object.keys(mapping).join('、')}）`,
             });
           }
+        }
+      }
+    }
+    // db.query 是「取数」步骤（risk: read）。它不经过 db.write 的目标端约束，
+    // 以前只要连接不是 readonly 就能跑任何 SQL，连试运行也会把 DELETE/DROP 真正执行。
+    // 在定义期就按词法分类拦住非只读语句：校验和运行时共用同一套分类器。
+    if (kind.type === 'db.query' && typeof values.sql === 'string' && values.sql.trim()) {
+      // 绑定占位符不是合法 SQL 词法，先把 {{ ... }} 换成字符串字面量再分类。
+      // 方言必须透传：PG 的 $$...$$ 美元引用、MySQL 的反斜杠转义在方言未知时会被按标准 SQL
+      // 拆分，把一个只读查询误拆成两条并报「非只读」。运行期走 conn.engine 分类，这里要对齐。
+      const engine = options.engineFor?.(String(values.connectionId ?? '').trim() || '') ?? options.engine;
+      for (const statement of splitStatements(withoutBindings(values.sql), engine)) {
+        const info = classifyStatement(statement, engine);
+        if (info.kind !== 'read') {
+          issues.push({
+            step: step.id,
+            field: 'sql',
+            message: `${at}：数据库查询步骤只能执行只读 SQL（检测到 ${info.verb}）`,
+          });
         }
       }
     }

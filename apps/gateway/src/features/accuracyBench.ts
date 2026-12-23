@@ -15,7 +15,7 @@ import {
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
 import type { AgentHost } from '../agentHost';
-import { assertDashboardSql, disabledTablesTouched } from './dashboards';
+import { assertDashboardSql, disabledColumnTouched, disabledTablesTouched } from './dashboards';
 
 /**
  * 按库准确率评测的执行侧（docs/28 C4）。
@@ -53,9 +53,14 @@ export async function runBenchRead(input: {
 }): Promise<BenchReadResult> {
   const guard = assertDashboardSql(input.sql);
   if (guard) return { columns: [], rows: [], rowCount: 0, durationMs: 0, error: guard };
-  const blocked = disabledTablesTouched(input.sql, input.store.agentContextBundle(input.connectionId, input.database).disabledTables);
+  const bundle = input.store.agentContextBundle(input.connectionId, input.database);
+  const blocked = disabledTablesTouched(input.sql, bundle.disabledTables);
   if (blocked.length) {
     return { columns: [], rows: [], rowCount: 0, durationMs: 0, error: `这些表已在 Agent 上下文中禁用：${blocked.join('、')}` };
+  }
+  const columnHit = disabledColumnTouched(input.sql, bundle.disabledColumns);
+  if (columnHit) {
+    return { columns: [], rows: [], rowCount: 0, durationMs: 0, error: `列 ${columnHit.table}.${columnHit.column} 已在 Agent 上下文中禁用，不能读取或聚合。` };
   }
   const settings = input.store.getSettings();
   try {

@@ -202,6 +202,29 @@ for (step = 0; step < maxSteps; step++) {
 （包括 `recon_data` 的嵌套参数）；`search_objects` 与 `inspect_schema` 的列表结果会过滤掉
 禁用对象。该错误不参与自动修复，Agent 会改用可用表或请用户启用。
 
+**禁用列与禁用表走同一道执行层闸门**：`run_sql` 的限定列引用（`table.column`、`db.table.column`，
+以及 `FROM`/`JOIN` 里声明过的别名 `alias.column`，别名按表名还原后判定）命中禁用列即返回
+`COLUMN_DISABLED`；未限定的裸列（`SELECT salary FROM orders`）无法从 SQL 文本判断归属，不在
+文本检查范围内，仍靠 schema 裁剪与列参数工具拦截。`inspect_schema` / `sample_rows` / `profile_column` 与
+`search_objects` 的列级结果同样剔除禁用列；仪表板的保存/预览/刷新/生成与精度评测共用同一个
+`disabledColumnTouched`（表别名同样还原），禁用后旧卡刷新也会被拒。列级只覆盖这些点名的读路径与 SQL 文本，不能替代
+数据库账号自身的列权限——这是产品明确写进 UI 的边界。
+
+**同一道上下文守卫的接线范围**：除主 Agent 回合外，`executor.execute` 的其它入口也共用
+`evaluateContextGuard`（表/列禁用）与 `filterDisabledObjects`：出站 MCP 桥 `POST /agent/tools/:name`、
+图表卡 `POST /agent/chart-insight`、报告生成 `reportAgent` 的工具调用、`/fix` 体检的 `audit_database`，
+以及 `/fix` 手动执行步骤（发 SQL 前按 `run_sql` 文本守卫拦截，dryRun 也标出被拦步骤）。
+仍存在的边界：(1) `formatBusinessContext` 的术语表、示例 SQL、关系简介与
+`recallForTurn` 召回的记忆不按禁用列做文本过滤（只做 schema 裁剪与 SQL 文本检查）；
+(2) Skill Worker 的工具白名单只有 `skill_*` 与只读内置 MCP（文件/Git/网页），不直接执行数据库工具，
+因此不涉及数据库上下文；(3) 数据库账号自身的列权限仍是唯一强隔离。
+
+**AI_DB.md 跟随上下文**：`/init` 生成时按当前禁用表/列裁剪 schema，注解、坑段、核心表手册与
+分档不写禁用对象（只报「N 张表、N 个列已禁用」的计数）；注入 prompt 前再按当时的上下文洗一遍
+已落盘文档（auto/manual 段落、inventory、frontmatter 分档表同步裁剪），所以 `/init` 之后才禁用的
+对象也不会经由 brief 回到提示词。删除连接会连带清理 `agent_context`、`database_briefs`、
+`schema_cache` 与磁盘 brief 文件。
+
 为避免绕过，禁用上下文生效时还会：
 
 - 拒绝 `information_schema` / `performance_schema` / `mysql.` / `sys.` 与 `SHOW TABLES /
@@ -209,7 +232,11 @@ for (step = 0; step < maxSteps; step++) {
   `analyze_chart` / `forecast_chart` 等带 `sql` 参数的工具同样受表名检查。
 - `schema_diff` / `transfer_data` 未显式传 `tables` 时返回 `TABLE_SCOPE_REQUIRED`，不能整库扫描。
 - `audit_database` 在入口过滤禁用表（实测 116 表库禁用 1 张后 `tablesChecked=115`），
-  聚合结果再做一次递归脱敏，防止 findings/结果对象带出禁用表名。
+  同时按 `disabledColumns` 跳过被禁用的列：NO_PRIMARY_KEY 的候选列、FK_WITHOUT_INDEX 的外键列/引用列
+  与指向禁用表的引用、包含禁用列的重复索引都不进 findings，详情与建议 SQL 也照此收窄；
+  最后再经 `filterDisabledObjects` 递归脱敏，移除带禁用表标识的对象。
+- 工作区导出的 `aiDb` 条目按连接下全部 `database_briefs`（含会话里切过的非默认库）逐条收集，
+  路径按 `context/<connId>/<database>/AI_DB.md` 计算；导入时覆盖写回同一 database 的路径与注册行。
 
 ## 3.9 回合运行契约（docs/33，2026-12-04 新增）
 

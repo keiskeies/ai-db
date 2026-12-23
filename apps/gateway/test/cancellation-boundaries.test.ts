@@ -137,36 +137,41 @@ test('脚本在 mkdir/writeFile 期间被取消时不会启动子进程', async 
 });
 
 test('整库备份的非流式读取带执行追踪，取消后删除未完成文件', async () => {
-  const { dir, config, store, cleanup } = setup();
+  const { dir, config, store, manager, cleanup } = setup();
   const conn = store.createConnection({ name: 'backup', engine: 'sqlite', database: join(dir, 'source.db') });
   const table: TableInfo = { name: 'items', type: 'table', columns: [{ name: 'id', type: 'INTEGER', nullable: false, primaryKey: false }] };
   const controller = new AbortController();
   const started = deferred();
   let schemaOptions: unknown;
   let queryOptions: any;
-  const manager = {
-    rawDriver: async () => ({
-      beginTransaction: async () => undefined,
-      describeInTransaction: async (_txId: string, _db: string | undefined, options: unknown) => {
-        schemaOptions = options;
-        return [table];
-      },
-      runInTransaction: async (_txId: string, sql: string, _params: unknown[], options: any) => {
-        if (sql.includes('sqlite_master')) return { columns: [{ name: 'count' }], rows: [[0]], rowCount: 1, affected: 0, durationMs: 0, truncated: false };
-        queryOptions = options;
-        started.resolve();
-        return abortableQuery(options.signal);
-      },
-      commitTransaction: async () => undefined,
-      rollbackTransaction: async () => undefined,
-    }),
-    query: async () => { throw new Error('备份数据读取必须走事务快照'); },
-  } as unknown as ConnectionManager;
+  let tracked: any;
+  const driver = {
+    beginTransaction: async () => undefined,
+    describeInTransaction: async (_txId: string, _db: string | undefined, options: unknown) => {
+      schemaOptions = options;
+      return [table];
+    },
+    runInTransaction: async (_txId: string, sql: string, _params: unknown[], options: any) => {
+      if (sql.includes('sqlite_master')) return { columns: [{ name: 'count' }], rows: [[0]], rowCount: 1, affected: 0, durationMs: 0, truncated: false };
+      queryOptions = options;
+      tracked = (manager as any).activeExecutions.get('backup-1');
+      started.resolve();
+      return abortableQuery(options.signal);
+    },
+    commitTransaction: async () => undefined,
+    rollbackTransaction: async () => undefined,
+  };
+  (manager as any).clients.set(conn.id, { driver, close: async () => undefined });
   try {
     const pending = dumpDatabase(store, manager, config, conn.id, undefined, 'cancel-test', controller.signal, 'backup-1');
     await started.promise;
+    assert.equal(tracked?.connectionId, conn.id);
+    assert.equal(tracked?.inTx, true, '备份读取必须登记为事务内执行，取消才不会销毁整池连接');
+    assert.equal(tracked?.sessionId, (manager as any).txSessions.keys().next().value, '执行追踪指向备份事务会话');
     controller.abort();
     await assert.rejects(pending, { code: 'ABORTED' });
+    assert.equal((manager as any).activeExecutions.size, 0, '取消结束后执行追踪必须释放');
+    assert.equal((manager as any).txSessions.size, 0, '中止后备份事务会话必须回滚并清理');
     assert.equal((schemaOptions as any).executionId, 'backup-1');
     assert.equal((schemaOptions as any).signal, controller.signal);
     assert.equal(queryOptions.executionId, 'backup-1');

@@ -81,8 +81,17 @@ export interface CapabilityField {
   hint?: string;
   /** 高级字段，UI 默认折叠。 */
   advanced?: boolean;
-  /** 字段可见性依赖：只在同表单内 field === equals 时显示与校验。 */
-  showWhen?: { field: string; equals: unknown };
+  /**
+   * 字段可见性依赖：同表单内 `field` 与 `equals` 匹配时才显示与校验。
+   *
+   * - `equals` 为数组：任一元素匹配即可（多动作共用同一组字段，如
+   *   `{ field: 'action', equals: ['create', 'drop'] }`）；
+   * - `equals === '__any'`：依赖字段 trim 后非空即可（对齐 pipeline spec 的约定）；
+   * - 其余标量：严格相等。
+   *
+   * 是否显示统一走 `fieldVisible()`（见 validate.ts），渲染器与校验器不要各写一遍。
+   */
+  showWhen?: { field: string; equals: unknown | readonly unknown[] };
 }
 
 export interface CapabilityState {

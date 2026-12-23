@@ -280,7 +280,9 @@ test('transfer writes actual target column names when only their case differs', 
   };
   const writes: Array<{ sql: string; params: unknown[] }> = [];
   const manager = {
-    schema: async (id: string) => [{ name: 'main', tables: [id === 'source' ? sourceTable : targetTable] }],
+    // 源是 sqlite（分组名无意义），目标是 postgresql（分组名即 schema）：manager.schema 对
+    // 未声明 schema 的 PG 表归到 public 分组，fixture 与真实 manager 的分组保持一致。
+    schema: async (id: string) => [{ name: id === 'source' ? 'main' : 'public', tables: [id === 'source' ? sourceTable : targetTable] }],
     rawDriver: async () => ({}),
     query: async (id: string) => id === 'source'
       ? { sets: [result([[1, 'Ada']], [{ name: 'id' }, { name: 'DisplayName' }])], messages: [], durationMs: 0 }

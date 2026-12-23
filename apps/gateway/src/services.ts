@@ -15,6 +15,7 @@ import {
   quoteLiteral,
   quoteQualified,
   splitStatements,
+  supportsTransactionalWrites,
   type ColumnDef,
   type ConnectionConfig,
   type DatabaseSchema,
@@ -28,10 +29,17 @@ import {
 import type { GatewayConfig } from './config';
 import { DbError, type Driver } from './drivers';
 import { throwIfAborted } from './drivers/timeout';
-import { estimateRowBytes, supportsRowStream, supportsTransaction, type TransactionDriver } from './drivers/types';
+import { estimateRowBytes, supportsRowStream, supportsTransaction } from './drivers/types';
 import { toCsv, toSqlInserts, type ExportFormat } from './exportFormat';
 import type { ConnectionManager } from './manager';
+
 import type { Store } from './store';
+
+/** 一致性备份事务的门面：语句经 ConnectionManager 的备份会话固定连接执行，不回落普通 describe/query。 */
+interface BackupTransaction {
+  runInTransaction(sessionId: string, sql: string, params?: unknown[], opts?: { database?: string; maxRows?: number; timeoutMs?: number; signal?: AbortSignal; executionId?: string }): Promise<QueryResult>;
+  describeInTransaction?: (sessionId: string, database?: string, opts?: { timeoutMs?: number; signal?: AbortSignal; executionId?: string }) => Promise<TableInfo[]>;
+}
 
 // 导出格式化已下沉到叶子模块 exportFormat（services ↔ xlsx 解环）；此处再导出保持既有消费面不变。
 export { toCsv, toSqlInserts, sqlLiteral } from './exportFormat';
@@ -649,24 +657,24 @@ export function backupCapacityByteLimit(availableBytes: number): number {
   return Math.min(MAX_BACKUP_BYTES, availableBytes - MIN_BACKUP_FREE_BYTES);
 }
 
-async function viewDefinition(txDriver: TransactionDriver, txId: string, conn: ConnectionConfig, table: TableInfo, database: string | undefined, signal?: AbortSignal, executionId?: string): Promise<string> {
+async function viewDefinition(txDriver: BackupTransaction, txId: string, conn: ConnectionConfig, table: TableInfo, database: string | undefined, signal?: AbortSignal, executionId?: string): Promise<string> {
   const ref = quoteQualified([engineUsesSchema(conn.engine) ? table.schema : undefined, table.name], conn.engine);
   const dialect = dialectOf(conn.engine);
   let sql: string;
   let column = 1;
   if (dialect === 'sqlite') {
-    sql = `SELECT sql FROM sqlite_master WHERE type='view' AND name=${quoteLiteral(table.name)}`;
+    sql = `SELECT sql FROM sqlite_master WHERE type='view' AND name=${quoteLiteral(table.name, conn.engine)}`;
     column = 0;
   } else if (dialect === 'mysql') {
     sql = `SHOW CREATE VIEW ${ref}`;
   } else if (dialect === 'postgres') {
-    sql = `SELECT pg_get_viewdef(${quoteLiteral(ref)}::regclass, true)`;
+    sql = `SELECT pg_get_viewdef(${quoteLiteral(ref, conn.engine)}::regclass, true)`;
     column = 0;
   } else if (dialect === 'mssql') {
-    sql = `SELECT definition FROM sys.sql_modules WHERE object_id=OBJECT_ID(${quoteLiteral(ref)})`;
+    sql = `SELECT definition FROM sys.sql_modules WHERE object_id=OBJECT_ID(${quoteLiteral(ref, conn.engine)})`;
     column = 0;
   } else if (dialect === 'oracle' || dialect === 'dm') {
-    sql = `SELECT TEXT FROM USER_VIEWS WHERE VIEW_NAME=${quoteLiteral(table.name.toUpperCase())}`;
+    sql = `SELECT TEXT FROM USER_VIEWS WHERE VIEW_NAME=${quoteLiteral(table.name.toUpperCase(), conn.engine)}`;
     column = 0;
   } else if (dialect === 'clickhouse') {
     sql = `SHOW CREATE VIEW ${ref}`;
@@ -685,7 +693,7 @@ function consistentBackupUnsupported(message: string, cause?: unknown): DbError 
 
 /** SQLite 的所有 describe/query 都固定在同一子进程连接上，可在事务内直接读取 schema。 */
 async function sqliteSchemaInTransaction(
-  txDriver: TransactionDriver,
+  txDriver: BackupTransaction,
   txId: string,
   database: string | undefined,
   signal?: AbortSignal,
@@ -777,7 +785,7 @@ function groupTransactionSchemas(conn: ConnectionConfig, database: string | unde
 }
 
 async function schemaInTransaction(
-  txDriver: TransactionDriver,
+  txDriver: BackupTransaction,
   engine: Engine,
   conn: ConnectionConfig,
   txId: string,
@@ -811,7 +819,7 @@ function backupTransactionSetting(dialect: DialectId): string | undefined {
 }
 
 async function applyBackupTransactionSetting(
-  txDriver: TransactionDriver,
+  txDriver: BackupTransaction,
   txId: string,
   engine: Engine,
   database: string | undefined,
@@ -845,12 +853,20 @@ export async function dumpDatabase(
   const free = statfsSync(config.backupDir);
   const backupByteLimit = backupCapacityByteLimit(free.bavail * free.bsize);
   const driver = await manager.rawDriver(connectionId);
-  const txDriver = supportsTransaction(driver) ? driver : undefined;
+  // 一致性备份与流水线写入/对比快照/传输恢复同属内部原子写入：按 capability 放行 MySQL / PostgreSQL 协议兼容别名。
+  const txDriver = supportsTransaction(driver) && supportsTransactionalWrites(conn.engine) ? driver : undefined;
   if (!txDriver) throw new DbError(`${engineMeta(conn.engine).label} 无法提供一致性快照，请使用原生备份工具`, { code: 'CONSISTENT_BACKUP_UNSUPPORTED' });
   if (conn.engine !== 'sqlite' && typeof txDriver.describeInTransaction !== 'function') {
     throw consistentBackupUnsupported(`${engineMeta(conn.engine).label} 驱动不支持事务内结构读取，无法保证备份快照一致`);
   }
   const txId = `backup-${randomUUID()}`;
+  // 事务语句必须经 manager 的备份会话：只读连接放行、按 atomicWrite 能力放行别名、逐句只读校验、不写查询历史。
+  const tx: BackupTransaction = {
+    runInTransaction: (id, sql, params = [], opts = {}) => manager.backupQuery(id, connectionId, sql, params, { ...opts, actor: 'user', atomicWrite: true }),
+    ...(typeof txDriver.describeInTransaction === 'function'
+      ? { describeInTransaction: (id: string, database?: string, opts: { timeoutMs?: number; signal?: AbortSignal; executionId?: string } = {}) => manager.describeBackupSchema(id, connectionId, database, { ...opts, actor: 'user', atomicWrite: true }) }
+      : {}),
+  };
   const dialect = dialectOf(conn.engine);
   const targetDatabase = database ?? conn.database;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -863,23 +879,23 @@ export async function dumpDatabase(
   let completed = false;
   try {
     throwIfAborted(signal);
-    await txDriver.beginTransaction(txId, targetDatabase);
+    await manager.beginBackupTransaction(txId, connectionId, { database: targetDatabase, actor: 'user', signal, executionId });
     transactionOpen = true;
     // 必须早于任何事务内读取；PostgreSQL/Oracle/DM 的晚 SET 会直接失败，SQL Server 的元数据也会脱离快照。
-    await applyBackupTransactionSetting(txDriver, txId, conn.engine, targetDatabase, signal, executionId);
+    await applyBackupTransactionSetting(tx, txId, conn.engine, targetDatabase, signal, executionId);
     if (dialect === 'mysql') {
-      const isolation = await txDriver.runInTransaction(txId, 'SELECT @@transaction_isolation', [], { database: targetDatabase, timeoutMs: 30_000, signal, executionId });
+      const isolation = await tx.runInTransaction(txId, 'SELECT @@transaction_isolation', [], { database: targetDatabase, timeoutMs: 30_000, signal, executionId });
       if (!String(isolation.rows[0]?.[0] ?? '').toUpperCase().includes('REPEATABLE-READ')) throw new DbError('MySQL 未启用 REPEATABLE READ，无法创建一致性备份', { code: 'CONSISTENT_BACKUP_UNSUPPORTED' });
       if (!targetDatabase) throw new DbError('MySQL 一致性备份必须指定数据库', { code: 'CONSISTENT_BACKUP_UNSUPPORTED' });
     }
-    const schemas = await schemaInTransaction(txDriver, conn.engine, conn, txId, targetDatabase, signal, executionId);
+    const schemas = await schemaInTransaction(tx, conn.engine, conn, txId, targetDatabase, signal, executionId);
     if (dialect === 'mysql' && schemas.some((schema) => schema.tables.some((table) => table.type === 'view'))) {
       throw new DbError('MySQL 含视图的数据库请使用 mysqldump 原生备份，AiDB 备份仅覆盖可原子恢复的表', { code: 'NATIVE_BACKUP_REQUIRED' });
     }
     if (dialect === 'mysql') {
-      const engines = await txDriver.runInTransaction(
+      const engines = await tx.runInTransaction(
         txId,
-        `SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=${quoteLiteral(targetDatabase!)} AND TABLE_TYPE='BASE TABLE'`,
+        `SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=${quoteLiteral(targetDatabase!, conn.engine)} AND TABLE_TYPE='BASE TABLE'`,
         [],
         { database: targetDatabase, timeoutMs: 30_000, signal, executionId },
       );
@@ -911,7 +927,7 @@ export async function dumpDatabase(
               ? 'SELECT (SELECT COUNT(*) FROM USER_SEQUENCES) + (SELECT COUNT(*) FROM USER_TRIGGERS) + (SELECT COUNT(*) FROM USER_PROCEDURES) + (SELECT COUNT(*) FROM USER_MVIEWS) AS count FROM DUAL'
               : undefined;
     if (unsupportedObjects) {
-      const objects = await txDriver.runInTransaction(txId, unsupportedObjects, [], {
+      const objects = await tx.runInTransaction(txId, unsupportedObjects, [], {
         database: targetDatabase,
         timeoutMs: 30_000,
         signal,
@@ -979,7 +995,7 @@ export async function dumpDatabase(
           targetDatabase,
           signal,
           async (sql, params, db) => {
-            const result = await txDriver.runInTransaction(txId, sql, params, { database: db, timeoutMs: 120_000, signal, executionId });
+            const result = await tx.runInTransaction(txId, sql, params, { database: db, timeoutMs: 120_000, signal, executionId });
             if (result.truncated) throw new DbError(`备份读取被截断：${table.name}`, { code: 'BACKUP_TRUNCATED' });
             return result;
           },
@@ -989,21 +1005,21 @@ export async function dumpDatabase(
     }
     for (const schema of schemas) {
       for (const view of schema.tables.filter((table) => table.type === 'view')) {
-        const definition = await viewDefinition(txDriver, txId, conn, view, targetDatabase, signal, executionId);
+        const definition = await viewDefinition(tx, txId, conn, view, targetDatabase, signal, executionId);
         await write(`${definition.replace(/;\s*$/, '')};`);
       }
     }
     if (conn.engine === 'sqlite') {
-      const triggers = await txDriver.runInTransaction(txId, "SELECT sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL", [], { database: targetDatabase, maxRows: 1000, timeoutMs: 30_000, signal, executionId });
+      const triggers = await tx.runInTransaction(txId, "SELECT sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL", [], { database: targetDatabase, maxRows: 1000, timeoutMs: 30_000, signal, executionId });
       if (triggers.truncated) throw new DbError('SQLite 触发器元数据不完整，无法创建一致性备份', { code: 'NATIVE_BACKUP_REQUIRED' });
       for (const row of triggers.rows) await write(String(row[0]).replace(/;\s*$/, '') + ';');
     }
     if (dialect === 'mysql') await write('SET FOREIGN_KEY_CHECKS=1;');
-    await txDriver.commitTransaction(txId);
+    await manager.commitTransaction(txId);
     transactionOpen = false;
     completed = true;
   } finally {
-    if (transactionOpen) await txDriver.rollbackTransaction(txId).catch(() => undefined);
+    if (transactionOpen) await manager.rollbackTransaction(txId).catch(() => undefined);
     if (stream && !stream.closed) {
       try {
         await new Promise<void>((resolveClose, rejectClose) => {
@@ -1165,14 +1181,15 @@ async function restoreTransactional(
   const txId = `restore-${randomUUID()}`;
   const sqlite = engine === 'sqlite';
   if (sqlite) await manager.query(connectionId, 'PRAGMA foreign_keys=OFF', { database, allowMulti: false, autoLimit: false, actor: 'user', signal: options.signal, executionId: options.executionId });
-  await manager.beginTransaction(txId, connectionId, { database, actor: 'user', signal: options.signal, executionId: options.executionId });
+  await manager.beginTransaction(txId, connectionId, { database, actor: 'user', signal: options.signal, executionId: options.executionId, atomicWrite: true });
   let committed = false;
   let statements = 0;
   try {
-    if (engine === 'postgresql' || engine === 'cockroachdb') {
+    // 按方言判定：PostgreSQL 协议兼容别名复用同一驱动与同一事务实现。
+    if (dialectOf(engine) === 'postgres') {
       await manager.query(connectionId, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ', { database, allowMulti: false, autoLimit: false, actor: 'user', sessionId: txId, signal: options.signal, executionId: options.executionId });
     }
-    if (engine === 'sqlserver') {
+    if (dialectOf(engine) === 'mssql') {
       await manager.query(connectionId, 'SET XACT_ABORT ON', { database, allowMulti: false, autoLimit: false, actor: 'user', sessionId: txId, signal: options.signal, executionId: options.executionId });
     }
     const execute = async (statement: string) => {
@@ -1248,10 +1265,10 @@ async function restoreMysqlStaging(
   });
   const unsupportedObjects = async (db: string): Promise<void> => {
     const result = await run(
-      `SELECT 'trigger' AS object_type, TRIGGER_NAME AS object_name FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=${quoteLiteral(db)}`
-      + ` UNION ALL SELECT 'routine', ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=${quoteLiteral(db)}`
-      + ` UNION ALL SELECT 'event', EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA=${quoteLiteral(db)}`
-      + ` UNION ALL SELECT 'non-table', TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=${quoteLiteral(db)} AND TABLE_TYPE <> 'BASE TABLE'`,
+      `SELECT 'trigger' AS object_type, TRIGGER_NAME AS object_name FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=${quoteLiteral(db, engine)}`
+      + ` UNION ALL SELECT 'routine', ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=${quoteLiteral(db, engine)}`
+      + ` UNION ALL SELECT 'event', EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA=${quoteLiteral(db, engine)}`
+      + ` UNION ALL SELECT 'non-table', TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=${quoteLiteral(db, engine)} AND TABLE_TYPE <> 'BASE TABLE'`,
       db,
     );
     const set = result.sets[0];
@@ -1314,7 +1331,7 @@ async function restoreMysqlStaging(
     if (targetExists) {
       const references = await run(
         `SELECT CONSTRAINT_SCHEMA, TABLE_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE`
-        + ` WHERE CONSTRAINT_SCHEMA=${quoteLiteral(database)} OR REFERENCED_TABLE_SCHEMA=${quoteLiteral(database)}`,
+        + ` WHERE CONSTRAINT_SCHEMA=${quoteLiteral(database, engine)} OR REFERENCED_TABLE_SCHEMA=${quoteLiteral(database, engine)}`,
         database,
       );
       const set = references.sets[0];

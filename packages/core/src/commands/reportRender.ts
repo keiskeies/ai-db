@@ -624,11 +624,11 @@ export function reportSheets(spec: ReportSpec): ReportSheet[] {
         }
         for (const series of block.extraSeries ?? []) {
           for (const [index, value] of series.values.entries()) {
-            chartRows.push([section.title, block.title ?? copy.trend, block.series?.[index]?.label ?? String(index + 1), value, '', '', block.chartType ?? 'bar', series.name, '', '', '', '', block.xLabel ?? '', block.yLabel ?? '', block.note ?? '', resultRef, resultRefs, '', sql]);
+            chartRows.push([section.title, block.title ?? copy.trend, block.series?.[index]?.label ?? String(index + 1), value, '', '', block.chartType ?? 'bar', series.name, '', '', '', block.xLabel ?? '', block.yLabel ?? '', block.note ?? '', resultRef, resultRefs, '', sql]);
           }
         }
         for (const [index, point] of (block.scatter ?? []).entries()) {
-          chartRows.push([section.title, block.title ?? copy.trend, point.label ?? String(index + 1), point.y, '', '', 'scatter', block.yLabel || copy.current, point.x, point.y, '', '', block.xLabel ?? '', block.yLabel ?? '', block.note ?? '', resultRef, resultRefs, '', sql]);
+          chartRows.push([section.title, block.title ?? copy.trend, point.label ?? String(index + 1), point.y, '', '', 'scatter', block.yLabel || copy.current, point.x, point.y, '', block.xLabel ?? '', block.yLabel ?? '', block.note ?? '', resultRef, resultRefs, '', sql]);
         }
         for (const [rowIndex, row] of (block.heatmap?.values ?? []).entries()) {
           for (const [columnIndex, value] of row.entries()) {

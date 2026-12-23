@@ -465,13 +465,20 @@ export function PipelinesTool() {
     abortRef.current = controller;
     try {
       let latest: PipelineRunInfo | null = null;
+      let streamError: string | null = null;
       await streamPipelineRun(
         target,
         {},
         (event) => {
           if (event.type === 'error') {
+            streamError = event.message;
             setIssues([event.message]);
-            notify('error', tr('数据流失败'), event.message);
+            // error 事件到达时 run 仍是 running：必须把顶层状态改成失败，
+            // 否则下面的通知会读 finished.error（undefined）且横幅停在「运行中」。
+            if (latest) {
+              latest = { ...latest, status: 'error', error: event.message };
+              setRun(latest);
+            }
             return;
           }
           latest = applyEvent(latest, event);
@@ -479,10 +486,19 @@ export function PipelinesTool() {
         },
         controller.signal,
       );
-      const finished = latest as PipelineRunInfo | null;
+      let finished = latest as PipelineRunInfo | null;
+      // 终态事件（done）正常会在成功/失败/取消时都发出；流却关闭了仍停在 running，
+      // 说明连接中断或旧服务端没有发 done——不能让界面永远停在「运行中」。
+      if (finished && finished.status === 'running') {
+        finished = { ...finished, status: 'error', error: streamError ?? tr('运行中断，未收到结束事件') };
+        latest = finished;
+        setRun(finished);
+      }
       if (finished) {
         focusFailedStep(finished);
         notify(finished.status === 'ok' ? 'success' : 'error', finished.status === 'ok' ? tr('数据流完成') : tr('数据流失败'), finished.status === 'ok' ? summaryText(finished) : finished.error);
+      } else if (streamError) {
+        notify('error', tr('数据流失败'), streamError);
       }
       await loadLists();
     } catch (err: any) {
@@ -958,7 +974,7 @@ export function PipelinesTool() {
           </div>
         ) : null}
 
-        {run && run.steps.some((step) => step.status !== 'pending') ? (
+        {run && (run.status === 'error' || run.steps.some((step) => step.status !== 'pending')) ? (
           <div className="row gap-6" style={{ marginTop: 10 }}>
             <span className={`status-led ${run.status === 'ok' ? 'ok' : run.status === 'error' ? 'error' : ''}`} />
             <span className="muted">

@@ -1,6 +1,7 @@
 import { buildCreateTable, buildCreateIndex, type ColumnDef, type IndexDef } from '@aidb/core';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
+import { throwIfAborted } from '../drivers/timeout';
 import { connectionSchema } from './common';
 
 export interface DictionaryResult {
@@ -11,10 +12,26 @@ export interface DictionaryResult {
   json: unknown;
 }
 
-export async function buildDictionary(store: Store, manager: ConnectionManager, connectionId: string, database?: string): Promise<DictionaryResult> {
+export interface DictionaryOptions {
+  signal?: AbortSignal;
+  executionId?: string;
+}
+
+export async function buildDictionary(
+  store: Store,
+  manager: ConnectionManager,
+  connectionId: string,
+  database?: string,
+  options: DictionaryOptions = {},
+): Promise<DictionaryResult> {
+  throwIfAborted(options.signal);
   const conn = store.getConnection(connectionId);
   if (!conn) throw new Error('连接不存在');
-  const schemas = await manager.schema(connectionId, database, true);
+  const schemas = await manager.schema(connectionId, database, true, undefined, {
+    signal: options.signal,
+    executionId: options.executionId,
+  });
+  throwIfAborted(options.signal);
   const markdown: string[] = [`# ${conn.name} 数据字典`, '', `- 引擎：${conn.engine}`, `- 数据库：${database ?? conn.database ?? ''}`, `- 生成时间：${new Date().toISOString()}`, ''];
   const ddl: string[] = [`-- ${conn.name} (${conn.engine}) ${database ?? conn.database ?? ''}`, ''];
   const json: Array<{ database: string; tables: unknown[] }> = [];
@@ -52,6 +69,7 @@ export async function buildDictionary(store: Store, manager: ConnectionManager, 
             indexes: [],
             schema: connectionSchema(conn, table),
             comment: table.comment,
+            foreignKeys: table.foreignKeys,
           }) + ';',
         );
         for (const index of indexes) {

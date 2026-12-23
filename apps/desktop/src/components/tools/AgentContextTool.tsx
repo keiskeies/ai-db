@@ -429,6 +429,9 @@ export function AgentContextTool() {
             </Select>
             {currentTable ? <span className="muted" style={{ fontSize: 10.5 }}>{currentTable.columns?.length ?? 0}{tr(" 列")}</span> : null}
           </div>
+          <div className="muted" style={{ fontSize: 10.5, lineHeight: 1.5 }}>
+            {tr("列禁用只影响 AI 上下文与部分读路径（schema 裁剪、SQL 限定列检查、列参数工具、仪表板），不替代数据库账号自身的列权限。")}
+          </div>
           <div className="tool-scroll">
             {!currentTable ? <div className="dash-empty">{tr("选择一张表以编辑字段的启用状态、业务别名与取值释义。")}</div> : null}
             {currentTable ? (

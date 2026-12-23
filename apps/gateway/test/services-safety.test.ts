@@ -576,7 +576,8 @@ test('dumpDatabase rejects a truncated snapshot read, rolls back, and deletes th
     commitTransaction: async () => { events.push('commit'); },
     rollbackTransaction: async () => { events.push('rollback'); },
   };
-  const manager = { rawDriver: async () => driver } as unknown as ConnectionManager;
+  const manager = new ConnectionManager(store, config, () => DEFAULT_SETTINGS);
+  (manager as any).clients.set(conn.id, { driver, close: async () => undefined });
 
   try {
     await assert.rejects(() => dumpDatabase(store, manager, config, conn.id), { code: 'BACKUP_TRUNCATED' });
@@ -584,6 +585,7 @@ test('dumpDatabase rejects a truncated snapshot read, rolls back, and deletes th
     assert.deepEqual(readdirSync(config.backupDir), [], 'an incomplete backup must not remain on disk');
     assert.deepEqual(store.listBackups(conn.id), [], 'an incomplete backup must not be registered');
   } finally {
+    await manager.closeAll();
     restoreCapacity();
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -683,7 +685,8 @@ test('dumpDatabase applies required transaction settings before schema and metad
         commitTransaction: async () => { events.push('commit'); },
         rollbackTransaction: async () => { events.push('rollback'); },
       };
-      const manager = { rawDriver: async () => driver } as unknown as ConnectionManager;
+      const manager = new ConnectionManager(store, config, () => DEFAULT_SETTINGS);
+  (manager as any).clients.set(conn.id, { driver, close: async () => undefined });
       try {
         const backup = await dumpDatabase(store, manager, config, conn.id, undefined, undefined, controller.signal, `${item.engine}-backup`);
         assert.equal(backup.tables, 1);
@@ -692,6 +695,7 @@ test('dumpDatabase applies required transaction settings before schema and metad
         assert.equal(events.includes('rollback'), false);
       } finally {
         controller.abort();
+        await manager.closeAll();
         restoreCapacity();
         store.close();
         rmSync(dir, { recursive: true, force: true });
@@ -725,7 +729,8 @@ test('dumpDatabase rejects nontransactional MySQL tables before writing a consis
     commitTransaction: async () => { assert.fail('an unsupported backup must not commit'); },
     rollbackTransaction: async () => { events.push('rollback'); },
   };
-  const manager = { rawDriver: async () => driver } as unknown as ConnectionManager;
+  const manager = new ConnectionManager(store, config, () => DEFAULT_SETTINGS);
+  (manager as any).clients.set(conn.id, { driver, close: async () => undefined });
 
   try {
     await assert.rejects(() => dumpDatabase(store, manager, config, conn.id), (error: any) => {
@@ -737,6 +742,7 @@ test('dumpDatabase rejects nontransactional MySQL tables before writing a consis
     assert.deepEqual(readdirSync(config.backupDir), [], 'an unsupported backup must not remain on disk');
     assert.deepEqual(store.listBackups(conn.id), [], 'an unsupported backup must not be registered');
   } finally {
+    await manager.closeAll();
     restoreCapacity();
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -764,7 +770,8 @@ test('dumpDatabase accepts a complete InnoDB table inventory for a transaction s
     commitTransaction: async () => { events.push('commit'); },
     rollbackTransaction: async () => { events.push('rollback'); },
   };
-  const manager = { rawDriver: async () => driver } as unknown as ConnectionManager;
+  const manager = new ConnectionManager(store, config, () => DEFAULT_SETTINGS);
+  (manager as any).clients.set(conn.id, { driver, close: async () => undefined });
   try {
     const backup = await dumpDatabase(store, manager, config, conn.id);
     assert.equal(backup.tables, 1);
@@ -773,6 +780,7 @@ test('dumpDatabase accepts a complete InnoDB table inventory for a transaction s
     assert.match(readFileSync(backup.path, 'utf8'), /consistency: transaction snapshot/);
     assert.equal(store.listBackups(conn.id).length, 1);
   } finally {
+    await manager.closeAll();
     restoreCapacity();
     store.close();
     rmSync(dir, { recursive: true, force: true });

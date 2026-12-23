@@ -10,6 +10,9 @@ import {
   assertDashboardSql,
   buildDashboardReportSpec,
   dashboardSupported,
+  disabledColumnMessage,
+  disabledColumnTouched,
+  disabledTableMessage,
   disabledTablesTouched,
   refreshDashboardCards,
 } from '../features/dashboards';
@@ -67,9 +70,14 @@ export function createDashboardsRouter(deps: ApiDeps): Router {
       const sql = str(body.sql) ?? '';
       const guard = assertDashboardSql(sql);
       if (guard) throw Object.assign(new Error(guard), { code: 'DASHBOARD_NOT_READ_ONLY', status: 400 });
-      const blocked = disabledTablesTouched(sql, store.agentContextBundle(conn.id, database).disabledTables);
+      const bundle = store.agentContextBundle(conn.id, database);
+      const blocked = disabledTablesTouched(sql, bundle.disabledTables);
       if (blocked.length) {
-        throw Object.assign(new Error(`这些表已在 Agent 上下文中禁用：${blocked.join('、')}`), { code: 'TABLE_DISABLED', status: 403 });
+        throw Object.assign(new Error(disabledTableMessage(blocked)), { code: 'TABLE_DISABLED', status: 403 });
+      }
+      const blockedColumn = disabledColumnTouched(sql, bundle.disabledColumns);
+      if (blockedColumn) {
+        throw Object.assign(new Error(disabledColumnMessage(blockedColumn)), { code: 'COLUMN_DISABLED', status: 403 });
       }
       const patch = {
         title: (str(body.title) ?? '').trim() || '未命名卡片',

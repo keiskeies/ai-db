@@ -635,5 +635,6 @@
   "默认跟随系统语言，切换后立即生效并保存在本机。": "Varsayılan olarak, geçişten hemen sonra geçerli olan ve yerel makineye kaydedilen sistem dilini takip eder.",
   "（当前设备）": "(mevcut cihaz)",
   "（当前：{0}）": "(şu anki: {0})",
-  "；主题只保存在本机。": "; tema sadece bu cihazda kaydedildi."
+  "；主题只保存在本机。": "; tema sadece bu cihazda kaydedildi.",
+  "谓词未能拆出，数字是整表行数上限": "Yüklem çıkarılamadığı için sayı, tablonun tamamı için bir üst sınırdır"
 }

@@ -4,19 +4,25 @@ import {
   buildDeleteMany,
   buildInsert,
   buildTruncate,
+  classifyStatement,
   columnsOf,
+  dialectOf,
   evaluateExpression,
   mapRuleFromValues,
   normalizeColumnType,
   pipelineStepKind,
   queryJsonPath,
   resolveBinding,
+  splitStatements,
+  supportsTransactionalWrites,
   type ConnectionConfig,
   type PipelineRow,
   type PipelineStep,
   type TableInfo,
 } from '@aidb/core';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { supportsTransaction } from '../drivers/types';
 import { asStringMap, emptyOutput, PipelineError, text, toInteger, type StepContext, type StepOutput } from './types';
 import { httpRequest, responseValue } from './http';
 import { renderJsonTemplate } from './template';
@@ -183,6 +189,19 @@ async function dbQuery(values: Values, _input: StepOutput, ctx: StepContext): Pr
   const conn = connectionOf(ctx, values.connectionId, '取数');
   const sql = text(values.sql);
   if (!sql.trim()) throw new PipelineError('查询步骤缺少 SQL', 'PIPELINE_NO_SQL');
+  // db.query 是「取数」步骤（risk: read），不能借它绕开 db.write 的目标约束：
+  // 以前的实现在非只读连接上会原样执行 DELETE/UPDATE/DROP，连「试运行」也真写。
+  // 所有模式一律只放行只读语句，写数据必须走 db.write（有事务与 dryRun 语义）。
+  for (const statement of splitStatements(sql, conn.engine)) {
+    const info = classifyStatement(statement, conn.engine);
+    if (info.kind !== 'read') {
+      throw new PipelineError(
+        `数据库查询步骤只能执行只读 SQL（检测到 ${info.verb}）`,
+        'PIPELINE_SQL_READONLY',
+        'db.query 只做取数；写入请用 db.write 步骤',
+      );
+    }
+  }
   const batch = await ctx.manager.query(conn.id, sql, {
     database: text(values.database) || undefined,
     maxRows: toInteger(values.maxRows, 5000, 1, 200000),
@@ -385,33 +404,85 @@ async function dbWrite(values: Values, input: StepOutput, ctx: StepContext): Pro
   }
 
   if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
-  if (willCreate) {
-    await ctx.manager.query(conn.id, createDdl, { database, allowMulti: false, autoLimit: false, actor: 'user', executionId: ctx.executionId, signal: ctx.signal });
+
+  // 整次写入必须原子：建表 / 清表 / 每批先删后插或追加全部进同一个事务会话。
+  // 以前的 replace 先单独清空表，后续任意一批失败都会留下空表 / 半批数据且无法回滚。
+  // 内部原子写入另含复用 MySQL / PostgreSQL 事务驱动的协议兼容别名（仍不放宽 UI / Agent 的跨请求事务）。
+  if (!supportsTransactionalWrites(conn.engine)) {
+    throw new PipelineError(
+      `数据库引擎 ${conn.engine} 不支持事务，无法保证批量写入的原子性，已拒绝写入`,
+      'PIPELINE_ATOMIC_UNSUPPORTED',
+      '换用支持事务的数据库引擎，或把写入拆成可重试的幂等步骤',
+    );
   }
-  if (mode === 'replace' && target) {
-    if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
-    await ctx.manager.query(conn.id, buildTruncate(conn.engine, tableName, schema), { database, allowMulti: false, autoLimit: false, actor: 'user', executionId: ctx.executionId, signal: ctx.signal });
+  if (!supportsTransaction(await ctx.manager.rawDriver(conn.id))) {
+    throw new PipelineError(
+      '当前数据库驱动不支持事务，无法保证批量写入的原子性，已拒绝写入',
+      'PIPELINE_ATOMIC_UNSUPPORTED',
+      '换用支持事务的驱动，或把写入拆成可重试的幂等步骤',
+    );
+  }
+  // MySQL / Oracle / DM 的 CREATE TABLE 与 TRUNCATE 是隐式提交的 DDL：放进事务也回滚不了。
+  // 这两类目标端操作直接拒绝（fail closed），避免「以为有事务保护，其实已经永久清空」。
+  const dialect = dialectOf(conn.engine);
+  const implicitCommitDdl = dialect === 'mysql' || dialect === 'oracle' || dialect === 'dm';
+  if (implicitCommitDdl && (willCreate || (mode === 'replace' && Boolean(target)))) {
+    throw new PipelineError(
+      '该数据库引擎的建表/清表语句会隐式提交事务，无法保证原子写入，已拒绝执行',
+      'PIPELINE_ATOMIC_UNSUPPORTED',
+      '请改用追加或先删后插模式，或先手工建好目标表再运行',
+    );
   }
 
-  let written = 0;
-  let batches = 0;
-  for (let offset = 0; offset < rows.length; offset += batchRows) {
+  const txId = `pipeline-write-${ctx.run.id}-${randomUUID()}`;
+  const txOpts = { database, actor: 'user' as const, executionId: ctx.executionId, signal: ctx.signal, sessionId: txId, requireTransaction: true, atomicWrite: true as const };
+  let txBegun = false;
+  let committed = false;
+  try {
+    await ctx.manager.beginTransaction(txId, conn.id, { actor: 'user', database, signal: ctx.signal, executionId: ctx.executionId, atomicWrite: true });
+    txBegun = true;
     if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
-    const chunk = rows.slice(offset, offset + batchRows);
-    if (mode === 'delete_insert' && keys.length && target) {
-      const deleteParams: unknown[] = [];
-      for (const row of chunk) for (const key of keys) deleteParams.push(dbValue(row[key] ?? keySource(row, key, mapping)));
-      await ctx.manager.runParams(conn.id, buildDeleteMany(conn.engine, tableName, keys, chunk.length, schema), deleteParams, { database, actor: 'user', executionId: ctx.executionId, signal: ctx.signal });
-      if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
+    if (willCreate) {
+      await ctx.manager.query(conn.id, createDdl, { ...txOpts, allowMulti: false, autoLimit: false });
     }
-    const params: unknown[] = [];
-    for (const row of chunk) for (const column of columns) params.push(dbValue(row[column]));
-    await ctx.manager.runParams(conn.id, buildInsert(conn.engine, tableName, columns, chunk.length, schema), params, { database, actor: 'user', executionId: ctx.executionId, signal: ctx.signal });
-    written += chunk.length;
-    batches += 1;
-  }
+    if (mode === 'replace' && target) {
+      if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
+      await ctx.manager.query(conn.id, buildTruncate(conn.engine, tableName, schema), { ...txOpts, allowMulti: false, autoLimit: false });
+    }
 
-  return output(rows, { preview, meta: { mode, table: tableName, written, batches, created: willCreate, columns } });
+    let written = 0;
+    let batches = 0;
+    for (let offset = 0; offset < rows.length; offset += batchRows) {
+      if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
+      const chunk = rows.slice(offset, offset + batchRows);
+      if (mode === 'delete_insert' && keys.length && target) {
+        const deleteParams: unknown[] = [];
+        for (const row of chunk) for (const key of keys) deleteParams.push(dbValue(row[key] ?? keySource(row, key, mapping)));
+        await ctx.manager.runParams(conn.id, buildDeleteMany(conn.engine, tableName, keys, chunk.length, schema), deleteParams, txOpts);
+        if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
+      }
+      const params: unknown[] = [];
+      for (const row of chunk) for (const column of columns) params.push(dbValue(row[column]));
+      await ctx.manager.runParams(conn.id, buildInsert(conn.engine, tableName, columns, chunk.length, schema), params, txOpts);
+      written += chunk.length;
+      batches += 1;
+    }
+
+    if (ctx.shouldAbort()) throw new PipelineError('数据流已取消', 'PIPELINE_ABORTED');
+    await ctx.manager.commitTransaction(txId, 'user');
+    committed = true;
+
+    return output(rows, { preview, meta: { mode, table: tableName, written, batches, created: willCreate, columns, atomic: true } });
+  } catch (err) {
+    if (txBegun && !committed) {
+      try {
+        await ctx.manager.rollbackTransaction(txId, 'user');
+      } catch {
+        // 事务可能已被驱动断开回收（或 BEGIN 的确认丢失）；回滚失败不覆盖原始错误。
+      }
+    }
+    throw err;
+  }
 }
 
 function keySource(row: PipelineRow, key: string, mapping: Record<string, string>): unknown {

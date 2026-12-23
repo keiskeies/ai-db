@@ -142,10 +142,12 @@ test('table and column overrides upsert instead of duplicating', async () => {
 });
 
 test('manual relations dedupe on the four-column key', async () => {
+  // F-CTX-4 之后，关系两端任意一张表被禁用都会把关系从 bundle 中滤掉；
+  // 这里用两张启用中的表验证关系自身的去重，避免受前一条用例留下的禁用状态影响。
   for (const description of ['下单人', '下单人（修订）']) {
     const rel = await api<{ entry: any }>('/agent/context/relation', {
       method: 'PUT',
-      body: JSON.stringify({ connectionId: demo.id, database, table: first, column: 'owner_id', refTable: second, refColumn: 'id', description }),
+      body: JSON.stringify({ connectionId: demo.id, database, table: 'orders', column: 'user_id', refTable: 'users', refColumn: 'id', description }),
     });
     assert.equal(rel.status, 200);
   }
@@ -163,7 +165,7 @@ test('disabled tables and business semantics reach the system prompt end to end'
   assert.ok(!new RegExp(`- table ${escapedFirst}(\\s|$)`).test(prompt), `被禁用的表 ${first} 不应出现在 prompt`);
   assert.match(prompt, /tables hidden by the user's context settings/);
   assert.match(prompt, /### Join relations/);
-  assert.ok(prompt.includes(`${first}.owner_id = ${second}.id`), '手工关系应作为 JOIN 提示注入');
+  assert.ok(prompt.includes('orders.user_id = users.id'), '手工关系应作为 JOIN 提示注入');
 });
 
 test('bulk enable and clear restore the default behaviour', async () => {

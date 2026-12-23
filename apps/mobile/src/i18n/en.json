@@ -606,7 +606,7 @@
   "重命名会话": "Rename Session",
   "重命名失败": "Rename failed",
   "重命名表": "Rename table",
-  "重新扫码配对": "Scan the QR code again to pair",
+  "重新扫码配对": "Re-scan to pair",
   "重新配对": "Re-pair",
   "重试": "Retry",
   "重连中…": "Reconnecting…",
@@ -634,6 +634,7 @@
   "默认权限": "Default Permissions",
   "默认跟随系统语言，切换后立即生效并保存在本机。": "By default, it follows the system language, which takes effect immediately after switching and is saved on the local machine.",
   "（当前设备）": "(current device)",
-  "（当前：{0}）": "(current: {0})",
-  "；主题只保存在本机。": "; the theme is saved on this device only."
+  "（当前：{0}）": " (current: {0})",
+  "；主题只保存在本机。": "; the theme is saved on this device only.",
+  "谓词未能拆出，数字是整表行数上限": "The predicate could not be extracted, so the number is an upper bound for the whole table"
 }

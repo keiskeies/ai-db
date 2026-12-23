@@ -147,6 +147,7 @@ export class Store {
   }
 
   deleteConnection(id: string): void {
+    this.agent.clearAgentContext(id);
     this.connections.deleteConnection(id);
   }
 
@@ -161,6 +162,14 @@ export class Store {
 
   saveDatabaseBrief(record: Omit<DatabaseBriefRecord, 'scopeKey' | 'updatedAt'>): DatabaseBriefRecord {
     return this.connections.saveDatabaseBrief(record);
+  }
+
+  listDatabaseBriefs(connectionId?: string): DatabaseBriefRecord[] {
+    return this.connections.listDatabaseBriefs(connectionId);
+  }
+
+  deleteDatabaseBrief(connectionId: string, database?: string): boolean {
+    return this.connections.deleteDatabaseBrief(connectionId, database);
   }
 
   renameGroup(from: string, to: string): number {
@@ -411,6 +420,8 @@ export class Store {
     refTable: string;
     refColumn: string;
     description?: string | null;
+    /** 关系级开关；省略沿用旧值（新建默认启用）。 */
+    enabled?: boolean;
   }): AgentContextEntry {
     return this.agent.upsertAgentRelation(input);
   }

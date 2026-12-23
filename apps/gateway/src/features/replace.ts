@@ -43,11 +43,16 @@ function replaceExpr(engine: Engine, expr: string, first: number, second: number
   return engine === 'clickhouse' ? `replaceAll(${expr}, ${find}, ${replacement})` : `REPLACE(${expr}, ${find}, ${replacement})`;
 }
 
-export async function replaceData(store: Store, manager: ConnectionManager, input: ReplaceInput): Promise<ReplaceResult> {
+export interface ReplaceOptions {
+  signal?: AbortSignal;
+  executionId?: string;
+}
+
+export async function replaceData(store: Store, manager: ConnectionManager, input: ReplaceInput, opts: ReplaceOptions = {}): Promise<ReplaceResult> {
   const conn = store.getConnection(input.connectionId);
   if (!conn) throw Object.assign(new Error('连接不存在'), { code: 'CONNECTION_NOT_FOUND', status: 404 });
   if (conn.readonly && !input.preview) throw Object.assign(new Error('只读连接禁止修改数据'), { code: 'READONLY', status: 403 });
-  const { table } = await manager.findTable(input.connectionId, input.database, input.table);
+  const { table } = await manager.findTable(input.connectionId, input.database, input.table, { signal: opts.signal, executionId: opts.executionId });
   const column = (table.columns ?? []).find((item) => item.name === input.column);
   if (!column) throw Object.assign(new Error(`列不存在：${input.column}`), { code: 'COLUMN_NOT_FOUND', status: 404 });
   if (/blob|bytea|binary|varbinary|image/i.test(column.type)) {
@@ -65,13 +70,15 @@ export async function replaceData(store: Store, manager: ConnectionManager, inpu
   let affected: number;
   if (input.preview) {
     sql = `SELECT COUNT(*) AS ${quoteIdent('count', conn.engine)} FROM ${target} WHERE ${scope}${matchExpr(conn.engine, expr, 1)}`;
-    const result = await manager.runParams(input.connectionId, sql, [input.find], { database: input.database, actor: 'user' });
+    const result = await manager.runParams(input.connectionId, sql, [input.find], { database: input.database, actor: 'user', signal: opts.signal, executionId: opts.executionId });
     affected = Number(result.rows?.[0]?.[0] ?? 0);
   } else {
     sql = `UPDATE ${target} SET ${quoteIdent(input.column, conn.engine)} = ${replaceExpr(conn.engine, expr, 1, 2)} WHERE ${scope}${matchExpr(conn.engine, expr, 3)}`;
     const result = await manager.runParams(input.connectionId, sql, [input.find, input.replace, input.find], {
       database: input.database,
       actor: 'user',
+      signal: opts.signal,
+      executionId: opts.executionId,
     });
     affected = result.affected ?? 0;
     // 纯数据替换：结构没变，只需丢掉缓存里过期的 rowEstimate，不广播。

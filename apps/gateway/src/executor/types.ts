@@ -14,6 +14,8 @@ export interface ToolContext {
   database?: string;
   /** 业务上下文禁用的表：全库扫描类工具必须在源头跳过。 */
   disabledTables?: string[];
+  /** 业务上下文禁用的列（小写表名 -> 小写列名数组）：列级工具在执行层兜底拦截。 */
+  disabledColumns?: Record<string, string[]>;
   signal?: AbortSignal;
   /** 本次工具调用在连接管理器中的执行追踪 id。 */
   executionId?: string;

@@ -25,11 +25,17 @@ function objectsFrom(result: QueryResult, mapper: (row: unknown[], names: string
   return result.rows.map((row) => mapper(row, names));
 }
 
+export interface AdvancedObjectsOptions {
+  signal?: AbortSignal;
+  executionId?: string;
+}
+
 export async function listAdvancedObjects(
   store: Store,
   manager: ConnectionManager,
   connectionId: string,
   database?: string,
+  opts: AdvancedObjectsOptions = {},
 ): Promise<AdvancedObjectsResult> {
   const conn = store.getConnection(connectionId);
   if (!conn) throw new Error('连接不存在');
@@ -41,6 +47,8 @@ export async function listAdvancedObjects(
       allowMulti: false,
       autoLimit: false,
       actor: 'user',
+      signal: opts.signal,
+      executionId: opts.executionId,
     });
     return batch.sets[0] as QueryResult;
   };
@@ -52,7 +60,7 @@ export async function listAdvancedObjects(
     return { ...empty, triggers };
   }
   if (conn.engine === 'mysql' || conn.engine === 'mariadb') {
-    const dbl = quoteLiteral(db ?? '');
+    const dbl = quoteLiteral(db ?? '', conn.engine);
     const triggers = objectsFrom(
       await run(`SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ${dbl} ORDER BY TRIGGER_NAME`),
       (row) => ({ name: String(row[0]), type: 'trigger', table: String(row[1] ?? ''), detail: `${row[2]} ${row[3]}`, definition: String(row[4] ?? '') }),
@@ -108,15 +116,15 @@ export async function listAdvancedObjects(
   if (conn.engine === 'oracle') {
     const owner = (conn.username ?? '').toUpperCase();
     const triggers = objectsFrom(
-      await run(`SELECT TRIGGER_NAME, TABLE_NAME, TRIGGER_TYPE, TRIGGERING_EVENT FROM ALL_TRIGGERS WHERE OWNER = ${quoteLiteral(owner)} ORDER BY TRIGGER_NAME`),
+      await run(`SELECT TRIGGER_NAME, TABLE_NAME, TRIGGER_TYPE, TRIGGERING_EVENT FROM ALL_TRIGGERS WHERE OWNER = ${quoteLiteral(owner, conn.engine)} ORDER BY TRIGGER_NAME`),
       (row) => ({ name: String(row[0]), type: 'trigger', table: String(row[1] ?? ''), detail: `${row[2]} ${row[3]}` }),
     );
     const routines = objectsFrom(
-      await run(`SELECT OBJECT_NAME, OBJECT_TYPE, STATUS FROM ALL_OBJECTS WHERE OWNER = ${quoteLiteral(owner)} AND OBJECT_TYPE IN ('PROCEDURE','FUNCTION') ORDER BY OBJECT_NAME`),
+      await run(`SELECT OBJECT_NAME, OBJECT_TYPE, STATUS FROM ALL_OBJECTS WHERE OWNER = ${quoteLiteral(owner, conn.engine)} AND OBJECT_TYPE IN ('PROCEDURE','FUNCTION') ORDER BY OBJECT_NAME`),
       (row) => ({ name: String(row[0]), type: String(row[1] ?? '').toLowerCase(), detail: String(row[2] ?? '') }),
     );
     const sequences = objectsFrom(
-      await run(`SELECT SEQUENCE_NAME, LAST_NUMBER, INCREMENT_BY FROM ALL_SEQUENCES WHERE SEQUENCE_OWNER = ${quoteLiteral(owner)} ORDER BY SEQUENCE_NAME`),
+      await run(`SELECT SEQUENCE_NAME, LAST_NUMBER, INCREMENT_BY FROM ALL_SEQUENCES WHERE SEQUENCE_OWNER = ${quoteLiteral(owner, conn.engine)} ORDER BY SEQUENCE_NAME`),
       (row) => ({ name: String(row[0]), type: 'sequence', detail: `current ${row[1]} / step ${row[2]}` }),
     );
     return { supported: true, triggers, routines, sequences, events: [] };

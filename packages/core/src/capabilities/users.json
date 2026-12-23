@@ -79,7 +79,11 @@
       "required": true,
       "showWhen": {
         "field": "action",
-        "equals": "create"
+        "equals": [
+          "create",
+          "drop",
+          "grant"
+        ]
       },
       "hint": "创建 / 删除 / 授权时必填"
     },
@@ -92,7 +96,11 @@
       },
       "showWhen": {
         "field": "action",
-        "equals": "create"
+        "equals": [
+          "create",
+          "drop",
+          "grant"
+        ]
       },
       "hint": "仅 MySQL 系需要，默认 %"
     },

@@ -11,8 +11,8 @@ import {
 } from '@aidb/core';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
-import { assertDashboardSql, disabledTablesTouched } from './dashboards';
-import { flattenTables, readBrief, type TableFact } from './databaseBrief';
+import { assertDashboardSql, disabledColumnTouched, disabledTablesTouched } from './dashboards';
+import { filterSchemasForContext, flattenTables, readBrief, type TableFact } from './databaseBrief';
 
 const TRIAL_ROWS = 200;
 const CHART_TYPES: DashboardChartType[] = ['bar', 'stacked', 'line', 'pie', 'scatter', 'heatmap', 'radar'];
@@ -344,8 +344,10 @@ export async function generateDashboardDrafts(input: GenerateDraftInput): Promis
   const settings = store.getSettings();
   const bundle = store.agentContextBundle(connectionId, database);
   const disabled = bundle.disabledTables;
+  const disabledColumns = bundle.disabledColumns;
 
-  const schemas = await manager.schema(connectionId, database);
+  // 给模型的表清单与候选过滤都按业务上下文：禁用列不能出现在提示词里，也不能被模型引用回来。
+  const schemas = filterSchemasForContext(await manager.schema(connectionId, database), bundle);
   const facts = flattenTables(schemas).filter((fact) => !disabled.some((table) => table.toLowerCase() === fact.displayName.toLowerCase()));
   if (!facts.length) return { cards: [], usedModel: false, notes: ['当前库没有可见的表，或全部表已在 Agent 上下文中禁用。'] };
 
@@ -434,8 +436,9 @@ export async function generateDashboardDrafts(input: GenerateDraftInput): Promis
     if (cards.length >= limit) break;
     const guard = assertDashboardSql(candidate.sql);
     const blocked = disabledTablesTouched(candidate.sql, disabled);
-    if (guard || blocked.length) {
-      notes.push(`「${candidate.title}」不入板：${guard ?? `引用了已禁用的表 ${blocked.join('、')}`}`);
+    const blockedColumn = disabledColumnTouched(candidate.sql, disabledColumns);
+    if (guard || blocked.length || blockedColumn) {
+      notes.push(`「${candidate.title}」不入板：${guard ?? (blocked.length ? `引用了已禁用的表 ${blocked.join('、')}` : `引用了已禁用的列 ${blockedColumn!.table}.${blockedColumn!.column}`)}`);
       continue;
     }
     let set: QueryResult | undefined;

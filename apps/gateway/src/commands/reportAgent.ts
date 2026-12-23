@@ -44,8 +44,9 @@ import {
 import type { ToolExecutor } from '../executor';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
-import { briefPromptBlock, defaultBriefPath, loadBrief, readBrief } from '../features/databaseBrief';
+import { briefPromptBlock, defaultBriefPath, filterSchemasForContext, loadBrief, readBrief } from '../features/databaseBrief';
 import { parseTarget } from '../features/report';
+import { evaluateContextGuard, filterDisabledObjects } from '../agentContextGuard';
 
 const REPORT_TOOLS = [
   'inspect_schema',
@@ -596,24 +597,31 @@ export async function generateAgentReport(
     engine: item.connection.engine,
     label: item.label,
   }));
+  // 业务上下文（表/列禁用）按源所属库生效：报告里的 schema 说明、业务简报表、字段词表、
+  // runtime 结构上下文都必须用同一份裁剪后的 schema，否则禁用表/列仍会从提示词泄漏。
+  const scopedSchemas = schemas.map((item) => {
+    const database = item.source.database ?? item.connection.database;
+    return filterSchemasForContext(item.schemas, store.agentContextBundle(item.connection.id, database));
+  });
   // 每个源各自的 brief（含 /init 落盘的表用途分档）：分档决定该源 schema 段每张表的
   // 展开形状。读不到 brief 的源退回无档模式（旧的窗口聚焦逻辑）。
   const home = input.home;
   const briefs = await Promise.all(
-    schemas.map(async (item) => {
+    schemas.map(async (item, index) => {
       if (!home) return undefined;
       const database = item.source.database ?? item.connection.database;
       const record = store.getDatabaseBrief(item.connection.id, database);
       const path = record?.path ?? defaultBriefPath(home, item.connection);
       const markdown = await readBrief(path).catch(() => null);
       if (!markdown) return undefined;
-      return loadBrief(markdown, path, item.schemas);
+      const bundle = store.agentContextBundle(item.connection.id, database);
+      return loadBrief(markdown, path, scopedSchemas[index], bundle);
     }),
   );
   const schemaText = schemas
     .map((item, index) => {
       const focus = input.tables?.length ? input.tables : [];
-      return `### Source [${item.connection.id}] ${item.label} (${item.connection.engine})\n${compressSchema(item.schemas, focus, 12, undefined, briefs[index]?.meta.tiers, profile?.contextWindow, maxOutputTokensOf(settings.agent, profile))}`;
+      return `### Source [${item.connection.id}] ${item.label} (${item.connection.engine})\n${compressSchema(scopedSchemas[index], focus, 12, undefined, briefs[index]?.meta.tiers, profile?.contextWindow, maxOutputTokensOf(settings.agent, profile))}`;
     })
     .join('\n\n');
   const connectionsText = sourceRefs
@@ -643,7 +651,7 @@ export async function generateAgentReport(
   const reportBrief: ReportBrief = buildReportBrief({
     topic: input.topic,
     audience,
-    databases: schemas.flatMap((item) => item.schemas),
+    databases: scopedSchemas.flatMap((item) => item),
     context: businessContext,
     glossary: recall.glossary,
     sqlExamples: recall.sqlExamples,
@@ -654,8 +662,8 @@ export async function generateAgentReport(
 
   // 供质量闸口判断「正文里是否漏出了表名/列名」。分级在 core 里做：
   // 带下划线的标识符漏出来一定是问题，month/status 这种词形列名只能提示不能拒。
-  const columnTerms = schemas
-    .flatMap((item) => item.schemas)
+  const columnTerms = scopedSchemas
+    .flatMap((item) => item)
     .flatMap((database) => database.tables ?? [])
     .flatMap((table: any) => [table.name, ...(table.columns ?? []).map((column: any) => column.name)])
     .filter((name) => Boolean(name));
@@ -864,12 +872,31 @@ Rules:
           meta: { durationMs: 0 },
         };
       }
-      const result = await executor.execute(call, {
+      const callConnectionId = typeof call.args.connectionId === 'string' && call.args.connectionId ? call.args.connectionId : primary?.connection.id;
+      const callDatabase = typeof call.args.database === 'string' ? call.args.database : undefined;
+      const sameConnection = schemas.find((item) => item.connection.id === callConnectionId);
+      const matched = (callDatabase
+        ? schemas.find((item) => item.connection.id === callConnectionId && (item.source.database ?? item.connection.database ?? '').toLowerCase() === callDatabase.toLowerCase())
+        : sameConnection) ?? sameConnection;
+      const callConnection = matched?.connection ?? (callConnectionId ? store.getConnection(callConnectionId) : undefined);
+      // 上下文以该源声明的目标库为准（含非默认库源）；调用显式换了库时仍用源库规则做 SQL 文本检查，
+      // 与主 Agent 一致地仅按目标库决定是否套用对象级禁用（scoped）。
+      const contextDatabase = matched ? matched.source.database ?? matched.connection.database : callConnection?.database;
+      const contextDb = contextDatabase?.toLowerCase() ?? '';
+      const targetDb = String(callDatabase ?? callConnection?.database ?? '').toLowerCase();
+      const scoped = !contextDb || !targetDb || targetDb === contextDb;
+      const bundle = callConnection ? store.agentContextBundle(callConnection.id, contextDatabase) : undefined;
+      const guard = evaluateContextGuard(call, bundle, scoped);
+      if (guard.blocked) return guard.blocked;
+      const rawResult = await executor.execute(call, {
         sessionId: `report:${input.topic}`,
         connectionId: typeof call.args.connectionId === 'string' ? call.args.connectionId : undefined,
-        database: typeof call.args.database === 'string' ? call.args.database : undefined,
+        database: callDatabase,
+        disabledTables: guard.disabledTables,
+        disabledColumns: guard.disabledColumns,
         signal: abort,
       });
+      const result = filterDisabledObjects(call, rawResult, guard.disabledTables, guard.disabledColumns);
       if (result.ok && NUMERIC_TOOLS.has(call.name)) {
         const refSet = new Set<number>();
         collectNumbers(result.data, refSet);
@@ -890,8 +917,8 @@ Rules:
     history: [],
     context: {
       connection: schemas[0]?.connection,
-      databases: schemas[0]?.schemas,
-      sources: schemas.map((item) => ({ connection: item.connection, databases: item.schemas, label: item.label })),
+      databases: scopedSchemas[0],
+      sources: schemas.map((item, index) => ({ connection: item.connection, databases: scopedSchemas[index], label: item.label })),
     },
   });
   if (result.status !== 'done') throw Object.assign(new Error(result.error?.message ?? '报告生成失败'), { code: result.error?.code ?? 'MODEL_REPORT_FAILED', status: 502 });

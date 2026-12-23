@@ -251,6 +251,9 @@ MCP 工具与第一方 Agent 工具是两套东西：`run_sql`、`inspect_schema
 - MCP 命令是本机执行；只允许用户手动配置，不提供远程下发配置。
 - `mcp_call` 默认审批；不要给不受信任的 MCP Server 配置高权限环境变量。
 - 出站 MCP Server 只执行只读工具；写操作在服务端按风险拒绝，不依赖客户端自律。
+  `/agent/tools/:name` 与主 Agent 共用业务上下文守卫：命中禁用表/列返回 400 `TABLE_DISABLED` /
+  `COLUMN_DISABLED` 且不执行；结果同样经 `filterDisabledObjects` 过滤（`audit_database` 另按 `disabledColumns` 裁剪 findings）。
+  图表卡 `POST /agent/chart-insight` 与报告生成入口也已接入同一守卫。
 - 发送/接收均写审计；失败不会静默。
 
 ## 7. 验证

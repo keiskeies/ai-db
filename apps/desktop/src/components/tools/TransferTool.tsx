@@ -47,6 +47,7 @@ interface PhaseLog {
 
 interface TableRun {
   name: string;
+  schema?: string;
   status: 'pending' | 'running' | 'ok' | 'error' | 'canceled' | 'skipped';
   phase?: TransferPhase;
   phases: PhaseLog[];
@@ -76,13 +77,24 @@ interface TransferRun {
 }
 
 type RunAction =
-  | { type: 'start'; tables: string[]; mode: 'append' | 'replace'; source: string; target: string }
+  | { type: 'start'; tables: Array<{ name: string; schema?: string }>; mode: 'append' | 'replace'; source: string; target: string }
   | { type: 'event'; event: TransferEvent }
   | { type: 'canceled' }
   | { type: 'failed'; message: string };
 
-function updateTable(state: TransferRun, name: string, fn: (table: TableRun) => TableRun): TransferRun {
-  return { ...state, tables: state.tables.map((table) => (table.name === name ? fn(table) : table)) };
+function qualifiedName(schema: string | undefined, name: string): string {
+  return schema ? `${schema}.${name}` : name;
+}
+
+function tableKey(table: { name: string; schema?: string }): string {
+  return qualifiedName(table.schema, table.name);
+}
+
+// 多 schema 引擎允许不同 schema 下同名表共存：运行项/展开态必须按 schema+name 定位，
+// 只按裸名匹配会把两张表的进度写串。
+function updateTable(state: TransferRun, event: { table: string; schema?: string }, fn: (table: TableRun) => TableRun): TransferRun {
+  const key = qualifiedName(event.schema, event.table);
+  return { ...state, tables: state.tables.map((table) => (tableKey(table) === key ? fn(table) : table)) };
 }
 
 function reducer(state: TransferRun | null, action: RunAction): TransferRun | null {
@@ -93,7 +105,7 @@ function reducer(state: TransferRun | null, action: RunAction): TransferRun | nu
       startedAt: Date.now(),
       source: action.source,
       target: action.target,
-      tables: action.tables.map((name) => ({ name, status: 'pending', phases: [], rows: 0 })),
+      tables: action.tables.map(({ name, schema }) => ({ name, schema, status: 'pending', phases: [], rows: 0 })),
     };
   }
   if (!state) return state;
@@ -136,7 +148,7 @@ function reducer(state: TransferRun | null, action: RunAction): TransferRun | nu
     case 'start':
       return { ...state, mode: event.mode };
     case 'table-start':
-      return updateTable(state, event.table, (table) => ({
+      return updateTable(state, event, (table) => ({
         ...table,
         status: 'running',
         phase: undefined,
@@ -145,13 +157,13 @@ function reducer(state: TransferRun | null, action: RunAction): TransferRun | nu
         startedAt: Date.now(),
       }));
     case 'phase-start':
-      return updateTable(state, event.table, (table) => ({
+      return updateTable(state, event, (table) => ({
         ...table,
         phase: event.phase,
         phases: [...table.phases, { phase: event.phase, state: 'running' }],
       }));
     case 'phase-done':
-      return updateTable(state, event.table, (table) => ({
+      return updateTable(state, event, (table) => ({
         ...table,
         phase: event.phase,
         rows: event.phase === 'write' && event.rows != null ? event.rows : table.rows,
@@ -176,9 +188,9 @@ function reducer(state: TransferRun | null, action: RunAction): TransferRun | nu
         ),
       }));
     case 'progress':
-      return updateTable(state, event.table, (table) => ({ ...table, rows: event.rows, totalRows: event.totalRows }));
+      return updateTable(state, event, (table) => ({ ...table, rows: event.rows, totalRows: event.totalRows }));
     case 'table-done':
-      return updateTable(state, event.table, (table) => ({
+      return updateTable(state, event, (table) => ({
         ...table,
         status: 'ok',
         phase: undefined,
@@ -193,7 +205,7 @@ function reducer(state: TransferRun | null, action: RunAction): TransferRun | nu
         phases: table.phases.map((phase) => (phase.state === 'running' ? { ...phase, state: 'done' } : phase)),
       }));
     case 'table-error':
-      return updateTable(state, event.table, (table) => ({
+      return updateTable(state, event, (table) => ({
         ...table,
         status: 'error',
         phase: undefined,
@@ -296,15 +308,16 @@ function buildLog(run: TransferRun): string {
   for (const table of run.tables) {
     if (table.status === 'pending') continue;
     const stamp = table.startedAt ? `[${clockTime(table.startedAt)}] ` : '';
+    const label = qualifiedName(table.schema, table.name);
     if (table.status === 'skipped') {
-      lines.push(tr("{0}{1} · 未执行", [stamp, table.name]));
+      lines.push(tr("{0}{1} · 未执行", [stamp, label]));
       continue;
     }
     const flags = [table.created ? tr("新建") : '', table.truncated ? tr("清空") : ''].filter(Boolean).join(' · ');
-    if (table.status === 'running') lines.push(tr("{0}{1} · 进行中 · {2}", [stamp, table.name, livePhase(table)]));
-    else if (table.status === 'canceled') lines.push(tr("{0}{1} · 已取消 · 已写入 {2} 行", [stamp, table.name, fmtRows(table.rows)]));
-    else if (table.status === 'error') lines.push(tr("{0}{1} · 失败{2} · {3}", [stamp, table.name, table.rows ? tr(" · 已写入 {0} 行", [fmtRows(table.rows)]) : '', table.error ?? tr("未知错误")]));
-    else lines.push(tr("{0}{1} · {2} 行{3}{4}", [stamp, table.name, fmtRows(table.rows), flags ? ` · ${flags}` : '', table.durationMs != null ? ` · ${shortDuration(table.durationMs)}` : '']));
+    if (table.status === 'running') lines.push(tr("{0}{1} · 进行中 · {2}", [stamp, label, livePhase(table)]));
+    else if (table.status === 'canceled') lines.push(tr("{0}{1} · 已取消 · 已写入 {2} 行", [stamp, label, fmtRows(table.rows)]));
+    else if (table.status === 'error') lines.push(tr("{0}{1} · 失败{2} · {3}", [stamp, label, table.rows ? tr(" · 已写入 {0} 行", [fmtRows(table.rows)]) : '', table.error ?? tr("未知错误")]));
+    else lines.push(tr("{0}{1} · {2} 行{3}{4}", [stamp, label, fmtRows(table.rows), flags ? ` · ${flags}` : '', table.durationMs != null ? ` · ${shortDuration(table.durationMs)}` : '']));
     for (const phase of table.phases) {
       if (phase.state === 'running') continue;
       lines.push(
@@ -331,7 +344,7 @@ export function TransferTool() {
   const [targetId, setTargetId] = useState(connections.find((c) => c.id !== activeConnectionId)?.id ?? connections[0]?.id ?? '');
   const [sourceDb, setSourceDb] = useState('');
   const [targetDb, setTargetDb] = useState('');
-  const [tables, setTables] = useState<Array<{ name: string; columns?: number; rows?: number }>>([]);
+  const [tables, setTables] = useState<Array<{ name: string; schema?: string; columns?: number; rows?: number }>>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   // T12：取消点击到流 settle 之间显示「正在取消…」，覆盖服务端等当前批 settle 的窗口，杜绝连点。
   const [cancelling, setCancelling] = useState(false);
@@ -349,7 +362,7 @@ export function TransferTool() {
       .then((result) => {
         const list = result.tables
           .filter((table) => table.type === 'table')
-          .map((table) => ({ name: table.name, columns: table.columns?.length ?? 0, rows: table.rowEstimate }));
+          .map((table) => ({ name: table.name, schema: table.schema, columns: table.columns?.length ?? 0, rows: table.rowEstimate }));
         setTables(list);
         // T12：不再自动勾选前 3 张表——replace 模式下误勾选有破坏性，选表必须是显式动作（表头有「全选」）。
       })
@@ -373,8 +386,8 @@ export function TransferTool() {
     return `${connection?.name ?? id}${database ? ` / ${database}` : ''}`;
   };
   const targetReadonly = connections.find((c) => c.id === targetId)?.readonly === true;
-  const estimatedRows = tables.reduce((sum, table) => sum + (selected.has(table.name) && table.rows != null ? table.rows : 0), 0);
-  const hasEstimate = tables.some((table) => selected.has(table.name) && table.rows != null);
+  const estimatedRows = tables.reduce((sum, table) => sum + (selected.has(tableKey(table)) && table.rows != null ? table.rows : 0), 0);
+  const hasEstimate = tables.some((table) => selected.has(tableKey(table)) && table.rows != null);
 
   const startTransfer = async () => {
     if (!sourceId || !targetId || !selected.size || targetReadonly) return;
@@ -382,14 +395,17 @@ export function TransferTool() {
     if (sourceId === targetId && sourceDb === targetDb && mode === 'replace') {
       if (!(await askConfirm({ message: tr("源与目标是同一库，替换模式会清空目标表后再从自身复制。继续？"), danger: true }))) return;
     }
-    const names = tables.filter((table) => selected.has(table.name)).map((table) => table.name);
+    const chosen = tables.filter((table) => selected.has(tableKey(table)));
+    // 网关 tables 选择接受裸表名（跨 schema 全部同名表）或 schema.table 精确限定。这里统一传限定名，
+    // 与上面按 schema 定位的勾选一一对应。
+    const names = chosen.map((table) => qualifiedName(table.schema, table.name));
     const controller = new AbortController();
     controllerRef.current = controller;
     setExpanded(new Set());
     setNow(Date.now());
     dispatch({
       type: 'start',
-      tables: names,
+      tables: chosen.map((table) => ({ name: table.name, schema: table.schema })),
       mode,
       source: label(sourceId, sourceDb),
       target: label(targetId, targetDb),
@@ -420,7 +436,7 @@ export function TransferTool() {
             notify('error', tr("数据传输中断"), event.message);
           }
           if (event.type === 'table-error') {
-            setExpanded((prev) => new Set(prev).add(event.table));
+            setExpanded((prev) => new Set(prev).add(qualifiedName(event.schema, event.table)));
           }
         },
         controller.signal,
@@ -443,11 +459,11 @@ export function TransferTool() {
     }
   };
 
-  const toggle = (name: string) => {
+  const toggle = (key: string) => {
     setExpanded((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
@@ -521,23 +537,23 @@ export function TransferTool() {
           <div className="panel-head">
             {tr(" 源表 ")}<span className="badge">{selected.size}/{tables.length}</span>
             <div className="spacer" />
-            <button className="btn ghost small" onClick={() => setSelected(new Set(tables.map((table) => table.name)))}>{tr("全选")}</button>
+            <button className="btn ghost small" onClick={() => setSelected(new Set(tables.map((table) => tableKey(table))))}>{tr("全选")}</button>
             <button className="btn ghost small" onClick={() => setSelected(new Set())}>{tr("清空")}</button>
           </div>
           <div className="transfer-list">
             {tables.map((table) => (
-              <label key={table.name} className="transfer-row">
+              <label key={tableKey(table)} className="transfer-row">
                 <input
                   type="checkbox"
-                  checked={selected.has(table.name)}
+                  checked={selected.has(tableKey(table))}
                   onChange={(e) => {
                     const next = new Set(selected);
-                    if (e.target.checked) next.add(table.name);
-                    else next.delete(table.name);
+                    if (e.target.checked) next.add(tableKey(table));
+                    else next.delete(tableKey(table));
                     setSelected(next);
                   }}
                 />
-                <span className="mono">{table.name}</span>
+                <span className="mono">{tableKey(table)}</span>
                 <span className="muted" style={{ marginLeft: 'auto', fontSize: 10, whiteSpace: 'nowrap' }}>
                   {table.rows != null ? tr("≈{0} 行 · ", [fmtRows(table.rows)]) : ''}{table.columns ?? 0}{tr(" 列 ")}</span>
               </label>
@@ -602,7 +618,7 @@ export function TransferTool() {
                       ? Math.min(1, table.rows / table.totalRows)
                       : 0;
                   return (
-                    <span key={table.name} className={`xfer-seg ${table.status}`} title={`${table.name} · ${livePhase(table)}`}>
+                    <span key={tableKey(table)} className={`xfer-seg ${table.status}`} title={`${tableKey(table)} · ${livePhase(table)}`}>
                       <i style={{ width: `${Math.round(fraction * 100)}%` }} />
                     </span>
                   );
@@ -640,18 +656,19 @@ export function TransferTool() {
           )}
           <div className="xfer-list" ref={listRef}>
             {run?.tables.map((table, index) => {
-              const open = expanded.has(table.name);
+              const key = tableKey(table);
+              const open = expanded.has(key);
               const ddl = table.phases.find((phase) => phase.ddl)?.ddl;
               const canExpand = table.phases.length > 0 || Boolean(table.error) || Boolean(table.limitReached) || Boolean(table.skippedColumns);
               return (
-                <div key={table.name} className="xfer-item">
+                <div key={key} className="xfer-item">
                   <button
                     type="button"
                     data-xfer-index={index}
                     className={`xfer-row ${table.status}${canExpand ? ' expandable' : ''}${open ? ' expanded' : ''}`}
                     aria-expanded={canExpand ? open : undefined}
-                    title={table.error ?? table.name}
-                    onClick={canExpand ? () => toggle(table.name) : undefined}
+                    title={table.error ?? key}
+                    onClick={canExpand ? () => toggle(key) : undefined}
                   >
                     <span className={`xfer-row-icon ${table.status}`}>
                       {table.status === 'running' ? <Loader2 size={12} className="spin" /> : null}
@@ -661,7 +678,7 @@ export function TransferTool() {
                       {table.status === 'pending' || table.status === 'skipped' ? <Circle size={10} /> : null}
                     </span>
                     <span className="xfer-row-main">
-                      <span className="mono xfer-table">{table.name}</span>
+                      <span className="mono xfer-table">{key}</span>
                       {table.created ? <span className="badge ddl">{tr("新建")}</span> : table.truncated ? <span className="badge write">{tr("清空")}</span> : null}
                       {table.limitReached && table.status === 'ok' ? <span className="badge destructive" title={tr("达到单表 100,000 行上限")}>{tr("上限")}</span> : null}
                     </span>

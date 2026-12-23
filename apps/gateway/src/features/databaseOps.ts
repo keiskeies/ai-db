@@ -45,7 +45,12 @@ function maintenanceDatabase(engine: Engine, fallback?: string): string | undefi
   return fallback;
 }
 
-export async function runDatabaseOp(store: Store, manager: ConnectionManager, input: DatabaseOpInput): Promise<DatabaseOpResult> {
+export interface DatabaseOpOptions {
+  signal?: AbortSignal;
+  executionId?: string;
+}
+
+export async function runDatabaseOp(store: Store, manager: ConnectionManager, input: DatabaseOpInput, opts: DatabaseOpOptions = {}): Promise<DatabaseOpResult> {
   const conn = store.getConnection(input.connectionId);
   if (!conn) throw Object.assign(new Error('连接不存在'), { code: 'CONNECTION_NOT_FOUND', status: 404 });
   const database = input.database.trim();
@@ -71,6 +76,8 @@ export async function runDatabaseOp(store: Store, manager: ConnectionManager, in
     autoLimit: false,
     timeoutMs: store.getSettings().queryTimeoutMs,
     actor: 'user',
+    signal: opts.signal,
+    executionId: opts.executionId,
   });
   const risk = input.op === 'drop' ? 'destructive' : 'ddl';
   store.addAudit({
