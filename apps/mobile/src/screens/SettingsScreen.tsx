@@ -144,7 +144,7 @@ export function SettingsScreen({
             </View>
             <View style={styles.infoRow}>
               <Text style={styles.infoLabel}>版本</Text>
-              <Text style={styles.infoValue}>v{boot?.version ?? '0.0.12'}</Text>
+              <Text style={styles.infoValue}>v{boot?.version ?? '0.0.13'}</Text>
             </View>
           </View>
 
@@ -402,7 +402,7 @@ export function SettingsScreen({
           <Text style={styles.listMeta}>{boot?.connections.length ?? 0} 个连接 · {boot?.settings.agent.autoMemory ? '自动记忆开启' : '自动记忆关闭'} · {boot?.settings.agent.snapshotBeforeWrite ? '写前备份开启' : '写前备份关闭'}</Text>
         </View>
 
-        <Text style={[styles.hint, { textAlign: 'center', marginTop: 6 }]}>AiDB Studio v{boot?.version ?? '0.0.12'} · Android / iOS / Web</Text>
+        <Text style={[styles.hint, { textAlign: 'center', marginTop: 6 }]}>AiDB Studio v{boot?.version ?? '0.0.13'} · Android / iOS / Web</Text>
       </ScrollView>
     </View>
   );

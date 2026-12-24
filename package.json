@@ -1,6 +1,6 @@
 {
   "name": "aidb-studio",
-  "version": "0.0.12",
+  "version": "0.0.13",
   "private": true,
   "description": "AI-native cross-platform database studio with an autonomous agent",
   "workspaces": [
@@ -57,12 +57,12 @@
   },
   "overrides": {
     "@expo/fingerprint": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.22"
     },
     "@azure/identity": "4.14.1",
     "@xmldom/xmldom": "0.8.15",
     "glob@^10.0.0": "14.0.6",
-    "minimatch@>=9.0.0 <11.0.1": "11.0.9",
+    "minimatch@>=9.0.0 <11.0.1": "11.0.22",
     "metro": {
       "image-size": "0.6.2"
     },
@@ -72,8 +72,25 @@
     },
     "postcss": "8.5.33",
     "react-native": "0.88.1",
-    "tar": "7.5.23",
-    "uuid": "11.1.1"
+    "tar": "8.2.0",
+    "uuid": "11.1.1",
+    "@electron/universal": {
+      "minimatch": "11.0.22"
+    },
+    "app-builder-lib": {
+      "minimatch": "11.0.22",
+      "semver": "7.8.6"
+    },
+    "electron-updater": {
+      "semver": "7.8.6"
+    },
+    "react-native-svg": {
+      "css-select": "7.0.0"
+    },
+    "css-select": {
+      "css-what": "8.1.0",
+      "domutils": "4.1.2"
+    }
   },
   "homepage": "https://github.com/keiskeies/ai-db",
   "license": "MIT"

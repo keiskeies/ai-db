@@ -127,16 +127,16 @@ const buildStaging = (electronBuilderLog: (platform: string) => string | null, r
       notarized: false,
       teamIdentifier: 'AB12CD34EF',
       bundleIdentifier: 'top.keiskei.ai-db',
-      version: '0.0.12',
+      version: '0.0.13',
       buildNumber: '3',
     },
   };
   const perPlatform: Record<string, string[]> = {
-    windows: ['AiDB-Studio-0.0.12-x64-setup.exe', 'latest.yml', 'WINDOWS_SIGNING.txt'],
-    macos: ['AiDB-Studio-0.0.12-arm64.dmg', 'latest-mac.yml', 'MACOS_SIGNING.txt'],
-    linux: ['AiDB-Studio-0.0.12-x64.deb', 'latest-linux.yml', 'LINUX_SIGNING.txt'],
-    android: ['AiDB-Studio-0.0.12-android.apk'],
-    ios: ['AiDB-Studio-0.0.12-ios.ipa', 'IOS_DISTRIBUTION.txt'],
+    windows: ['AiDB-Studio-0.0.13-x64-setup.exe', 'latest.yml', 'WINDOWS_SIGNING.txt'],
+    macos: ['AiDB-Studio-0.0.13-arm64.dmg', 'latest-mac.yml', 'MACOS_SIGNING.txt'],
+    linux: ['AiDB-Studio-0.0.13-x64.deb', 'latest-linux.yml', 'LINUX_SIGNING.txt'],
+    android: ['AiDB-Studio-0.0.13-android.apk'],
+    ios: ['AiDB-Studio-0.0.13-ios.ipa', 'IOS_DISTRIBUTION.txt'],
   };
   for (const [platform, files] of Object.entries(perPlatform)) {
     const stage = join(root, `stage-${platform}`);
