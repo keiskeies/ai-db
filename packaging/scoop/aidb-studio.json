@@ -1,12 +1,12 @@
 {
-  "version": "0.0.12",
+  "version": "0.0.13",
   "description": "AI-native database studio with an autonomous agent",
   "homepage": "https://github.com/keiskeies/ai-db",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/keiskeies/ai-db/releases/download/v0.0.12/AiDB-Studio-0.0.12-x64-portable.zip",
-      "hash": "ce1d9307510837463fc56108716ffb78f537d5568f9a6a5a72dd7a7b628d5bc0"
+      "url": "https://github.com/keiskeies/ai-db/releases/download/v0.0.13/AiDB-Studio-0.0.13-x64-portable.zip",
+      "hash": "f19a2632d4c85914c0903b9e4373b609945829c3a3867a829c3cfbf09305afb7"
     }
   },
   "bin": [
