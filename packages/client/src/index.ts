@@ -270,7 +270,10 @@ export async function readSseStream(
       // 超时归因只认字节层看门狗造的那颗错（带 idleCode）：用户中止的 reason 即便
       // 被调用方改过 name 也原样放行，绝不被事件层文案盖掉。
       const byteCode = opts.idleCode ?? 'TURN_CHANNEL_IDLE';
-      if (usedEventBudget && (err as { code?: string })?.code === byteCode && Date.now() - lastActivityAt >= (opts.eventIdleMs ?? Infinity)) {
+      // 这次等待已被事件层预算截短：定时器到点即可归因给事件层。
+      // 不再用 Date.now() 二次比较——定时器可提前 1ms 触发，曾使 CI 偶发把
+      // 事件层超时误报成字节层文案（eventIdleMessage 断言失败）。
+      if (usedEventBudget && (err as { code?: string })?.code === byteCode && !opts.signal?.aborted) {
         throw eventIdleError();
       }
       throw err;
