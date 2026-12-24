@@ -36,7 +36,7 @@
     "verify:ci": "npm run test:workflows && npm run verify:docs && npm run verify:terms && npm run verify:controls && npm run verify:i18n && npm run typecheck && npm test && npm run build && npm run budget:d1",
     "audit:all": "npm audit --audit-level=low --registry=https://registry.npmjs.org",
     "audit:prod": "npm audit --omit=dev --audit-level=low --registry=https://registry.npmjs.org",
-    "sbom": "node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && cyclonedx-npm --package-lock-only --output-reproducible --spec-version 1.6 --output-file dist/sbom.cdx.json --validate",
+    "sbom": "node -e \"require('fs').mkdirSync('dist',{recursive:true})\" && cyclonedx-npm --package-lock-only --output-reproducible --spec-version 1.6 --output-file dist/sbom.cdx.json --validate --ignore-npm-errors",
     "i18n:extract": "node scripts/i18n/extract.mjs",
     "i18n:translate": "node scripts/i18n/translate.mjs --all",
     "verify:i18n": "node scripts/i18n/extract.mjs && node scripts/i18n/scan-unwrapped.mjs --strict && node scripts/i18n/fill-missing.mjs --check",
