@@ -295,8 +295,8 @@ test('桌面 Bridge 复用标准 known_hosts，文件缺失时不自动信任 SS
   assert.ok(start >= 0 && end > start);
   const block = main.slice(start, end);
   assert.match(block, /path\.join\(app\.getPath\('home'\), '\.ssh', 'known_hosts'\)/);
-  assert.match(block, /!env\.AIDB_SSH_KNOWN_HOSTS_FILE && fs\.existsSync\(defaultKnownHosts\)/);
-  assert.match(block, /env\.AIDB_SSH_KNOWN_HOSTS_FILE = defaultKnownHosts/);
+  assert.match(block, /!baseEnv\.AIDB_SSH_KNOWN_HOSTS_FILE && fs\.existsSync\(defaultKnownHosts\)/);
+  assert.match(block, /baseEnv\.AIDB_SSH_KNOWN_HOSTS_FILE = defaultKnownHosts/);
 });
 
 test('Electron 主框架导航只允许可信本地 origin，开发 origin 与危险 scheme 边界明确', () => {
@@ -333,7 +333,9 @@ test('Electron 主框架导航只允许可信本地 origin，开发 origin 与�
   }
 
   const createWindow = main.slice(main.indexOf('async function createWindow'), main.indexOf('// 启动健康检查超时'));
-  const loadAt = createWindow.indexOf('mainWindow.loadURL(url)');
+  // 现在 createWindow 有多次 loadURL（壳页 file:// + 应用页 / 回退路径）：守卫必须早于**第一次**加载。
+  const loadAt = createWindow.search(/mainWindow\.loadURL\(/);
+  assert.ok(loadAt >= 0, 'createWindow 必须有首轮 loadURL');
   for (const marker of ["on('will-navigate'", "on('will-redirect'", "on('will-attach-webview'", 'setWindowOpenHandler']) {
     const at = createWindow.indexOf(marker);
     assert.ok(at >= 0 && at < loadAt, `${marker} 必须在首轮 loadURL 前安装`);
@@ -348,14 +350,18 @@ test('Bridge 启动/复用只接受带本地 token 的 readiness，且不记录 
   const wait = main.slice(waitStart, waitEnd);
   assert.match(wait, /\/api\/health\/ready/);
   assert.match(wait, /authorization: `Bearer \$\{token\}`/);
-  assert.match(wait, /res\.statusCode === 200/);
+  // 只有 200 才是就绪；其它状态码必须重试（不能当作本地 Bridge）。
+  assert.match(wait, /if \(res\.statusCode !== 200\) \{[^}]*retry\(\);/);
+  assert.match(wait, /payload && payload\.ok === true/);
   assert.match(wait, /const deadline = setTimeout/);
   assert.doesNotMatch(wait, /\/api\/health[`'"]|console\.(?:log|warn|error)/);
   assert.doesNotMatch(main, /waitForHealth\(/);
 
   const startup = main.slice(main.indexOf('async function startEmbeddedGateway'), main.indexOf('async function createWindow'));
   assert.match(startup, /waitForBridgeReady\(gatewayInfo\.port, gatewayInfo\.token\)/);
-  assert.match(startup, /waitForBridgeReady\(port, token\)/);
+  // 首次 spawn 经 waitReadyOrExit 等就绪（内部用本次 bindPort/token）；固定端口重试与回退路径都走它。
+  assert.match(startup, /waitReadyOrExit\(child, port\)/);
+  assert.match(startup, /waitForBridgeReady\(bindPort, token\)\.then/);
   assert.match(startup, /gatewayProcess = null;\s*gatewayInfo = null;\s*child\.kill\(\)/);
 });
 

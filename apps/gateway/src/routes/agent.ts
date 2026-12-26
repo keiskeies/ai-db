@@ -67,6 +67,17 @@ export function createAgentRouter(deps: ApiDeps): Router {
   const { store, manager, host, config, executor } = deps;
   const router = Router();
 
+  // 设备凭据只按「连接 ACL」过滤记忆（P1-13）：global 是产品约定的共享作用域，
+  // 其余 scopeKey 必须归属已授权连接；不属于则视为不可见/不可改。
+  const memoryAllowedForDevice = (access: { connectionIds: string[] }, memory: { scopeType: string; scopeKey: string }): boolean => {
+    if (memory.scopeType === 'global') return true;
+    if (memory.scopeType === 'connection') return access.connectionIds.includes(memory.scopeKey);
+    if (memory.scopeType === 'database' || memory.scopeType === 'table') {
+      return access.connectionIds.some((id) => memory.scopeKey.startsWith(`${id}/`));
+    }
+    return false;
+  };
+
   // ---------- agent ----------
   router.get('/agent/tools', (req, res) => {
     // 受限凭据永远只看到出站桥的工具目录，不能借省略 for=mcp 枚举全部 52 个工具。
@@ -545,6 +556,7 @@ export function createAgentRouter(deps: ApiDeps): Router {
   };
 
   router.get('/agent/memories', (req, res) => {
+    const access = res.locals.agentAccess as { connectionIds: string[] } | undefined;
     res.json({
       memories: store.listMemories({
         q: str(req.query.q),
@@ -552,6 +564,7 @@ export function createAgentRouter(deps: ApiDeps): Router {
         scopeType: str(req.query.scopeType),
         includeArchived: req.query.includeArchived === '1',
         limit: num(req.query.limit, 200, 1, 500),
+        ...(access ? { connectionIds: access.connectionIds } : {}),
       }),
     });
   });
@@ -564,6 +577,24 @@ export function createAgentRouter(deps: ApiDeps): Router {
       const content = str(body.content);
       if (!title || !content) throw Object.assign(new Error('title 与 content 必填'), { code: 'INVALID_INPUT', status: 400 });
       const connectionId = str(body.connectionId);
+      const access = res.locals.agentAccess as { connectionIds: string[] } | undefined;
+      const database = str(body.database);
+      const requestedScopeType = str(body.scopeType);
+      const requestedScopeKey = str(body.scopeKey);
+      if (access) {
+        // 不能只校验 body.connectionId：scopeType/scopeKey 可由调用方直传，必须校验最终落库的作用域。
+        const effectiveScopeType = requestedScopeType || (database ? 'database' : connectionId ? 'connection' : 'global');
+        const effectiveScopeKey = requestedScopeKey
+          || (effectiveScopeType === 'connection' && connectionId
+            ? connectionId
+            : effectiveScopeType === 'database' && connectionId && database
+              ? `${connectionId}/${database}`
+              : '*');
+        if (!memoryAllowedForDevice(access, { scopeType: effectiveScopeType, scopeKey: effectiveScopeKey })) {
+          res.status(403).json({ error: { code: 'CONNECTION_FORBIDDEN', message: '设备无权访问该连接' } });
+          return;
+        }
+      }
       const candidate: MemoryCandidate = {
         kind: (str(body.kind) as MemoryCandidate['kind']) ?? 'fact',
         title,
@@ -574,7 +605,7 @@ export function createAgentRouter(deps: ApiDeps): Router {
         scopeType: str(body.scopeType) as MemoryCandidate['scopeType'],
         scopeKey: str(body.scopeKey),
       };
-      const result = store.upsertMemoryCandidate(candidate, { connectionId, database: str(body.database) });
+      const result = store.upsertMemoryCandidate(candidate, { connectionId, database });
       res.status(201).json(result);
     }),
   );
@@ -583,6 +614,16 @@ export function createAgentRouter(deps: ApiDeps): Router {
     '/agent/memories/:id',
     ah(async (req, res) => {
       const body = obj(req.body, 'body');
+      const access = res.locals.agentAccess as { connectionIds: string[] } | undefined;
+      const existing = store.getMemory(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: { code: 'MEMORY_NOT_FOUND', message: '记忆不存在' } });
+        return;
+      }
+      if (access && !memoryAllowedForDevice(access, existing)) {
+        res.status(403).json({ error: { code: 'CONNECTION_FORBIDDEN', message: '设备无权访问该连接' } });
+        return;
+      }
       const memory = store.updateMemory(req.params.id, {
         title: str(body.title),
         content: str(body.content),
@@ -598,6 +639,16 @@ export function createAgentRouter(deps: ApiDeps): Router {
   );
 
   router.delete('/agent/memories/:id', (req, res) => {
+    const access = res.locals.agentAccess as { connectionIds: string[] } | undefined;
+    const existing = store.getMemory(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: { code: 'MEMORY_NOT_FOUND', message: '记忆不存在' } });
+      return;
+    }
+    if (access && !memoryAllowedForDevice(access, existing)) {
+      res.status(403).json({ error: { code: 'CONNECTION_FORBIDDEN', message: '设备无权访问该连接' } });
+      return;
+    }
     store.deleteMemory(req.params.id);
     res.status(204).end();
   });

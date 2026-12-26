@@ -35,10 +35,29 @@ import { sanitizeRestoredTabs } from './lib/sessionRestore';
 export type Tab =
   | { id: string; kind: 'welcome'; title: string }
   | { id: string; kind: 'data'; title: string; connectionId: string; database?: string; table: string }
-  | { id: string; kind: 'query'; title: string; connectionId: string; database?: string; sql: string }
-  | { id: string; kind: 'design'; title: string; connectionId: string; database?: string; table?: string }
+ | { id: string; kind: 'query'; title: string; connectionId: string; database?: string; sql: string; savedSql?: string }
+ | { id: string; kind: 'design'; title: string; connectionId: string; database?: string; table?: string; dirty?: boolean }
   | { id: string; kind: 'relations'; title: string; connectionId: string; database?: string }
   | { id: string; kind: 'dashboard'; title: string; connectionId: string; database?: string };
+
+/**
+ * 标签页是否有未保存的更改（关闭前守卫与 beforeunload 的唯一判据）。
+ * query 的 savedSql 是「上次执行/载入/保存时的 SQL 基线」，工具栏打字只改 sql；
+ * design 的 dirty 由 DesignView 把本地表单推导结果同步到 tab（只存在内存里，不恢复）。
+ */
+export function isTabDirty(tab: Tab): boolean {
+  if (tab.kind === 'query') return typeof tab.savedSql === 'string' && tab.sql !== tab.savedSql;
+  if (tab.kind === 'design') return tab.dirty === true;
+  return false;
+}
+
+/** P1-5：事务会话按连接保存在 store，切标签/切组件不再丢；同一连接的所有查询页可见。 */
+export interface TransactionSession {
+  sessionId: string;
+  connectionId: string;
+  database?: string;
+  startedAt: number;
+}
 
 /** 设置页签；composer 等入口可指定打开位置。 */
 export type SettingsTab = 'appearance' | 'query' | 'agent' | 'skills' | 'mcp' | 'capabilities' | 'search' | 'notify' | 'bridge' | 'data' | 'about';
@@ -244,6 +263,61 @@ function schedulePersistTabs(tabs: Tab[], activeTabId: string): void {
   }
 }
 
+/** P1-4/beforeunload：节流窗口内立即把标签页与 SQL 草稿落盘，不等下次尾写。 */
+export function flushPersistTabs(): void {
+  if (tabsPersistTimer) { clearTimeout(tabsPersistTimer); tabsPersistTimer = null; }
+  tabsPersistFirstAt = Date.now();
+  const { tabs, activeTabId } = useApp.getState();
+  saveUiPrefs({ tabs: tabs.filter((tab) => 'connectionId' in tab), activeTabId });
+}
+
+/**
+ * P1-4：SQL 草稿防抖写回 tab（查询 tab 的 sql 本身就是持久化字段）。
+ * 编辑器每次按键都改 store 会让整棵树跟着重渲染，所以攒 400ms；
+ * 换标签/卸载/关闭前用 flushSqlDraft 兜底，beforeunload 用 flushAllSqlDrafts。
+ */
+const SQL_DRAFT_DEBOUNCE_MS = 400;
+const sqlDraftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingSqlDrafts = new Map<string, string>();
+
+export function scheduleSqlDraft(tabId: string, sql: string): void {
+  pendingSqlDrafts.set(tabId, sql);
+  const existing = sqlDraftTimers.get(tabId);
+  if (existing) clearTimeout(existing);
+  sqlDraftTimers.set(tabId, setTimeout(() => {
+    sqlDraftTimers.delete(tabId);
+    const value = pendingSqlDrafts.get(tabId);
+    pendingSqlDrafts.delete(tabId);
+    if (value === undefined) return;
+    const state = useApp.getState();
+    const tab = state.tabs.find((item) => item.id === tabId);
+    if (tab?.kind === 'query' && tab.sql !== value) state.updateTab(tabId, { sql: value });
+  }, SQL_DRAFT_DEBOUNCE_MS));
+}
+
+/** 立刻把某标签页尚未落盘的 SQL 草稿写回 store（换标签、卸载、关闭前）。 */
+export function flushSqlDraft(tabId: string): void {
+  const timer = sqlDraftTimers.get(tabId);
+  if (timer) { clearTimeout(timer); sqlDraftTimers.delete(tabId); }
+  const value = pendingSqlDrafts.get(tabId);
+  pendingSqlDrafts.delete(tabId);
+  if (value === undefined) return;
+  const state = useApp.getState();
+  const tab = state.tabs.find((item) => item.id === tabId);
+  if (tab?.kind === 'query' && tab.sql !== value) state.updateTab(tabId, { sql: value });
+}
+
+export function flushAllSqlDrafts(): void {
+  for (const tabId of [...pendingSqlDrafts.keys()]) flushSqlDraft(tabId);
+}
+
+/** 丢弃某标签页待写的旧草稿（执行/改 SQL 时立刻以传入文本为准）。 */
+export function cancelSqlDraft(tabId: string): void {
+  const timer = sqlDraftTimers.get(tabId);
+  if (timer) { clearTimeout(timer); sqlDraftTimers.delete(tabId); }
+  pendingSqlDrafts.delete(tabId);
+}
+
 /** 首次运行引导在什么状态下该自动展开：没被手动关闭、且三步没全完成。 */
 function onboardingShouldAutoOpen(): boolean {
   const prefs = readUiPrefs();
@@ -288,6 +362,10 @@ interface AppStore {
   activeConnectionId?: string;
   tabs: Tab[];
   activeTabId: string;
+  /** P1-5：未结束的事务会话按连接保存在 store（进程内，不落盘）。 */
+  txByConnection: Record<string, TransactionSession>;
+  beginTransaction: (connectionId: string, database?: string) => Promise<void>;
+  finishTransaction: (connectionId: string, mode: 'commit' | 'rollback') => Promise<void>;
   agentOpen: boolean;
   agentFullscreen: boolean;
   sidebarOpen: boolean;
@@ -542,6 +620,35 @@ let sessionsRefreshSeq = 0;
 let sessionSwitchSeq = 0;
 
 const WELCOME: Tab = { id: 'welcome', kind: 'welcome', title: tr("欢迎") };
+/** P1-5：同一连接开启事务的请求在飞时避免重复点击发两次 begin。 */
+const txBeginPending = new Set<string>();
+
+/** P1-3：关闭前若含未保存更改，先让用户确认放弃（不静默丢弃）。 */
+async function confirmCloseDirty(tabs: Tab[], title: string): Promise<boolean> {
+  const { askConfirm } = await import('./components/AskDialog');
+  return askConfirm({
+    title,
+    message: tr("有未保存的变更"),
+    detail: tabs.map((tab) => tab.title).join(', '),
+    confirmLabel: tr(" 放弃修改 "),
+    cancelLabel: tr(" 保留我的修改 "),
+    danger: true,
+  });
+}
+
+/** closeTab 的无确认落点（与原实现一致，仅从 get() 重新取快照）。 */
+function finalizeCloseTab(id: string): void {
+  const { tabs, activeTabId } = useApp.getState();
+  const index = tabs.findIndex((t) => t.id === id);
+  if (index < 0) return;
+  const next = tabs.filter((t) => t.id !== id);
+  if (!next.length) {
+    useApp.setState({ tabs: [WELCOME], activeTabId: 'welcome' });
+    return;
+  }
+  useApp.setState({ tabs: next, activeTabId: activeTabId === id ? next[Math.max(0, index - 1)]?.id ?? next[0].id : activeTabId });
+}
+
 let tabSeq = 1;
 let turnSeq = 0;
 const TURN_SETTLE_GRACE_MS = 320;
@@ -802,6 +909,7 @@ export const useApp = create<AppStore>((set, get) => ({
   expandedSchemas: readUiPrefs().expandedSchemas ?? {},
   tabs: [WELCOME],
   activeTabId: 'welcome',
+  txByConnection: {},
   printRequested: false,
   agentOpen: true,
   agentFullscreen: false,
@@ -941,7 +1049,8 @@ export const useApp = create<AppStore>((set, get) => ({
         const restored = sanitizeRestoredTabs(prefs.tabs, new Set(data.connections.map((c) => c.id)));
         if (restored && restored.tabs.length) {
           // 欢迎页不持久化但重启恒在（与旧行为一致：关掉它重启会回来），业务标签排其后。
-          const restoredTabs: Tab[] = [WELCOME, ...restored.tabs];
+          // 旧存档没有 savedSql：把恢复出来的 sql 当作已保存基线，否则一打开就误报 dirty。
+          const restoredTabs: Tab[] = [WELCOME, ...restored.tabs.map((tab) => (tab.kind === 'query' ? { ...tab, savedSql: tab.savedSql ?? tab.sql } : tab))];
           const keepActive = restoredTabs.some((tab) => tab.id === prefs.activeTabId) ? (prefs.activeTabId as string) : restoredTabs[0].id;
           const activeTab = restoredTabs.find((tab) => tab.id === keepActive);
           set({
@@ -1191,6 +1300,8 @@ export const useApp = create<AppStore>((set, get) => ({
         expandedSchemas,
         tabs,
         activeTabId: tabs.some((tab) => tab.id === get().activeTabId) ? get().activeTabId : tabs[0]?.id ?? 'welcome',
+        // P1-5：连接被删或配置失效时，对应的未结束事务不能再指向旧会话（该连接已不可用）。
+        txByConnection: Object.fromEntries(Object.entries(get().txByConnection).filter(([id]) => !invalidatedIds.has(id))),
         ...(activeRemoved ? { activeConnectionId: connections[0]?.id, agentDatabase: '' } : {}),
       });
       saveUiPrefs({ expandedConnections });
@@ -1262,6 +1373,7 @@ export const useApp = create<AppStore>((set, get) => ({
       connectionId: connId,
       database: database ?? (selectedDatabase || conn?.database),
       sql: sql ?? '',
+      savedSql: sql ?? '',
     };
     set((s) => ({ tabs: [...s.tabs.filter((t) => t.id !== 'welcome'), tab], activeTabId: id, activeConnectionId: connId }));
   },
@@ -1345,22 +1457,66 @@ export const useApp = create<AppStore>((set, get) => ({
   },
 
   closeTab: (id) => {
-    const { tabs, activeTabId } = get();
-    const index = tabs.findIndex((t) => t.id === id);
-    const next = tabs.filter((t) => t.id !== id);
-    if (!next.length) {
-      set({ tabs: [WELCOME], activeTabId: 'welcome' });
-      return;
-    }
-    set({ tabs: next, activeTabId: activeTabId === id ? next[Math.max(0, index - 1)]?.id ?? next[0].id : activeTabId });
+    flushSqlDraft(id);
+    const tab = get().tabs.find((t) => t.id === id);
+    if (!tab) return;
+    if (!isTabDirty(tab)) { finalizeCloseTab(id); return; }
+    void confirmCloseDirty([tab], tr("关闭标签页")).then((discard) => { if (discard) finalizeCloseTab(id); });
   },
 
   closeOtherTabs: (id) => {
-    const keep = get().tabs.find((tab) => tab.id === id) ?? WELCOME;
-    set({ tabs: [keep], activeTabId: keep.id });
+    flushAllSqlDrafts();
+    const tabs = get().tabs;
+    const keep = tabs.find((tab) => tab.id === id) ?? WELCOME;
+    const dirty = tabs.filter((tab) => tab.id !== keep.id && isTabDirty(tab));
+    const commit = () => {
+      const still = get().tabs.find((tab) => tab.id === keep.id) ?? WELCOME;
+      set({ tabs: [still], activeTabId: still.id });
+    };
+    if (!dirty.length) { commit(); return; }
+    void confirmCloseDirty(dirty, tr("关闭其它")).then((discard) => { if (discard) commit(); });
   },
 
-  closeAllTabs: () => set({ tabs: [WELCOME], activeTabId: 'welcome' }),
+  closeAllTabs: () => {
+    flushAllSqlDrafts();
+    const dirty = get().tabs.filter(isTabDirty);
+    const commit = () => set({ tabs: [WELCOME], activeTabId: 'welcome' });
+    if (!dirty.length) { commit(); return; }
+    void confirmCloseDirty(dirty, tr("关闭全部")).then((discard) => { if (discard) commit(); });
+  },
+
+  beginTransaction: async (connectionId, database) => {
+    if (get().txByConnection[connectionId] || txBeginPending.has(connectionId)) return;
+    txBeginPending.add(connectionId);
+    const sessionId = `${connectionId}:${Date.now()}`;
+    try {
+      await api.beginTransaction({ connectionId, sessionId, database });
+      set((s) => ({ txByConnection: { ...s.txByConnection, [connectionId]: { sessionId, connectionId, database, startedAt: Date.now() } } }));
+      get().notify('info', tr("事务已开启"), tr("提交前数据不会落库"));
+    } catch (err: any) {
+      get().notify('error', tr("开启事务失败"), err?.message);
+    } finally {
+      txBeginPending.delete(connectionId);
+    }
+  },
+
+  finishTransaction: async (connectionId, mode) => {
+    const tx = get().txByConnection[connectionId];
+    if (!tx) return;
+    try {
+      if (mode === 'commit') await api.commitTransaction({ sessionId: tx.sessionId });
+      else await api.rollbackTransaction({ sessionId: tx.sessionId });
+      set((s) => {
+        const txByConnection = { ...s.txByConnection };
+        delete txByConnection[connectionId];
+        return { txByConnection };
+      });
+      get().notify('success', mode === 'commit' ? tr("事务已提交") : tr("事务已回滚"), '');
+      void get().loadSchema(connectionId, true, tx.database).catch(() => undefined);
+    } catch (err: any) {
+      get().notify('error', mode === 'commit' ? tr("提交失败") : tr("回滚失败"), err?.message);
+    }
+  },
 
   setActiveTab: (id) => {
     const tab = get().tabs.find((t) => t.id === id);
@@ -2440,14 +2596,6 @@ export const useApp = create<AppStore>((set, get) => ({
 useApp.subscribe((state, previous) => {
   const next = pendingApprovalCount(state);
   if (next !== pendingApprovalCount(previous)) reportApprovalAttention(next);
-});
-// §8.1 标签页持久化（docs/36 翻案 docs/28 F1）：tabs 引用变化即节流落盘。
-// 走订阅而不是逐个 open*/close* 手动写：删连接清理（syncConnectionsFromEvent）等
-// 所有改 tabs 的路径自动被覆盖，不会漏。
-useApp.subscribe((state, previous) => {
-  if (state.tabs !== previous.tabs || state.activeTabId !== previous.activeTabId) {
-    schedulePersistTabs(state.tabs, state.activeTabId);
-  }
 });
 // §8.1 标签页持久化（docs/36 翻案 docs/28 F1）：tabs 引用变化即节流落盘。
 // 走订阅而不是逐个 open*/close* 手动写：删连接清理（syncConnectionsFromEvent）等

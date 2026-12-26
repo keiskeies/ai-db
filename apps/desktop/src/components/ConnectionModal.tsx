@@ -526,7 +526,7 @@ function ConnectionForm({ editor }: { editor: ConnectionEditorState }) {
           </div>
           <div className="field full">
             <label className="checkbox">
-              <input type="checkbox" checked={readonly} onChange={(e) => setReadonly(e.target.checked)} data-testid="connection-readonly" /> {t('readonly')}{tr("（服务端强制，Agent 同样受限） ")}</label>
+              <input type="checkbox" checked={readonly} onChange={(e) => setReadonly(e.target.checked)} data-testid="connection-readonly" /> {t('readonly')}{' '}{tr("（服务端强制，Agent 同样受限） ").trim()}</label>
           </div>
           <div className="field full">
             <label>{t('maskColumns')}</label>

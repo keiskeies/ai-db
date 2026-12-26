@@ -197,8 +197,10 @@ test('buildKeysetWhere emits single- and multi-column cursors per dialect', () =
   assert.equal(buildKeysetWhere('postgresql', ['id'], ['desc'], [9]), '"id" < 9');
   // 字符串键值加引号，单引号翻倍转义
   assert.equal(buildKeysetWhere('mysql', ['name'], ['asc'], ["O'Brien"]), "`name` > 'O''Brien'");
-  // NULL 键值 → IS NULL 比较
-  assert.equal(buildKeysetWhere('sqlite', ['id'], ['asc'], [null]), '"id" > NULL');
+  // P1-9：NULL 键值没有可靠的三值逻辑比较，整体返回 null 让调用方回退 offset
+  assert.equal(buildKeysetWhere('sqlite', ['id'], ['asc'], [null]), null);
+  assert.equal(buildKeysetWhere('mysql', ['region', 'id'], ['asc', 'asc'], ['AP', null]), null);
+  assert.equal(buildKeysetWhere('sqlite', ['id'], ['asc'], []), null);
   // 复合主键 (region, id) 升序：行值游标展开成 OR 组（term0 先，term1 后）
   assert.equal(
     buildKeysetWhere('mysql', ['region', 'id'], ['asc', 'asc'], ['AP', 7]),

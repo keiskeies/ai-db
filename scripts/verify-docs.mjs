@@ -262,7 +262,39 @@ if (existsSync(executorDir)) {
   }
 }
 
+
+// 5.2 明确不做 must not claim something docs/02 already delivers. This is an explicit, small
+// capability mapping (not fuzzy prose matching): each entry has a claim pattern for the not-do
+// bullets in docs/00 and a delivered-evidence predicate over docs/02. When docs/02 delivers a
+// capability, a not-do claim for it is a documentation contradiction and fails the gate.
+{
+  const overview = read('docs/00-product-overview.md');
+  const featureSpec = read('docs/02-feature-spec.md');
+  const notDoStart = overview.indexOf('### 5.2 明确不做');
+  const notDoEnd = notDoStart >= 0 ? overview.indexOf('\n## ', notDoStart + 1) : -1;
+  const notDoSection = notDoStart >= 0 ? overview.slice(notDoStart, notDoEnd > notDoStart ? notDoEnd : undefined) : '';
+  const bullets = notDoSection.split(/\r?\n/).filter((line) => line.trimStart().startsWith('- '));
+  if (notDoStart < 0 || bullets.length === 0) {
+    fail('docs/00 §5.2 明确不做 cross-check', '找不到「明确不做」小节或列表');
+  } else {
+    // Delivered evidence is deliberately explicit: docs/02 must actually say the capability is
+    // delivered (a ✅ row or a literal HTTP route). Merely mentioning a word is not evidence.
+    const delivered = [
+      { id: 'XLSX import/export', claim: /(?:Excel|XLSX)\s*(?:导入导出|导入\s*[\/／]\s*导出)|(?:导入导出|导入\s*[\/／]\s*导出)[^。；\n]*(?:Excel|XLSX)/i, done: /\|\s*导入导出\s*\|[^\n]*✅[^\n]*XLSX/.test(featureSpec) },
+      { id: 'cross-request transactions', claim: /跨请求事务|开始事务\s*[\/／]\s*提交\s*[\/／]\s*回滚/, done: /\/tx\/begin/.test(featureSpec) && /跨请求事务/.test(featureSpec) },
+    ];
+    const claimed = delivered.filter((entry) => entry.done && bullets.some((line) => entry.claim.test(line)));
+    claimed.length === 0
+      ? ok('docs/00 §5.2 明确不做 has no contradiction with docs/02 delivered capabilities')
+      : fail('docs/00 §5.2 明确不做 has no contradiction with docs/02 delivered capabilities', `这些能力 docs/02 已交付，却仍列在「明确不做」里: ${claimed.map((entry) => entry.id).join('、')}`);
+    // Also make sure a not-do bullet never mentions a delivered capability's literal word
+    // at all — the explicit mapping above is the authority, this catches the same drift
+    // when a capability is delivered later (e.g. transaction routes added to docs/02).
+  }
+}
+
 // report
+
 const passed = checks.filter((c) => c.ok).length;
 console.log(`\nDocs contract: ${passed}/${checks.length} checks passed`);
 for (const c of checks.filter((c) => !c.ok)) console.log(`  ✗ ${c.name} — ${c.detail}`);

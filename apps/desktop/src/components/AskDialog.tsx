@@ -1,6 +1,7 @@
 import { AlertTriangle } from 'lucide-react';
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useId, useRef, useSyncExternalStore } from 'react';
 import { t as tr } from '../i18n';
+import { useDialogFocus } from './ui';
 
 /**
  * 应用自己的确认/输入弹层。window.confirm/prompt 由系统绘制：底色、字体、
@@ -81,18 +82,23 @@ export function askPrompt(options: string | PromptOptions): Promise<string | nul
 export function AskHost() {
   const state = useSyncExternalStore(subscribe, snapshot);
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const baseId = useId();
+  const titleId = `${baseId}-title`;
+  const messageId = `${baseId}-message`;
 
-  useEffect(() => {
-    if (!state) return;
-    if (state.kind === 'prompt') inputRef.current?.focus();
-    else confirmRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') settle(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [state?.id]);
+  useDialogFocus(formRef, state !== null, {
+    onEscape: () => settle(null),
+    resetKey: state?.id ?? null,
+    initialFocus: () => {
+      if (state?.kind === 'prompt') return inputRef.current;
+      // 破坏性确认默认落在「取消」上，避免回车误删。
+      if (state?.danger) return cancelRef.current;
+      return confirmRef.current;
+    },
+  });
 
   if (!state) return null;
   const submit = () => settle(state.kind === 'prompt' ? (inputRef.current?.value ?? '') : 'ok');
@@ -100,9 +106,12 @@ export function AskHost() {
   return (
     <div className="overlay ask" onMouseDown={(e) => e.target === e.currentTarget && settle(null)} data-testid="ask-dialog">
       <form
+        ref={formRef}
+        tabIndex={-1}
         className={`modal ask-modal ${state.danger ? 'danger' : ''}`}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={state.title ? titleId : messageId}
         onSubmit={(e) => {
           e.preventDefault();
           submit();
@@ -111,8 +120,8 @@ export function AskHost() {
         <div className="ask-body">
           {state.danger ? <span className="ask-icon"><AlertTriangle size={16} /></span> : null}
           <div className="ask-text">
-            {state.title ? <h2>{state.title}</h2> : null}
-            <p className="ask-message">{state.message}</p>
+            {state.title ? <h2 id={titleId}>{state.title}</h2> : null}
+            <p id={messageId} className="ask-message">{state.message}</p>
             {state.detail ? <p className="ask-detail">{state.detail}</p> : null}
             {state.kind === 'prompt' ? (
               <input
@@ -126,7 +135,7 @@ export function AskHost() {
           </div>
         </div>
         <div className="modal-foot">
-          <button type="button" className="btn" data-testid="ask-cancel" onClick={() => settle(null)}>
+          <button ref={cancelRef} type="button" className="btn" data-testid="ask-cancel" onClick={() => settle(null)}>
             {state.cancelLabel ?? tr("取消")}
           </button>
           <button ref={confirmRef} type="submit" className={`btn ${state.danger ? 'danger' : 'primary'}`} data-testid="ask-confirm">

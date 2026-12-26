@@ -298,7 +298,7 @@ export interface QueryResult {
 | POST | `/backups/:id/restore` | 从备份恢复 |
 | POST | `/query` | `{connectionId, database?, sql, limit?, offset?, mode?}` → QueryResult。SQL 连接执行 SQL；MongoDB 为 JSON MQL；Redis 为单条命令；Cassandra/ScyllaDB 为 CQL；Qdrant/Milvus/Weaviate 为 JSON 向量查询；Elasticsearch/OpenSearch 为 JSON `_search` 请求 |
 | POST | `/vector/search` | `{connectionId, database?, collection, field?, vector?, text?, topK?, filter?}` → `{result}`；pgvector 需 field，Qdrant/Milvus 可选命名向量；text 走 Embedding |
-| GET | `/data` | `?connectionId&database&table&limit&offset&orderBy&orderDir&where&count`；`orderBy=a,b&orderDir=asc,desc` 为多列排序（最多 4 列）；不传排序时按主键升序分页；`count=0` 跳过全表 COUNT 并回 `total:-1`（客户端缓存静默刷新时复用已知总数） |
+| GET | `/data` | `?connectionId&database&table&limit&offset&orderBy&orderDir&where&count`；`orderBy=a,b&orderDir=asc,desc` 为多列排序（最多 4 列）；不传排序时按主键升序分页；`count=0` 跳过全表 COUNT 并回 `total:-1`（调用方自行决定是否显示总数；桌面端已不再用它做缓存刷新，revalidate 仍带 COUNT 校准行数） |
 | POST | `/rows` | `{op:'insert'|'insertMany'|'update'|'delete'|'deleteMany', values?/rows?/key?/keys?}`；未知列返回 `UNKNOWN_COLUMN`，更新/删除必须使用完整主键（否则 `KEY_NOT_PRIMARY` / 无主键 `NO_PRIMARY_KEY`） |
 | POST | `/ddl/preview` | 结构化变更 → `{statements: string[]}` |
 | POST | `/ddl/execute` | 执行 DDL（审批由 Agent 层负责；手工执行由 UI 确认） |
@@ -380,7 +380,7 @@ export interface QueryResult {
 
 ### 3.1 认证
 - 桌面：Electron 主进程启动内嵌 Bridge 并注入随机会话 token，仅经 IPC 传给渲染层内存；浏览器访问需显式配置 Bearer token。请求头均为 `Authorization: Bearer`。
-- 移动：配对得到的设备 token（数据库仅存 SHA-256）；桥重启仍有效；可吊销。默认无连接访问权，管理员需在设备权限中逐项授权；Agent 仅允许 `readonly` / `ask` 模式。
+- 移动：配对得到的设备 token（数据库仅存 SHA-256）；桥重启仍有效；可吊销。默认无连接访问权，管理员需在设备权限中逐项授权；Agent 仅允许 `readonly` / `ask` 模式。数据接口按连接的 `readonly` 属性约束：只读连接拒绝写入，非只读连接可经 `/rows`、`/ddl/execute` 等接口读写（授权连接即获得该连接的读写能力，没有逐设备写开关）。`/agent/memories` 按已授权连接过滤（`global` 记忆为共享作用域），记忆写 / 改 / 删同样校验所属连接；`/artifacts` 只返回来源连接全部已授权的产物，无来源信息的宿主产物对设备不可见。
 - CLI（`cli:readonly`）：配对流程同移动端但独立码池；连接列表只回脱敏视图（无 host/凭据/SSH），只能读 schema/表结构与数据，凡带 `body.sql` 的 `/query` `/export` 均逐条校验，写语句直接 `403 READONLY`（含 `--allow-write` 后仍被服务端拒绝）。面向脚本/CI 的凭据永久只读，写能力留给后续受控写 scope。
 - 所有请求写审计（读操作仅记录 query 类）。
 

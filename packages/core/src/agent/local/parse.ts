@@ -202,6 +202,7 @@ const COLUMN_WORDS: Record<string, string> = {
   类型: 'type',
   类别: 'category',
   分类: 'category',
+  品类: 'category',
   渠道: 'channel',
   来源: 'source',
   等级: 'level',
@@ -451,14 +452,33 @@ function dimensionRef(question: string, pool: Pool, main: TableInfo, visible: Ta
     const bridged = bridgeDimension(word, pool, main, visible);
     if (bridged.gap) return bridged;
     if (bridged.ref) return { ref: bridged.ref };
+    // 用户明确说了「按 X 分组」，但 X 对不上任何一列：不能悄悄丢掉分组、回退成整表合计。
+    // 一个不带 GROUP BY 的 SUM 看起来仍是合理数字，却回答的是另一个问题（审计 P2-13）。
     dropped.push(`没有「${word}」这一列`);
-    return {};
+    return { gap: dimensionGap(word, main) };
   }
   if (GROUP_WORDS.test(question)) {
     const picked = pickDimension(main, question, pool.grounding);
     if (picked) return { ref: { table: main.name, column: picked.name } };
+    return {
+      gap: `这句话像是在要分组（「各」「哪些」「分别」之类），但 \`${main.name}\` 里没有能用来分组的维度列。请点明按哪一列分组；如果只是要一个不分组的总数，请直接说「整表合计」。`,
+    };
   }
   return {};
+}
+
+/** 分组维度解析失败时的答复：说清是哪一句没能落地，并给用户一条能走下去的路。 */
+function dimensionGap(word: string, main: TableInfo): string {
+  // 「每条状态各有几行」会把「有几行」当成分组词捉过来：实话说不懂分组词，别把那半句话当列名念给用户。
+  const vague = COUNT_WORDS.test(word) || /^(?:几|多少|什么|哪些|如何|怎么)/.test(word);
+  const head = vague
+    ? '这句话像是在要分组计数，但我没看出要按哪一列分组——也不会拿不分组的整表合计来冒充这个结果。'
+    : `我没能把「${word}」对应到可用的列，所以不能按它分组——也不会拿不分组的整表合计来冒充这个结果。`;
+  return [
+    head,
+    `请写明要按哪一列分组（可先问「看看 ${main.name} 的表结构」找列名）；如果你确实只要整表合计，就说「整表合计」。`,
+    `离线演示模型只按列名做规则匹配，配置云端模型后能理解更自由的说法。`,
+  ].join('\n\n');
 }
 
 const VALUE_EQ_CN = /([^，,。；;\s]{0,12})(?:为|是|等于)\s*([^，,。；;]{1,20})/;

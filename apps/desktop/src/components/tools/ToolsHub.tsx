@@ -1,4 +1,4 @@
-import { createElement, lazy, Suspense, useEffect, useState } from 'react';
+import { createElement, lazy, Suspense, useId, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BarChart3,
@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../store';
+import { useDialogFocus } from '../ui';
 import { t as tr } from '../../i18n';
 
 // 14 个工具面板体量差很多（数据流处理、结构对比都是千行级），按选中项取。
@@ -62,27 +63,22 @@ export function ToolsHub() {
   const openTools = useApp((s) => s.openTools);
   const close = useApp((s) => s.closeTools);
   const [query, setQuery] = useState('');
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, close]);
+  useDialogFocus(panelRef, open, { onEscape: close });
 
   if (!open) return null;
   const visible = TOOL_LIST.filter((tool) => !query || `${tool.label}${tool.desc}`.toLowerCase().includes(query.toLowerCase()));
 
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="modal wide tools-modal" role="dialog" aria-modal="true">
+      <div ref={panelRef} tabIndex={-1} className="modal wide tools-modal" role="dialog" aria-modal="true" aria-labelledby={titleId}>
         <div className="modal-head">
-          <h2>
+          <h2 id={titleId}>
             <Wrench size={15} /> {tr(" 工具箱 ")}<span className="muted" style={{ fontWeight: 400, fontSize: 10.5 }}>{tr("Navicat 式生产力工具")}</span>
           </h2>
-          <button className="icon-btn" onClick={close}><X size={15} /></button>
+          <button className="icon-btn" onClick={close} aria-label={tr("关闭")}><X size={15} /></button>
         </div>
         <div className="tools-layout">
           <div className="tools-nav">

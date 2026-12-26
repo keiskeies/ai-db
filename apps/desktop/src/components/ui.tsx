@@ -22,6 +22,123 @@ import type { Risk } from '@aidb/core';
 import { useApp } from '../store';
 import { t as tr } from '../i18n';
 
+/** 当前打开的 Esc 层栈：最后压入的一层先响应 Escape，后压入的弹层不会被下面的弹层抢走按键。 */
+interface EscLayer {
+  onEscape: () => void;
+  /** 是否接管 Tab 焦点陷阱（仅最上层接管者生效）。 */
+  trapsFocus: boolean;
+  panel: HTMLElement | null;
+}
+const escLayers: EscLayer[] = [];
+const FOCUSABLE =
+  'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
+function topTrapLayer(): EscLayer | null {
+  for (let i = escLayers.length - 1; i >= 0; i -= 1) {
+    if (escLayers[i].trapsFocus) return escLayers[i];
+  }
+  return null;
+}
+
+/**
+ * 非模态弹层（右键菜单等）登记 Esc：只有位于栈顶且没有被内层控件 preventDefault 时才触发。
+ * 冒泡阶段监听，保证已经处理了 Escape 的组合框/输入框（preventDefault）不会被整层关闭。
+ */
+export function useEscLayer(active: boolean, onEscape: () => void) {
+  const handlerRef = useRef(onEscape);
+  handlerRef.current = onEscape;
+  useEffect(() => {
+    if (!active) return;
+    const layer: EscLayer = { onEscape: () => handlerRef.current(), trapsFocus: false, panel: null };
+    escLayers.push(layer);
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (escLayers[escLayers.length - 1] !== layer) return;
+      event.preventDefault();
+      layer.onEscape();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const index = escLayers.indexOf(layer);
+      if (index >= 0) escLayers.splice(index, 1);
+    };
+  }, [active]);
+}
+
+/**
+ * 模态弹层的焦点与 Esc 管理：
+ * - Esc 只关闭最上层弹层；内层控件 preventDefault（例如 Select 收起自己的菜单）时本层不关闭；
+ * - Tab/Shift+Tab 在弹层内循环，焦点不会漏到背景（嵌套弹层时只有最上层弹层接管）；
+ * - 打开时保留组件 autoFocus / 已经落进弹层的焦点，否则聚焦 initialFocus 指定的控件，再退到第一个可聚焦控件；
+ * - 关闭时把焦点还给打开前的元素。
+ */
+export function useDialogFocus(
+  panelRef: { current: HTMLElement | null },
+  active: boolean,
+  options: { onEscape: () => void; resetKey?: string | number | null; initialFocus?: () => HTMLElement | null },
+) {
+  const escapeRef = useRef(options.onEscape);
+  escapeRef.current = options.onEscape;
+  const initialFocusRef = useRef(options.initialFocus);
+  initialFocusRef.current = options.initialFocus;
+  const resetKey = options.resetKey;
+  const lastResetRef = useRef(resetKey);
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!active || !panel) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const layer: EscLayer = { onEscape: () => escapeRef.current(), trapsFocus: true, panel };
+    escLayers.push(layer);
+    const focusable = () =>
+      Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.getClientRects().length > 0);
+    // 同一个弹层里换了一条新的确认（resetKey 改变）时要把焦点放回新弹层的初始位置；
+    // 初次打开则保留 React autoFocus 已经落下的焦点，否则才主动聚焦 initialFocus / 第一个控件。
+    const resetChanged = lastResetRef.current !== resetKey;
+    lastResetRef.current = resetKey;
+    if (resetChanged || !panel.contains(document.activeElement)) {
+      const preferred = initialFocusRef.current?.();
+      (preferred ?? focusable()[0] ?? panel).focus();
+    }
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (event.defaultPrevented) return;
+        if (escLayers[escLayers.length - 1] !== layer) return;
+        event.preventDefault();
+        layer.onEscape();
+        return;
+      }
+      if (event.key !== 'Tab' || topTrapLayer() !== layer) return;
+      const list = focusable();
+      if (!list.length) {
+        event.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = list[0];
+      const last = list[list.length - 1];
+      const current = document.activeElement as HTMLElement | null;
+      if (!current || !panel.contains(current)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && (current === first || current === panel)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && current === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const index = escLayers.indexOf(layer);
+      if (index >= 0) escLayers.splice(index, 1);
+      if (previous?.isConnected) previous.focus?.();
+    };
+  }, [active, resetKey]);
+}
+
 export function Modal({
   title,
   children,
@@ -41,51 +158,26 @@ export function Modal({
   icon?: ReactNode;
   testId?: string;
 }) {
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const panelRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    const focusable = () =>
-      panelRef.current?.querySelectorAll<HTMLElement>(
-        'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
-      ) ?? [];
-    // 打开时把焦点放进弹窗：优先第一个可聚焦控件，兜底面板本身
-    const items = focusable();
-    (items[0] ?? panelRef.current)?.focus();
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') onCloseRef.current();
-      // Tab 焦点陷阱：在弹窗内可聚焦控件间循环，避免焦点漏到背景
-      if (event.key === 'Tab') {
-        const list = focusable();
-        if (!list.length) return;
-        const first = list[0];
-        const last = list[list.length - 1];
-        const active = document.activeElement;
-        if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      previous?.focus?.();
-    };
-  }, []);
+  const titleId = useId();
+  useDialogFocus(panelRef, true, { onEscape: onClose });
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={panelRef} tabIndex={-1} className={`modal ${wide ? 'wide' : ''} ${className}`} role="dialog" aria-modal="true" data-testid={testId}>
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        className={`modal ${wide ? 'wide' : ''} ${className}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        data-testid={testId}
+      >
         <div className="modal-head">
-          <h2>
+          <h2 id={titleId}>
             {icon}
             {title}
           </h2>
-          <button className="icon-btn" onClick={onClose} aria-label="close">
+          <button className="icon-btn" onClick={onClose} aria-label={tr("关闭")}>
             <X size={15} />
           </button>
         </div>
@@ -212,6 +304,14 @@ export function Select({ value: rawValue, onChange, children, className = '', st
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Esc 分层：有搜索框时由菜单自己的 onKeyDown 处理（preventDefault 后本层不触发）；
+  // 不带搜索框的 Select 焦点留在触发按钮上，菜单的 onKeyDown 收不到 Esc，
+  // 必须登记为独立一层，否则会一路冒泡把外层弹窗一起关掉。
+  useEscLayer(open, () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  });
 
   // 选项一多就自带匹配搜索：按选项文本或 value 做子串过滤（不区分大小写）
   const showSearch = search !== false && items.length >= 8;
@@ -721,7 +821,8 @@ function useToastAnnouncements(): { assertive: string; polite: string } {
   const last = toasts[toasts.length - 1];
   const announced = useRef<{ id: string; text: string } | null>(null);
   if (last && announced.current?.id !== last.id) {
-    announced.current = { id: last.id, text: [last.message, last.detail].filter(Boolean).join('，') };
+    // P3-2：detail 常是驱动返回的英文原文，用全角逗号直接拼成一句会中英混排；用冒号分隔更清楚。
+    announced.current = { id: last.id, text: [last.message, last.detail].filter(Boolean).join(': ') };
   }
   // last 为空时两边 id 同为 undefined 会误判相等，ref 还是 null 就 .text 崩溃（首帧零 toast 必现）。
   const current = last && announced.current?.id === last.id ? announced.current.text : '';

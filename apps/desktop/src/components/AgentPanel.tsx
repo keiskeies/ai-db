@@ -2384,9 +2384,13 @@ export function AgentPanel() {
 
   if (!agentOpen) return null;
 
-  const activeModelLabel =
-    modelOptions.find((item) => item.configId === settings.agent.activeModelId && item.model === settings.agent.model)?.label ??
-    settings.agent.model;
+  // 与菜单里的选中项同一口径：activeModelId 缺省时按第一份配置算。
+  const activeModelOption = modelOptions[activeModelIndex];
+  // 离线演示模型不是真实 LLM：不给它显示配置里遗留的模型 ID（默认就是 claude-…），
+  // 否则用户会以为数字出自那个模型（审计 P2-13）。
+  const activeModelLabel = activeModelOffline
+    ? tr("离线演示模型")
+    : activeModelOption?.label ?? (settings.agent.provider === 'local' || settings.agent.preset === 'local' ? tr("离线演示模型") : settings.agent.model);
   /** 未单独选档位时显示 Default：不下发推理参数，用服务商自己的默认。 */
   const tierLabel = settings.agent.reasoningTier ?? 'Default';
   const modeLabel = MODE_OPTIONS.find((m) => m.value === agentMode);
@@ -3105,7 +3109,7 @@ export function AgentPanel() {
                                       textareaRef.current?.focus();
                                     }}
                                   >
-                                    <span className="truncate">{item.label}</span>
+                                    <span className="truncate">{item.offline ? tr("离线演示模型") : item.label}</span>
                                     {item.traits.length ? (
                                       <span className="model-traits" data-testid="agent-model-traits">
                                         {item.traits.map((trait) => (

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { secondsLeft, useNow } from '../lib/pairingCountdown';
 import {
@@ -56,7 +56,7 @@ import { api, TOKEN } from '../lib/api';import { formatBytes, formatRelative } f
 import { desktopBridge, type BridgeBindMode, type BridgeLanInfo, type RemoteAccessInfo } from '../lib/desktop';
 import { useApp, type SettingsTab } from '../store';
 import { LOCALES } from '../i18n';
-import { Option, RiskBadge, SecretInput, Select } from './ui';
+import { Option, RiskBadge, SecretInput, Select, useDialogFocus } from './ui';
 import { askConfirm } from './AskDialog';
 import { SkillsTool } from './tools/SkillsTool';
 import { WebSearchTool } from './tools/WebSearchTool';
@@ -166,17 +166,9 @@ export function SettingsModal() {
     setForm(settings);
   }, [open, settings, loadDevices]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, setOpen]);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useDialogFocus(panelRef, open, { onEscape: () => setOpen(false) });
 
   useEffect(() => {
     if (!open || tab !== 'data') return;
@@ -729,12 +721,12 @@ export function SettingsModal() {
 
   return (
     <div className="overlay" style={approvalPending ? { zIndex: 80 } : undefined} onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
-      <div className="modal wide settings-modal" role="dialog" aria-modal="true" style={{ height: 'min(740px, 90vh)' }}>
+      <div ref={panelRef} tabIndex={-1} className="modal wide settings-modal" role="dialog" aria-modal="true" aria-labelledby={titleId} style={{ height: 'min(740px, 90vh)' }}>
         <div className="modal-head">
-          <h2>
+          <h2 id={titleId}>
             <Settings2 size={15} /> {t('settings')}
           </h2>
-          <button className="icon-btn" onClick={() => setOpen(false)}>
+          <button className="icon-btn" onClick={() => setOpen(false)} aria-label={t('close')}>
             ×
           </button>
         </div>

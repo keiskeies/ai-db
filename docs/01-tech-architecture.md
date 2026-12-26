@@ -194,7 +194,7 @@ Electron 打包配置集中在 `apps/desktop/electron-builder.yml`；Bridge 以 
 |---|---|---|
 | Node 内置 SQLite 标记 experimental / Electron Node 版本过低 | 桌面无法启动 Bridge | 桌面锁定 Electron 45（Node 24.22）；已在真实打包产物验证；必要时切 better-sqlite3 |
 | Electron 体积大 | 分发 | 文档说明；后续评估 Tauri sidecar |
-| 移动端连数据库网络受限 | 核心价值受限 | Bridge 远程模式 + 只读体验库；企业内网部署 |
+| 移动端连数据库网络受限 | 核心价值受限 | Bridge 远程模式 + 移动端查询（无本地数据库引擎，需可达 Bridge）；企业内网部署 |
 | 无 API Key | Agent 无法真实推理 | 离线演示模型 覆盖演示/基础查询；引导配置 |
 | 大库 schema 超上下文 | 成本/质量 | 相关表检索 + 摘要压缩 + 手动 @ 选择 |
 | 破坏性操作误执行 | 数据事故 | 审批 + 备份 + 事务 + 审计（默认 ask） |

@@ -1,9 +1,20 @@
 name: External engine contracts
 
 # Deliberately separate from the normal quality gate and release workflow.
-# Service-backed tests are opt-in so routine PR/push CI stays fast. A successful
-# run for a commit is the evidence of live-engine coverage; wiring alone is not.
+# These suites need Docker service containers, so they never run inside normal
+# push CI; they run on path-filtered pull_request changes to the Gateway/core
+# contract surface (plus manual workflow_dispatch). A successful run for a commit
+# is the evidence of live-engine coverage; wiring alone is not.
 on:
+  pull_request:
+    paths:
+      - 'apps/gateway/src/**'
+      - 'apps/gateway/test/**'
+      - 'packages/core/src/**'
+      - 'scripts/workflows.test.mjs'
+      - '.github/workflows/external-engines.yml'
+      - 'package.json'
+      - 'package-lock.json'
   workflow_dispatch:
 
 permissions:

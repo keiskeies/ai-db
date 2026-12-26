@@ -473,3 +473,59 @@ test('钉不上的口径一律作废：类别不符、列不存在都不编 SQL'
   const noTable = plan('统计各城市的订单金额合计', { tables: twinTables, calibers: [caliber({ kind: 'metric', label: '金额', table: 'logs', column: 'amount' })] });
   assert.equal(noTable.compiled!.sql.includes('"logs"."amount"'), false);
 });
+
+// ---- P2-13：离线演示模型的口径边界 —— 分组认不出就明说，不拿整表合计冒充 ----
+
+const products: TableInfo = {
+  name: 'products',
+  type: 'table',
+  columns: [
+    { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true },
+    { name: 'name', type: 'TEXT', nullable: false, primaryKey: false },
+    { name: 'category', type: 'TEXT', nullable: false, primaryKey: false },
+    { name: 'price_cents', type: 'INTEGER', nullable: false, primaryKey: false },
+    { name: 'stock', type: 'INTEGER', nullable: false, primaryKey: false },
+  ],
+};
+
+test('a Chinese dimension synonym still groups (品类 -> category)', () => {
+  const result = plan('统计 products 各品类 price_cents 总和', { tables: [products] });
+  assert.equal(result.status, 'ready');
+  assert.match(result.compiled!.sql, /GROUP BY "category"/);
+  assert.match(result.compiled!.sql, /SUM\("price_cents"\)/);
+});
+
+test('an unresolvable grouping dimension is a gap, not a silent whole-table SUM', () => {
+  for (const question of ['按品牌统计 products 的 price_cents 总和', 'products 各品牌 price_cents 总和']) {
+    const result = plan(question, { tables: [products] });
+    assert.equal(result.status, 'gap', question);
+    assert.equal(result.compiled, undefined, question);
+    assert.match(result.gap!, /品牌/);
+    assert.match(result.gap!, /不能按它分组|没看出要按哪一列分组/);
+    assert.match(result.gap!, /整表合计/);
+  }
+});
+
+test('a grouping word with no usable dimension is a gap as well', () => {
+  const result = plan('orders 每条状态各有几行');
+  assert.equal(result.status, 'gap');
+  assert.match(result.gap!, /分组/);
+  assert.equal(result.compiled, undefined);
+});
+
+test('a scalar aggregate has no meaningless ORDER BY', () => {
+  const count = plan('orders 有多少行');
+  assert.equal(count.status, 'ready');
+  assert.match(count.compiled!.sql, /^SELECT COUNT\(\*\) AS "value" FROM "orders"/);
+  assert.equal(count.compiled!.sql.includes('ORDER BY'), false);
+
+  const sum = plan('统计 orders 的金额合计');
+  assert.equal(sum.status, 'ready');
+  assert.equal(sum.compiled!.sql.includes('ORDER BY'), false);
+  assert.match(sum.compiled!.sql, /SUM\("amount_cents"\)/);
+
+  // 有分组的查询照旧按值降序：编译器默认没被这条规则误伤。
+  const grouped = plan('按 status 统计订单金额合计');
+  assert.equal(grouped.status, 'ready');
+  assert.match(grouped.compiled!.sql, /GROUP BY "status" ORDER BY "value" DESC LIMIT 20/);
+});

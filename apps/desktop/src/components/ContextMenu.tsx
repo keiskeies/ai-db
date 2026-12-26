@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useApp } from '../store';
+import { useEscLayer } from './ui';
 
 /**
  * 全局右键菜单宿主：所有区域共用一份，样式与交互只有一处。
@@ -10,6 +11,9 @@ export function ContextMenuHost() {
   const close = useApp((s) => s.closeContextMenu);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x: 0, y: 0 });
+
+  // Esc 与其它弹层共用后进先出的栈：内层对话框开着时不会误关它下面的菜单。
+  useEscLayer(Boolean(menu), close);
 
   useEffect(() => {
     setPos({ x: menu?.x ?? 0, y: menu?.y ?? 0 });
@@ -30,15 +34,10 @@ export function ContextMenuHost() {
       if (ref.current?.contains(event.target as Node)) return;
       close();
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
     window.addEventListener('mousedown', onPointer);
-    window.addEventListener('keydown', onKey);
     window.addEventListener('blur', close);
     return () => {
       window.removeEventListener('mousedown', onPointer);
-      window.removeEventListener('keydown', onKey);
       window.removeEventListener('blur', close);
     };
   }, [menu, close]);

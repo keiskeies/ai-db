@@ -85,8 +85,8 @@ interface ImportDraft {
 /**
  * 表数据页缓存：DataView 在页签切换时整体卸载重挂，
  * 行数据原本只活在组件局部 state 里，切回就整页 loading 重新查询。
- * 这个模块级 LRU 让「切回即秒开」：首帧直接渲染缓存，后台用 count=0（跳过全表
- * COUNT，总数复用已知值）静默 revalidate，成功替换、失败保留缓存并在页脚提示。
+ * 这个模块级 LRU 让「切回即秒开」：首帧直接渲染缓存，后台用相同条件的完整查询
+ * （含 COUNT，总数一并刷新）静默 revalidate，成功替换、失败保留缓存并在页脚提示。
  * 容量 12 页（每页几十到几百行，量级可控），访问即提升为最新。
  */
 const PAGE_CACHE_LIMIT = 12;
@@ -174,8 +174,8 @@ export function DataView({ tab }: { tab: DataTab }) {
     useApp.getState().filterStates[columnKey]?.applied ?? '',
   );
   // 切表首帧仍展示整页 loading 而非直接甩缓存：加载指示是「已切换并重载」的可见反馈。
-  // 缓存的价值在别处：revalidate 走 count=0 跳过全表 COUNT（loading 因此只闪一下）、
-  // 总数沿用旧值、请求失败时回退旧数据并在页脚标注过期。
+  // 缓存的价值在别处：revalidate 直接用缓存行先渲染（loading 因此只闪一下）、
+  // 请求带 COUNT 校准总数，失败时保留缓存数据并在页脚标注过期。
   const [page, setPage] = useState<DataPage | null>(() => cacheGet(initialCacheKey));
   const [loading, setLoading] = useState(true);
   // 「切换中」= 本组件挂载后的第一次 load 尚未落地；仅它触发整页 loading 遮蔽网格，
@@ -194,8 +194,13 @@ export function DataView({ tab }: { tab: DataTab }) {
   const [moreRows, setMoreRows] = useState<unknown[][]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const moreSeq = useRef(0);
+  // state 是异步的：双击「加载更多」时仅靠 loadingMore 判断会发两次请求，用 ref 做同步闸门。
+  const loadingMoreRef = useRef(false);
 
   // docs/28 B4.1：从某页结果取「末行主键」作为下一页的 after 游标。
+  // 任一主键值为 null/undefined 时不产生游标（P1-9）：服务端 /data 遇到这类主键的游标会
+  // 整体退回 offset 分页，而 loadMore 只传 after 不传 offset，等于从第一页重新取并重复追加。
+  // 返回 null 会让 cursorRef 为 null、禁用「加载更多」，宁可不续读也不重复追加。
   const pkOfLastRow = (result: DataPage): Record<string, unknown> | null => {
     const pks = result.pkColumns;
     if (!pks?.length) return null;
@@ -206,7 +211,9 @@ export function DataView({ tab }: { tab: DataTab }) {
     for (const pk of pks) {
       const idx = columns.findIndex((c) => c.name === pk);
       if (idx === -1) return null;
-      cursor[pk] = last[idx];
+      const value = last[idx];
+      if (value === null || value === undefined) return null;
+      cursor[pk] = value;
     }
     return cursor;
   };
@@ -236,6 +243,9 @@ export function DataView({ tab }: { tab: DataTab }) {
   const [replaceDraft, setReplaceDraft] = useState({ column: '', find: '', replace: '', scoped: true });
   const [replacePreview, setReplacePreview] = useState<number | null>(null);
   const [replaceBusy, setReplaceBusy] = useState(false);
+  // 预览 → 确认 → 写入期间同步持锁：state 更新是异步的，且确认框打开时 Esc/关闭按钮
+  // 可能关闭弹窗，ref 保证流程不被重入或被改到一半的草稿打断（P0-1）。
+  const replaceBusyRef = useRef(false);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [filterOpen, setFilterOpen] = useState(false);
@@ -267,12 +277,16 @@ export function DataView({ tab }: { tab: DataTab }) {
 
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
+    // 重新 load 会让在途的「加载更多」结果失效，并复位它的 loading 态，避免旧筛选的后续页拼到新结果上。
+    moreSeq.current += 1;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
     setLoading(true);
     setError(null);
     setMoreRows([]);
     cursorRef.current = null;
-    // 命中缓存 = 后台静默 revalidate：带 count=0 让网关跳过全表 COUNT（大表上它是主要
-    // 耗时，docs/28 B4 的同一结论），总数沿用已知值；写操作会作废缓存，下次重新统计。
+    // 命中缓存 = 后台静默 revalidate：仍发送带 COUNT 的同一查询，保证他人/别处改动后的
+    // 总行数也是新的；旧实现用 count=0 并沿用缓存 total，行数会长期停在旧值（P2-3）。
     const key = pageCacheKey(tab.connectionId, tab.database, tab.table, limit, offset, sorts, where);
     const cached = cacheGet(key);
     const hadCache = cached !== null;
@@ -286,14 +300,11 @@ export function DataView({ tab }: { tab: DataTab }) {
         orderBy: sorts.length ? sorts.map((sort) => sort.column).join(',') : undefined,
         orderDir: sorts.length ? sorts.map((sort) => sort.dir).join(',') : undefined,
         where: where || undefined,
-        count: hadCache ? false : undefined,
       });
       if (seq !== loadSeq.current) return;
-      // count=0 时网关回 total:-1（未统计），沿用缓存总数，页脚不会闪成 0。
-      const merged: DataPage = result.total < 0 && cached ? { ...result, total: cached.total } : result;
       setStale(false);
-      setPage(merged);
-      cachePut(key, merged);
+      setPage(result);
+      cachePut(key, result);
       // 首屏用 OFFSET，但键集深分页前进时改用游标（loadMore）。首屏游标 = 本页末行主键。
       if (result.keyset && result.pkColumns?.length && result.batch.sets[0]?.rows.length) {
         cursorRef.current = pkOfLastRow(result);
@@ -318,7 +329,8 @@ export function DataView({ tab }: { tab: DataTab }) {
   // docs/28 B4.1：键集「加载更多」。从上一页末行主键继续，只扫 limit 行；累积到 moreRows。
   const loadMore = useCallback(async () => {
     const cursor = cursorRef.current;
-    if (!cursor || loadingMore) return;
+    if (!cursor || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
     const seq = ++moreSeq.current;
     setLoadingMore(true);
     try {
@@ -341,13 +353,18 @@ export function DataView({ tab }: { tab: DataTab }) {
       } else {
         cursorRef.current = nextCursor;
       }
-    } catch {
-      // 追加失败不破坏已显示数据；保持游标，允许再次点「加载更多」。
-      moreSeq.current -= 1;
+    } catch (err: any) {
+      // 追加失败不破坏已显示数据；保持游标，允许再次点「加载更多」。旧实现空 catch 且
+      // moreSeq.current -= 1 让 finally 的 seq 守卫永不成立，按钮永久卡在 loading（P2-1）。
+      if (seq !== moreSeq.current) return;
+      notify('error', tr("加载失败"), err?.message);
     } finally {
-      if (seq === moreSeq.current) setLoadingMore(false);
+      if (seq === moreSeq.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
-  }, [tab.connectionId, tab.table, tab.database, limit, where, loadingMore]);
+  }, [tab.connectionId, tab.table, tab.database, limit, where]);
 
   useEffect(() => {
     void load();
@@ -610,7 +627,8 @@ export function DataView({ tab }: { tab: DataTab }) {
       notify('warning', tr("所选行缺少主键，无法安全批量删除"));
       return;
     }
-    if (!(await askConfirm({ message: tr("删除所选 {0} 行？", [keys.length]), detail: tr("此操作不可恢复。"), danger: true, confirmLabel: tr("删除") }))) return;
+    // P1-15：单行与多行各用合适文案；英文默认界面下 1 行不该出现 "1 rows"。
+    if (!(await askConfirm({ message: keys.length === 1 ? tr("删除这一行？") : tr("删除所选 {0} 行？", [keys.length]), detail: tr("此操作不可恢复。"), danger: true, confirmLabel: tr("删除") }))) return;
     try {
       const { result } = await api.rows({ connectionId: tab.connectionId, database: tab.database, table: tab.table, op: 'deleteMany', keys });
       notify('success', tr("已删除 {0} 行", [result.affected ?? keys.length]));
@@ -658,35 +676,50 @@ export function DataView({ tab }: { tab: DataTab }) {
   };
 
   const runReplace = async (preview: boolean) => {
+    if (replaceBusyRef.current) return;
     if (!replaceDraft.column || !replaceDraft.find) {
       notify('warning', tr("请选择列并填写查找内容"));
       return;
     }
+    // 发起前拍一份草稿快照，后续等待确认期间即使控件变化也按这份条件执行。
+    const draft = replaceDraft;
+    const base = {
+      connectionId: tab.connectionId,
+      database: tab.database,
+      table: tab.table,
+      column: draft.column,
+      find: draft.find,
+      replace: draft.replace,
+      where: draft.scoped && where ? where : undefined,
+    };
+    replaceBusyRef.current = true;
     setReplaceBusy(true);
+    // 预览阶段失败说「预览失败」；只有确认后才进入写入阶段，此时失败才是「替换失败」。
+    let stage: 'preview' | 'apply' = 'preview';
     try {
-      const result = await api.replaceData({
-        connectionId: tab.connectionId,
-        database: tab.database,
-        table: tab.table,
-        column: replaceDraft.column,
-        find: replaceDraft.find,
-        replace: replaceDraft.replace,
-        where: replaceDraft.scoped && where ? where : undefined,
-        preview,
-      });
+      const matched = await api.replaceData({ ...base, preview: true });
+      setReplacePreview(matched.affected);
       if (preview) {
-        setReplacePreview(result.affected);
-        notify('info', tr("匹配 {0} 行", [result.affected]), result.sql);
-      } else {
-        if (!(await askConfirm({ message: tr("将修改 {0} 行。", [replacePreview ?? tr("匹配")]), detail: tr("替换会直接写入，不保留原值。"), danger: true, confirmLabel: tr("替换") }))) return;
-        notify('success', tr("已替换 {0} 行", [result.affected]));
-        setReplaceOpen(false);
-        setReplacePreview(null);
-        bumpRefresh();
+        notify('info', tr("匹配 {0} 行", [matched.affected]), matched.sql);
+        return;
       }
+      // P0-1：替换必须先用同一条件现算匹配数再确认，确认框只引用这个刚得到的数字，
+      // 绝不沿用可能过期的 replacePreview，更不允许先 preview:false 写库再弹确认。
+      if (matched.affected === 0) {
+        notify('info', tr("匹配 {0} 行", [matched.affected]), matched.sql);
+        return;
+      }
+      if (!(await askConfirm({ message: tr("将修改 {0} 行。", [matched.affected]), detail: tr("替换会直接写入，不保留原值。"), danger: true, confirmLabel: tr("替换") }))) return;
+      stage = 'apply';
+      const result = await api.replaceData({ ...base, preview: false });
+      notify('success', tr("已替换 {0} 行", [result.affected]));
+      setReplaceOpen(false);
+      setReplacePreview(null);
+      bumpRefresh();
     } catch (err: any) {
-      notify('error', preview ? tr("预览失败") : tr("替换失败"), err?.message);
+      notify('error', stage === 'apply' ? tr("替换失败") : tr("预览失败"), err?.message);
     } finally {
+      replaceBusyRef.current = false;
       setReplaceBusy(false);
     }
   };
@@ -1523,10 +1556,10 @@ export function DataView({ tab }: { tab: DataTab }) {
       {replaceOpen ? (
         <Modal
           title={tr("查找替换 · {0}", [tab.table])}
-          onClose={() => { setReplaceOpen(false); setReplacePreview(null); }}
+          onClose={() => { if (replaceBusyRef.current) return; setReplaceOpen(false); setReplacePreview(null); }}
           footer={
             <>
-              <button className="btn" onClick={() => { setReplaceOpen(false); setReplacePreview(null); }}>{t('cancel')}</button>
+              <button className="btn" onClick={() => { if (replaceBusyRef.current) return; setReplaceOpen(false); setReplacePreview(null); }} disabled={replaceBusy}>{t('cancel')}</button>
               <button className="btn" onClick={() => void runReplace(true)} disabled={replaceBusy} data-testid="replace-preview">{tr("预览匹配")}</button>
               <button className="btn primary" onClick={() => void runReplace(false)} disabled={replaceBusy} data-testid="replace-apply">{tr("替换")}</button>
             </>
@@ -1537,6 +1570,7 @@ export function DataView({ tab }: { tab: DataTab }) {
               <Select
                 className="select"
                 value={replaceDraft.column}
+                disabled={replaceBusy}
                 onChange={(e) => { setReplaceDraft({ ...replaceDraft, column: e.target.value }); setReplacePreview(null); }}
               >
                 {columns.map((column) => <Option key={column.name} value={column.name}>{column.name}</Option>)}
@@ -1545,6 +1579,7 @@ export function DataView({ tab }: { tab: DataTab }) {
                 className="input mono"
                 placeholder={tr("查找内容")}
                 value={replaceDraft.find}
+                disabled={replaceBusy}
                 onChange={(e) => { setReplaceDraft({ ...replaceDraft, find: e.target.value }); setReplacePreview(null); }}
                 data-testid="replace-find"
               />
@@ -1552,12 +1587,13 @@ export function DataView({ tab }: { tab: DataTab }) {
                 className="input mono"
                 placeholder={tr("替换为")}
                 value={replaceDraft.replace}
+                disabled={replaceBusy}
                 onChange={(e) => setReplaceDraft({ ...replaceDraft, replace: e.target.value })}
                 data-testid="replace-with"
               />
             </div>
             <label className="checkbox">
-              <input type="checkbox" checked={replaceDraft.scoped} onChange={(e) => setReplaceDraft({ ...replaceDraft, scoped: e.target.checked })} /> {tr(" 仅作用于当前筛选条件 ")}</label>
+              <input type="checkbox" checked={replaceDraft.scoped} disabled={replaceBusy} onChange={(e) => setReplaceDraft({ ...replaceDraft, scoped: e.target.checked })} /> {tr(" 仅作用于当前筛选条件 ")}</label>
             <p className="hint" style={{ margin: 0 }}>{tr("按文本匹配；建议先预览匹配行数，再执行替换。")}</p>
             {replacePreview !== null ? <div className="badge write">{tr("当前条件匹配 ")}{replacePreview}{tr(" 行")}</div> : null}
           </div>

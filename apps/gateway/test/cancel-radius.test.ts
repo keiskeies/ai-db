@@ -260,3 +260,83 @@ test('manager 取消：未知执行仍返回 false（行为不变）', async () 
     await cleanup();
   }
 });
+
+test('manager 取消：同连接有事务会话时，非事务查询仍点名销毁自己的连接（不误伤事务）', async () => {
+  const { manager, cleanup } = setup();
+  const state = manager as any;
+  let poolDestroyed = 0;
+  let closed = 0;
+  const named: string[] = [];
+  state.destroyDriverConnections = () => { poolDestroyed += 1; };
+  state.close = async () => { closed += 1; };
+  state.txSessions.set('s1', {
+    connectionId: 'c1', database: 'app', startedAt: Date.now(), lastUsedAt: Date.now(),
+  });
+  state.activeExecutions.set('e1', { connectionId: 'c1', sessionId: undefined, inTx: false });
+  state.clients.set('c1', {
+    driver: { destroyExecutionConnections: (id: string) => { named.push(id); return id === 'e1' ? 1 : 0; } },
+    close: async () => undefined,
+  });
+  try {
+    assert.equal(manager.cancelExecution('e1'), true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(named, ['e1'], '同连接有事务会话时仍尝试按 executionId 点名取消');
+    assert.equal(poolDestroyed, 0, '点名命中后不得整池销毁');
+    assert.equal(closed, 0, '不得关闭连接（会回滚同连接上的事务会话）');
+    assert.equal(state.txSessions.has('s1'), true, '同连接事务会话保留');
+    assert.equal(state.activeExecutions.get('e1').abandoned, true);
+    assert.equal(state.abandonedExecutions.has('e1'), true);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('manager 取消：同连接有事务会话且点名落空/抛错/未实现时，不回退整池销毁也不 close', async () => {
+  const cases: Array<{ name: string; driver: any }> = [
+    { name: '返回 0', driver: { destroyExecutionConnections: () => 0 } },
+    { name: '抛错', driver: { destroyExecutionConnections: () => { throw new Error('boom'); } } },
+    { name: '未实现（pg 等）', driver: {} },
+  ];
+  for (const item of cases) {
+    const { manager, cleanup } = setup();
+    const state = manager as any;
+    let poolDestroyed = 0;
+    let closed = 0;
+    state.destroyDriverConnections = () => { poolDestroyed += 1; };
+    state.close = async () => { closed += 1; };
+    state.txSessions.set('s1', { connectionId: 'c1', startedAt: Date.now(), lastUsedAt: Date.now() });
+    state.activeExecutions.set('e1', { connectionId: 'c1', sessionId: undefined, inTx: false });
+    state.clients.set('c1', { driver: item.driver, close: async () => undefined });
+    try {
+      assert.equal(manager.cancelExecution('e1'), true, item.name);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(poolDestroyed, 0, `${item.name}：有事务会话时绝不整池 destroy`);
+      assert.equal(closed, 0, `${item.name}：有事务会话时绝不 close`);
+      assert.equal(state.txSessions.has('s1'), true, `${item.name}：事务会话未被清除`);
+      assert.equal(state.activeExecutions.get('e1').abandoned, true, `${item.name}：标记放弃结果`);
+    } finally {
+      await cleanup();
+    }
+  }
+});
+
+test('manager 取消：事务会话在别的连接时不阻止本连接的回退销毁', async () => {
+  const { manager, cleanup } = setup();
+  const state = manager as any;
+  let poolDestroyed = 0;
+  let closed = 0;
+  state.destroyDriverConnections = () => { poolDestroyed += 1; };
+  state.close = async () => { closed += 1; };
+  state.txSessions.set('s1', { connectionId: 'c2', startedAt: Date.now(), lastUsedAt: Date.now() });
+  state.activeExecutions.set('e1', { connectionId: 'c1', sessionId: undefined, inTx: false });
+  state.clients.set('c1', { driver: {}, close: async () => undefined });
+  try {
+    assert.equal(manager.cancelExecution('e1'), true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(poolDestroyed, 1);
+    assert.equal(closed, 1);
+    assert.equal(state.txSessions.has('s1'), true, '别的连接上的事务会话不受影响');
+  } finally {
+    await cleanup();
+  }
+});

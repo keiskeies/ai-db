@@ -1,4 +1,4 @@
-import { buildCreateTable, buildInsert, buildSelectTable, engineMeta, engineUsesSchema, type DatabaseSchema, type Engine, type TableInfo } from '@aidb/core';
+import { buildCreateTable, buildInsert, buildSelectTable, engineMeta, engineUsesSchema, type DatabaseSchema, type DialectId, type Engine, type TableInfo } from '@aidb/core';
 import type { ConnectionManager } from '../manager';
 import type { Store } from '../store';
 import { supportsRowStream, supportsTransaction, type RowBatch } from '../drivers/types';
@@ -27,14 +27,30 @@ function transferTableEntries(schemas: DatabaseSchema[], engine: Engine): Transf
 }
 
 /**
+ * 每条 INSERT 的绑定参数上限（按方言取，协议别名共用）。
+ * - sqlite 32766：SQLITE_MAX_VARIABLE_NUMBER 自 3.32 起默认 32766；
+ * - postgres 65535：协议 Bind 的参数个数上限；
+ * - mysql 65535：预处理语句占位符个数上限（MariaDB 同）；
+ * - mssql 2000（硬上限 2100，留余量）；oracle 60000（硬上限 65535，留余量）。
+ * 未列出的方言沿用 200 行/批的保守值。
+ */
+const INSERT_PARAM_LIMIT: Partial<Record<DialectId, number>> = {
+  sqlite: 32766,
+  postgres: 65535,
+  mysql: 65535,
+  mssql: 2000,
+  oracle: 60000,
+};
+
+/**
  * 每次 INSERT 的绑定参数上限（mssql 2100、oracle 65535），单行绑定量为列数。
- * 固定 200 行在宽表（>10 列）上会超限，按引擎动态折算批次。
+ * 固定 200 行在宽表（>10 列）上会超限，按引擎动态折算批次；同时不超过 200 行的单批上限。
  */
 export function insertBatchSize(engine: Engine, columnCount: number): number {
   const perRow = Math.max(1, columnCount);
-  if (engine === 'sqlserver') return Math.min(200, Math.max(1, Math.floor(2000 / perRow)));
-  if (engine === 'oracle') return Math.min(200, Math.max(1, Math.floor(60000 / perRow)));
-  return 200;
+  const dialect = engineMeta(engine).dialect;
+  const limit = (dialect ? INSERT_PARAM_LIMIT[dialect] : undefined) ?? 200 * perRow;
+  return Math.min(200, Math.max(1, Math.floor(limit / perRow)));
 }
 
 /**

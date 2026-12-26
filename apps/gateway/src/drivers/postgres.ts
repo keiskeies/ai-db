@@ -104,6 +104,14 @@ export class PostgresDriver implements RowStreamDriver {
   private pools = new Map<string, Pool>();
   /** 跨请求事务：会话 id → 被固定的池内 client。 */
   private txClients = new Map<string, import('pg').PoolClient>();
+  /**
+   * 事务内超时后的中毒会话（P2-8）：有值 = 该事务只能 ROLLBACK。
+   * PG 的语句超时（57014）会把事务置为 aborted，之后除 ROLLBACK 外都报 25P02；
+   * 客户端看门狗到期时语句仍在连接上跑、结果不可信，同样不能继续用。
+   * connectionGone=true 表示连接已销毁（看门狗路径）：服务端事务随断开回滚，
+   * ROLLBACK 无需发包，直接清理墓碑即可。
+   */
+  private txPoisoned = new Map<string, { connectionGone: boolean }>();
 
   constructor(private opts: PgOptions, engine: Engine = 'postgresql') {
     this.engine = engine;
@@ -396,9 +404,11 @@ export class PostgresDriver implements RowStreamDriver {
   /**
    * 真超时 + 行数下推的统一执行路径。
    * 服务端：SET statement_timeout 让 PG 自己取消慢查询（57014）；
-   * 客户端看门狗兜底（服务端无响应/网络黑洞时 SET 也救不了），非事务到期销毁 client，
-   * 服务端查询随连接终止。事务内不销毁（会中止事务），且用 SET LOCAL——
-   * 事务结束自动还原，语句被取消导致事务 aborted 时也不会残留会话设置。
+   * 客户端看门狗兜底（服务端无响应/网络黑洞时 SET 也救不了），到期销毁 client，
+   * 服务端查询随连接终止。事务内用 SET LOCAL（事务结束自动还原，aborted 时也不残留
+   * 会话设置）；事务内超时同样销毁连接并把会话标记为 TX_ABORTED（P2-8）——PG 语句
+   * 超时本就把事务置为 aborted，不可能继续提交，销毁即回滚，后续 run/commit 会明确
+   * 报错并指向 ROLLBACK。
    */
   private async runOnClient(
     client: import('pg').PoolClient,
@@ -407,16 +417,18 @@ export class PostgresDriver implements RowStreamDriver {
     opts: RunOptions,
     started: number,
     inTx: boolean,
+    txSessionId?: string,
   ): Promise<QueryResult> {
     const ms = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_QUERY_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let destroyed = false;
     const watchdog = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        if (!inTx) {
-          destroyed = true;
-          client.release(true);
-        }
+        // 事务内也要销毁：超时的事务已不可继续（PG 侧是 aborted，客户端看门狗则是
+        // 语句仍挂在连接上）。不销毁会把一个结果无人接收、后续语句无限排队的连接
+        // 留给事务；销毁由 release(true) 从池中摘除，服务端事务随连接断开回滚。
+        destroyed = true;
+        client.release(true);
         reject(new DbError(`PostgreSQL 查询超时（${ms}ms）`, { code: 'PG_TIMEOUT', status: 504 }));
       }, ms);
     });
@@ -447,8 +459,14 @@ export class PostgresDriver implements RowStreamDriver {
     } catch (err: any) {
       // 57014 = statement_timeout 服务端取消，沿用超时语义而不是普通执行错误。
       // 流式路径已把原始错误包成 DbError（保留 SQLSTATE），必须先于 instanceof 判定。
-      if (err?.code === '57014') throw new DbError(`PostgreSQL 查询超时（${ms}ms）`, { code: 'PG_TIMEOUT', status: 504 });
-      if (err instanceof DbError) throw err;
+      if (err?.code === '57014') {
+        if (inTx) this.markTxAborted(txSessionId, destroyed);
+        throw new DbError(`PostgreSQL 查询超时（${ms}ms）`, { code: 'PG_TIMEOUT', status: 504 });
+      }
+      if (err instanceof DbError) {
+        if (inTx && err.code === 'PG_TIMEOUT') this.markTxAborted(txSessionId, destroyed);
+        throw err;
+      }
       throw new DbError(err?.message ?? 'PostgreSQL 执行失败', { code: err?.code ?? 'PG_ERROR' });
     } finally {
       if (timer) clearTimeout(timer);
@@ -731,17 +749,20 @@ export class PostgresDriver implements RowStreamDriver {
     try {
       await client.query('BEGIN');
     } catch (err: any) {
-      client.release();
+      // BEGIN 失败时连接状态未知，销毁不回池（与 finishTransaction 失败路径同理）。
+      client.release(true);
       throw new DbError(err?.message ?? '开启事务失败', { code: 'TX_BEGIN' });
     }
     this.txClients.set(sessionId, client);
+    this.txPoisoned.delete(sessionId);
   }
 
   async runInTransaction(sessionId: string, sql: string, params: unknown[], opts: RunOptions = {}): Promise<QueryResult> {
     const client = this.txClients.get(sessionId);
     if (!client) throw new DbError('事务会话不存在或已结束', { code: 'TX_NOT_FOUND', status: 404 });
+    this.assertTxUsable(sessionId);
     const started = Date.now();
-    return this.runOnClient(client, sql, params, opts, started, true);
+    return this.runOnClient(client, sql, params, opts, started, true, sessionId);
   }
 
   async commitTransaction(sessionId: string): Promise<void> {
@@ -755,15 +776,29 @@ export class PostgresDriver implements RowStreamDriver {
   private async finishTransaction(sessionId: string, command: 'COMMIT' | 'ROLLBACK'): Promise<void> {
     const client = this.txClients.get(sessionId);
     if (!client) throw new DbError('事务会话不存在或已结束', { code: 'TX_NOT_FOUND', status: 404 });
+    // 中毒会话禁止提交：PG 对 aborted 事务的 COMMIT 会静默退化成 ROLLBACK（返回 ROLLBACK
+    // 标签），若放行用户会以为提交成功。报 TX_ABORTED 并保留会话，等显式 ROLLBACK 清理。
+    if (command === 'COMMIT') this.assertTxUsable(sessionId);
+    const poison = this.txPoisoned.get(sessionId);
     this.txClients.delete(sessionId);
+    this.txPoisoned.delete(sessionId);
+    if (command === 'ROLLBACK' && poison?.connectionGone) return;
+    let ok = false;
     try {
       await client.query(command);
+      ok = true;
     } catch (err: any) {
       throw new DbError(err?.message ?? `${command === 'COMMIT' ? '提交' : '回滚'}事务失败`, {
         code: command === 'COMMIT' ? 'TX_COMMIT' : 'TX_ROLLBACK',
       });
     } finally {
-      client.release();
+      // P2-7：COMMIT/ROLLBACK 失败说明连接/事务状态不可信（PG 事务可能仍停在 aborted，
+      // 连接可能已断）。pg-pool 的 release(true) 会走 _remove → client.end() 把该 client
+      // 从池中摘除，绝不回池；只有命令成功且会话未中毒才普通 release() 归还。
+      // 中毒会话即使 ROLLBACK 成功也销毁（与 mysql.ts 一致）：超时事件后连接不再复用，
+      // 避免在途取消报文/残留状态影响下一个借用者。
+      if (ok && !poison) client.release();
+      else client.release(true);
     }
   }
 
@@ -811,5 +846,24 @@ export class PostgresDriver implements RowStreamDriver {
     }
     await Promise.all([...this.pools.values()].map((p) => p.end().catch(() => undefined)));
     this.pools.clear();
+  }
+
+  /**
+   * 事务内超时 → 会话中毒（P2-8）。不删 txClients：墓碑要留给 ROLLBACK 清理，
+   * 否则 manager 的 txSessions 还在、commit/rollback 会变成 TX_NOT_FOUND 连环错。
+   */
+  private markTxAborted(sessionId: string | undefined, connectionGone: boolean): void {
+    if (!sessionId || !this.txClients.has(sessionId)) return;
+    const prev = this.txPoisoned.get(sessionId);
+    this.txPoisoned.set(sessionId, { connectionGone: (prev?.connectionGone ?? false) || connectionGone });
+  }
+
+  /** 中毒会话的后续执行/提交一律拒绝，并明确指向唯一出口 ROLLBACK。 */
+  private assertTxUsable(sessionId: string): void {
+    if (!this.txPoisoned.has(sessionId)) return;
+    throw new DbError('PostgreSQL 事务已因超时中止，不能继续执行或提交', {
+      code: 'TX_ABORTED',
+      hint: '该事务已被超时取消（事务状态 aborted）；请执行 ROLLBACK 结束事务后再重新开启。',
+    });
   }
 }

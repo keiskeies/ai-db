@@ -73,7 +73,7 @@ export class ArtifactsRepo {
     };
   }
 
-  listArtifacts(opts: { type?: ArtifactType; limit?: number; offset?: number } = {}): ArtifactInfo[] {
+  listArtifacts(opts: { type?: ArtifactType; limit?: number; offset?: number; connectionIds?: string[] } = {}): ArtifactInfo[] {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (opts.type) {
@@ -83,9 +83,22 @@ export class ArtifactsRepo {
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.min(500, Math.max(1, opts.limit ?? 100));
     const offset = Math.max(0, opts.offset ?? 0);
-    return this.db.all<ArtifactRow>(`SELECT * FROM artifacts ${where} ORDER BY updated_at DESC LIMIT ${limit} OFFSET ${offset}`, params).map((row) =>
-      this.rowToArtifact(row),
-    );
+    if (!opts.connectionIds) {
+      return this.db.all<ArtifactRow>(`SELECT * FROM artifacts ${where} ORDER BY updated_at DESC LIMIT ${limit} OFFSET ${offset}`, params).map((row) =>
+        this.rowToArtifact(row),
+      );
+    }
+    // 设备凭据按来源连接过滤（P1-13）：sources 在 spec_json 里，先在内存中过滤再分页，
+    // 否则 SQL 的 LIMIT 会把授权内的产物挤出第一页。
+    const allowed = new Set(opts.connectionIds);
+    const visible = this.db
+      .all<ArtifactRow>(`SELECT * FROM artifacts ${where} ORDER BY updated_at DESC`, params)
+      .map((row) => this.rowToArtifact(row))
+      .filter((artifact) => {
+        const sources = artifact.spec.sources;
+        return Array.isArray(sources) && sources.length > 0 && sources.every((source) => allowed.has(source.connectionId));
+      });
+    return visible.slice(offset, offset + limit);
   }
 
   getArtifact(id: string): ArtifactInfo | undefined {

@@ -244,6 +244,7 @@ export function DesignView({ tab }: { tab: DesignTab }) {
   const loadSchema = useApp((s) => s.loadSchema);
   const notify = useApp((s) => s.notify);
   const closeTab = useApp((s) => s.closeTab);
+  const updateTab = useApp((s) => s.updateTab);
   const openData = useApp((s) => s.openData);
   const openQuery = useApp((s) => s.openQuery);
 
@@ -577,6 +578,8 @@ export function DesignView({ tab }: { tab: DesignTab }) {
       notify('success', tab.table ? tr("表结构已更新") : tr("表 {0} 已创建", [tableName]));
       await loadSchema(tab.connectionId, true, tab.database);
       if (!tab.table) openData(tab.connectionId, tableName.trim(), tab.database);
+      // P1-3：结构已成功落库，先把 dirty 清掉再关，避免关闭守卫再次弹确认。
+      useApp.getState().updateTab(tab.id, { dirty: false });
       closeTab(tab.id);
     } catch (err: any) {
       setError(err?.message ?? tr("执行失败"));
@@ -689,6 +692,13 @@ export function DesignView({ tab }: { tab: DesignTab }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [columns, indexes, foreignKeys, tableComment, originalComment, activeColumns, tab.table],
   );
+
+  // P1-3：把本组件推导的 dirty 同步到 tab，store 的 closeTab/closeAll/beforeunload 才能拦住未保存的结构更改。
+  useEffect(() => {
+    const state = useApp.getState();
+    const current = state.tabs.find((item) => item.id === tab.id);
+    if (current?.kind === 'design' && current.dirty !== dirty) state.updateTab(tab.id, { dirty });
+  }, [dirty, tab.id]);
 
   const saveButton = <ToolButton icon={<Save size={14} />} label={tr("保存")} onClick={() => void apply()} disabled={busy || isView} primary testId="design-apply" />;
 

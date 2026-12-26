@@ -244,7 +244,10 @@ export function compileQuery(engine: Engine, spec: QuerySpec): CompiledQuery {
   if (where) sql += ` WHERE ${where}`;
   if (groupBy.length) sql += ` GROUP BY ${groupBy.join(', ')}`;
 
-  const order = spec.orderBy ?? (spec.timeBucket ? { alias: 'period', desc: false } : valueAliases.length ? { alias: valueAliases[0]!, desc: true } : undefined);
+  // 没有分组、没有时间桶、不是明细：结果至多一行（标量聚合），排序没有意义，
+  // 不加 `ORDER BY value DESC`（审计 P2-13：`COUNT(*) … ORDER BY value DESC LIMIT 1` 是噪音）。
+  const scalar = !spec.timeBucket && spec.groupBy.length === 0 && !spec.detail?.length;
+  const order = spec.orderBy ?? (spec.timeBucket ? { alias: 'period', desc: false } : scalar ? undefined : { alias: valueAliases[0]!, desc: true });
   if (order) sql += ` ORDER BY ${spec.orderByRef ? ref(spec.orderByRef) : quoteIdent(order.alias, engine)}${order.desc ? ' DESC' : ' ASC'}`;
   if (spec.limit && spec.limit > 0) sql += ` LIMIT ${Math.floor(spec.limit)}`;
 

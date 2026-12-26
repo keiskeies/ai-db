@@ -1,10 +1,11 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { Router } from 'express';
 import {
   engineUsesSchema,
   isSqlEngine,
+  supportsTransactions,
   buildAlterTable,
   buildCount,
   buildCreateTable,
@@ -23,6 +24,7 @@ import {
   type QueryBatchResult,
 } from '@aidb/core';
 import { EXPORT_QUERY_TIMEOUT_MS } from '../manager';
+import { insertBatchSize } from '../features/transfer';
 import { assertExportable, coerceValue, dumpDatabase, exportNeedsStatement, importCsv } from '../services';
 import { writeExportFile } from '../xlsx';
 import {
@@ -37,6 +39,46 @@ import {
   requestExecution,
   type ApiDeps,
 } from './shared';
+
+export type ExportDownloadPath =
+  | { ok: true; path: string }
+  | { ok: false; status: 400 | 403 | 404; code: string; message: string };
+
+/**
+ * P3-6：解析 `/export/file?path=`，除词法 resolve 外再做 realpath 校验，
+ * 防止 exportDir 内的符号链接/联接点指向目录外，把下载端点变成任意文件读取。
+ * 返回 realpath 后的路径供 res.download 使用（避免检查与打开之间的路径替换）。
+ */
+export function resolveExportDownloadPath(exportDir: string, raw: string): ExportDownloadPath {
+  const root = resolve(exportDir);
+  const target = resolve(raw);
+  const rel = relative(root, target);
+  // rel 以 .. 开头或本身是绝对路径（Windows 跨盘符）都说明跳出了 exportDir。
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    return { ok: false, status: 403, code: 'FORBIDDEN_PATH', message: '只能下载导出目录内的文件' };
+  }
+  let rootReal: string;
+  let targetReal: string;
+  try {
+    rootReal = realpathSync(root);
+    targetReal = realpathSync(target);
+  } catch {
+    // 不存在（或断链）按 404 处理
+    return { ok: false, status: 404, code: 'FILE_NOT_FOUND', message: '文件不存在' };
+  }
+  const realRel = relative(rootReal, targetReal);
+  if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) {
+    return { ok: false, status: 403, code: 'FORBIDDEN_PATH', message: '只能下载导出目录内的文件' };
+  }
+  let isFile = false;
+  try {
+    isFile = statSync(targetReal).isFile();
+  } catch {
+    /* 不存在按 404 处理 */
+  }
+  if (!isFile) return { ok: false, status: 404, code: 'FILE_NOT_FOUND', message: '文件不存在' };
+  return { ok: true, path: targetReal };
+}
 
 export function createQueryRouter(deps: ApiDeps): Router {
   const { store, manager, config } = deps;
@@ -89,7 +131,7 @@ export function createQueryRouter(deps: ApiDeps): Router {
           database: str(body.database),
           tool: 'query',
           sql,
-          risk: classifyForAudit(sql),
+          risk: classifyForAudit(sql, store.getConnection(connectionId)?.engine),
           approval: 'manual',
           status: 'ok',
           durationMs: Date.now() - started,
@@ -110,7 +152,7 @@ export function createQueryRouter(deps: ApiDeps): Router {
           database: str(body.database),
           tool: 'query',
           sql,
-          risk: classifyForAudit(sql),
+          risk: classifyForAudit(sql, store.getConnection(connectionId)?.engine),
           approval: 'manual',
           status: 'error',
           durationMs: Date.now() - started,
@@ -210,9 +252,18 @@ export function createQueryRouter(deps: ApiDeps): Router {
       // 多列排序：orderBy=status,total_cents&orderDir=asc,desc，最多 4 列
       const orderCols = (str(req.query.orderBy) ?? '').split(',').map((value) => value.trim()).filter(Boolean).slice(0, 4);
       const directions = String(req.query.orderDir ?? 'asc').split(',').map((value) => value.trim().toLowerCase());
+      // P3-5：未知排序列不再静默剔除/回退默认排序——用户写错列名时应收到明确 400，
+      // 而不是得到看似成功但顺序不对的结果。列名按元数据精确匹配（客户端拿到的就是原名）。
+      const unknownOrderColumn = orderCols.find((column) => !(table.columns ?? []).some((c) => c.name === column));
+      if (unknownOrderColumn) {
+        throw Object.assign(new Error(`未知排序列：${unknownOrderColumn}`), {
+          code: 'UNKNOWN_COLUMN',
+          status: 400,
+          hint: `可选列：${(table.columns ?? []).map((c) => c.name).join(', ')}`,
+        });
+      }
       const orderParts = orderCols
-        .map((column, index) => ((table.columns ?? []).some((c) => c.name === column) ? `${quoteIdent(column, conn.engine)} ${directions[index] === 'desc' ? 'DESC' : 'ASC'}` : null))
-        .filter((part): part is string => Boolean(part));
+        .map((column, index) => `${quoteIdent(column, conn.engine)} ${directions[index] === 'desc' ? 'DESC' : 'ASC'}`);
       // 未指定排序时按主键升序，确保 offset 分页稳定（否则不同引擎可能重复或漏行）
       const fallbackOrder = (table.columns ?? [])
         .filter((column) => column.primaryKey)
@@ -225,16 +276,19 @@ export function createQueryRouter(deps: ApiDeps): Router {
       const afterRaw = str(req.query.after);
       if (afterRaw && pkCols.length && !orderCols.length) {
         try {
-          const after = JSON.parse(afterRaw) as Record<string, unknown>;
-          if (pkCols.every((c) => after[c.name] !== undefined)) {
-            keysetWhere = buildKeysetWhere(conn.engine, pkCols.map((c) => c.name), pkCols.map(() => 'asc'), pkCols.map((c) => after[c.name] as string | number | null));
+          const after = JSON.parse(afterRaw) as Record<string, unknown> | null;
+          // P1-9：主键可能含 NULL（唯一键/复合键等），SQL 三值逻辑下比较式为 UNKNOWN，
+          // 会漏掉后续行。只要游标键有 null/缺失就整体弃用键集，回退 offset 分页。
+          if (after && typeof after === 'object' && !Array.isArray(after) && pkCols.every((c) => after[c.name] !== undefined && after[c.name] !== null)) {
+            keysetWhere = buildKeysetWhere(conn.engine, pkCols.map((c) => c.name), pkCols.map(() => 'asc'), pkCols.map((c) => after[c.name] as string | number)) ?? undefined;
           }
         } catch {
           keysetWhere = undefined;
         }
       }
       const userWhere = str(req.query.where);
-      const effectiveWhere = keysetWhere ? (userWhere ? `${userWhere} AND ${keysetWhere}` : keysetWhere) : userWhere;
+      // P1-8：用户 WHERE 可能含 OR，必须整体加括号再与游标条件 AND，否则 OR 分支会绕掉游标。
+      const effectiveWhere = keysetWhere ? (userWhere ? `(${userWhere}) AND (${keysetWhere})` : keysetWhere) : userWhere;
       const effectiveOffset = keysetWhere ? 0 : offset;
       const sql = buildSelectTable(conn.engine, table.name, {
         schema: engineUsesSchema(conn.engine) ? table.schema : undefined,
@@ -243,37 +297,56 @@ export function createQueryRouter(deps: ApiDeps): Router {
         limit,
         offset: effectiveOffset,
       });
-      const batch = await manager.query(connectionId, sql, {
-        database,
-        maxRows: limit,
-        allowMulti: false,
-        autoLimit: false,
-        actor: 'user',
-        timeoutMs: store.getSettings().queryTimeoutMs,
-      });
-      // 客户端带缓存 revalidate 时传 count=0：全表 COUNT 在大表上是本接口的主要耗时，
-      // 跳过它并回 total=-1（未统计），由前端沿用已知总数；不带该参数时行为不变。
-      const skipCount = str(req.query.count) === '0';
-      let total = -1;
-      if (!skipCount) {
-        const countSql = buildCount(conn.engine, table.name, engineUsesSchema(conn.engine) ? table.schema : undefined, str(req.query.where));
-        const countBatch = await manager.query(connectionId, countSql, { database, maxRows: 1, allowMulti: false, autoLimit: false, actor: 'user' });
-        total = Number(countBatch.sets[0]?.rows?.[0]?.[0] ?? 0);
+      // P2-5：数据页与 COUNT 共用同一个 executionId/signal：客户端断线或显式取消时
+      // 中止仍在跑的查询（含最耗时的全表 COUNT），不再让关闭后的页面占着连接。
+      const execution = requestExecution(manager, res);
+      const timeoutMs = store.getSettings().queryTimeoutMs;
+      try {
+        const batch = await manager.query(connectionId, sql, {
+          database,
+          maxRows: limit,
+          allowMulti: false,
+          autoLimit: false,
+          actor: 'user',
+          timeoutMs,
+          executionId: execution.executionId,
+          signal: execution.signal,
+        });
+        // 客户端带缓存 revalidate 时传 count=0：全表 COUNT 在大表上是本接口的主要耗时，
+        // 跳过它并回 total=-1（未统计），由前端沿用已知总数；不带该参数时行为不变。
+        const skipCount = str(req.query.count) === '0';
+        let total = -1;
+        if (!skipCount) {
+          const countSql = buildCount(conn.engine, table.name, engineUsesSchema(conn.engine) ? table.schema : undefined, str(req.query.where));
+          const countBatch = await manager.query(connectionId, countSql, {
+            database,
+            maxRows: 1,
+            allowMulti: false,
+            autoLimit: false,
+            actor: 'user',
+            timeoutMs,
+            executionId: execution.executionId,
+            signal: execution.signal,
+          });
+          total = Number(countBatch.sets[0]?.rows?.[0]?.[0] ?? 0);
+        }
+        const dataRows = batch.sets[0]?.rows ?? [];
+        // B4.3：敏感列在返回前脱敏，网格看到的值与导出、Agent 结果一致。
+        res.json({
+          batch: maskBatch(conn, batch),
+          table: table.name,
+          total,
+          limit,
+          offset,
+          sql,
+          // B4.1：告诉客户端该表可走键集游标及主键列，末行满页即「还有更多」。
+          keyset: pkCols.length > 0,
+          pkColumns: pkCols.map((c) => c.name),
+          hasMore: dataRows.length === limit,
+        });
+      } finally {
+        execution.release();
       }
-      const dataRows = batch.sets[0]?.rows ?? [];
-      // B4.3：敏感列在返回前脱敏，网格看到的值与导出、Agent 结果一致。
-      res.json({
-        batch: maskBatch(conn, batch),
-        table: table.name,
-        total,
-        limit,
-        offset,
-        sql,
-        // B4.1：告诉客户端该表可走键集游标及主键列，末行满页即「还有更多」。
-        keyset: pkCols.length > 0,
-        pkColumns: pkCols.map((c) => c.name),
-        hasMore: dataRows.length === limit,
-      });
     }),
   );
 
@@ -329,23 +402,64 @@ export function createQueryRouter(deps: ApiDeps): Router {
         rejectUnknown([...new Set(records.flatMap((row) => Object.keys(row)))]);
         const columns = [...new Set(records.flatMap((row) => Object.keys(row)))].filter((c) => known.has(c));
         if (!columns.length) throw Object.assign(new Error('没有可插入的列'), { code: 'INVALID_INPUT', status: 400 });
-        // 固定 200 行一批，压力与单行插入路径相当；审计只留摘要，不把整批参数塞进审计表。
+        // P1-7：每批行数按引擎绑定参数上限折算（transfer.insertBatchSize），宽表不再固定 200 行；
+        // 支持事务的引擎把全部批次包进一个事务，失败回滚，并如实报告提交/回滚结果。
+        const batchSize = Math.max(1, insertBatchSize(conn.engine, columns.length));
+        const canAtomic = supportsTransactions(conn.engine);
         const startedMany = Date.now();
+        const auditSql = `INSERT INTO ${table.name} ×${records.length} 行`;
+        let affected = 0;
+        let txId: string | undefined;
+        let txOpen = false;
+        let commitAttempted = false;
         try {
-          let affected = 0;
-          for (let start = 0; start < records.length; start += 200) {
-            const chunk = records.slice(start, start + 200);
+          if (canAtomic) {
+            txId = `rows-insertMany-${randomUUID()}`;
+            await manager.beginTransaction(txId, connectionId, { database, actor: 'user' });
+            txOpen = true;
+          }
+          for (let start = 0; start < records.length; start += batchSize) {
+            const chunk = records.slice(start, start + batchSize);
             const batchSql = buildInsert(conn.engine, table.name, columns, chunk.length, schema);
             const batchParams = chunk.flatMap((row) => columns.map((c) => coerceValue(row[c], typeOf.get(c) ?? 'text')));
-            const result = await manager.runParams(connectionId, batchSql, batchParams, { database, actor: 'user' });
+            const result = await manager.runParams(
+              connectionId,
+              batchSql,
+              batchParams,
+              txId && txOpen
+                ? { database, actor: 'user', sessionId: txId, requireTransaction: true }
+                : { database, actor: 'user' },
+            );
             affected += result.affected ?? chunk.length;
           }
-          store.addAudit({ actor: 'user', connectionId, database, tool: `rows.${op}`, sql: `INSERT INTO ${table.name} ×${records.length} 行`, risk: 'write', approval: 'manual', status: 'ok', durationMs: Date.now() - startedMany, meta: { table: table.name, rows: records.length } });
+          if (txId) {
+            commitAttempted = true;
+            await manager.commitTransaction(txId, 'user');
+            txOpen = false;
+          }
+          store.addAudit({ actor: 'user', connectionId, database, tool: `rows.${op}`, sql: auditSql, risk: 'write', approval: 'manual', status: 'ok', durationMs: Date.now() - startedMany, meta: { table: table.name, rows: records.length, batches: Math.ceil(records.length / batchSize), atomic: canAtomic } });
           res.json({ result: { columns: [], rows: [], rowCount: affected, affected, durationMs: Date.now() - startedMany } });
           return;
         } catch (err: any) {
-          store.addAudit({ actor: 'user', connectionId, database, tool: `rows.${op}`, sql: `INSERT INTO ${table.name} ×${records.length} 行`, risk: 'write', approval: 'manual', status: 'error', durationMs: Date.now() - startedMany, meta: { error: err.message, table: table.name, rows: records.length } });
-          throw err;
+          const original = err?.message ?? String(err);
+          let failure = err;
+          let committedRows: number | string = affected;
+          if (txOpen && txId) {
+            try {
+              await manager.rollbackTransaction(txId, 'user');
+              txOpen = false;
+              committedRows = 0;
+              const prefix = commitAttempted ? '批量写入提交失败，已回滚（写入 0 行）' : '批量写入失败，已回滚（写入 0 行）';
+              failure = Object.assign(new Error(`${prefix}：${original}`), { code: err?.code ?? 'INSERT_BATCH_FAILED', status: typeof err?.status === 'number' && err.status < 500 ? err.status : 409, cause: err });
+            } catch (rollbackErr: any) {
+              committedRows = 'unknown';
+              failure = Object.assign(new Error(`批量写入失败，回滚也失败，数据可能已部分写入：${original}（回滚错误：${rollbackErr?.message ?? rollbackErr}）`), { code: 'INSERT_BATCH_ROLLBACK_FAILED', status: 409, cause: err });
+            }
+          } else if (!canAtomic) {
+            failure = Object.assign(new Error(`批量写入失败，已确认写入 ${affected} 行后中断（该引擎不支持事务，无法回滚，可能已部分写入）：${original}`), { code: 'INSERT_BATCH_PARTIAL', status: typeof err?.status === 'number' && err.status < 500 ? err.status : 409, cause: err });
+          }
+          store.addAudit({ actor: 'user', connectionId, database, tool: `rows.${op}`, sql: auditSql, risk: 'write', approval: 'manual', status: 'error', durationMs: Date.now() - startedMany, meta: { error: failure.message, table: table.name, rows: records.length, batches: Math.ceil(records.length / batchSize), atomic: canAtomic, writtenBeforeFailure: affected, committedRows } });
+          throw failure;
         }
       } else if (op === 'update') {
         const values = obj(body.values, 'values');
@@ -454,7 +568,7 @@ export function createQueryRouter(deps: ApiDeps): Router {
         database: str(body.database),
         tool: 'ddl.execute',
         sql,
-        risk: classifyForAudit(sql),
+        risk: classifyForAudit(sql, conn.engine),
         approval: 'manual',
         status: 'ok',
         durationMs: Date.now() - started,
@@ -518,25 +632,12 @@ export function createQueryRouter(deps: ApiDeps): Router {
       res.status(400).json({ error: { code: 'INVALID_INPUT', message: 'path 必填' } });
       return;
     }
-    const root = resolve(config.exportDir);
-    const target = resolve(raw);
-    const rel = relative(root, target);
-    // rel 以 .. 开头或本身是绝对路径（Windows 跨盘符）都说明跳出了 exportDir。
-    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-      res.status(403).json({ error: { code: 'FORBIDDEN_PATH', message: '只能下载导出目录内的文件' } });
+    const resolved = resolveExportDownloadPath(config.exportDir, raw);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: { code: resolved.code, message: resolved.message } });
       return;
     }
-    let isFile = false;
-    try {
-      isFile = statSync(target).isFile();
-    } catch {
-      /* 不存在按 404 处理 */
-    }
-    if (!isFile) {
-      res.status(404).json({ error: { code: 'FILE_NOT_FOUND', message: '文件不存在' } });
-      return;
-    }
-    res.download(target);
+    res.download(resolved.path);
   });
 
   router.post(

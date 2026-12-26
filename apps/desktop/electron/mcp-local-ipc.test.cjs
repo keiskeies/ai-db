@@ -23,6 +23,8 @@ function loadHandlers({ credentials, gatewayInfo, fetchImpl }) {
     ipcMain: { handle: (channel, fn) => { handlers[channel] = fn; } },
     app: { getPath: () => '/tmp/userData', isPackaged: false },
     mainWindow: { isDestroyed: () => false, webContents },
+    // 与 main.cjs 的 isTrustedRenderer 同义：只接受主窗口主 frame 的请求。
+    isTrustedRenderer: (event) => event?.sender === webContents,
     mcpCredentials: {
       readCredentials: () => {
         if (credentials === null) throw new Error('未找到本机 MCP 凭据');

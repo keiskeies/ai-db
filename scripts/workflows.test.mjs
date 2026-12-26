@@ -57,8 +57,15 @@ test('normal CI stays service-free while static wiring checks run', () => {
   assert.doesNotMatch(pkg.scripts['audit:all'], /--omit=dev/);
 });
 
-test('external engines are manual, least-privilege and use pinned services', () => {
-  assert.deepEqual(Object.keys(external.on), ['workflow_dispatch']);
+test('external engines trigger on path-filtered PRs, manual dispatch, least-privilege and pinned services', () => {
+  assert.deepEqual(Object.keys(external.on), ['pull_request', 'workflow_dispatch']);
+  // Service-backed suites are too heavy for every push; PRs that touch the
+  // Gateway/core contract surface (or this workflow/test) must run them.
+  const paths = external.on.pull_request?.paths ?? [];
+  assert.ok(Array.isArray(paths) && paths.length > 0, 'pull_request trigger must have paths filters');
+  for (const requiredPath of ['apps/gateway/src/**', 'apps/gateway/test/**', 'packages/core/src/**', '.github/workflows/external-engines.yml']) {
+    assert.ok(paths.includes(requiredPath), `external engine PR trigger paths must include ${requiredPath}`);
+  }
   assert.deepEqual(external.permissions, { contents: 'read' });
   assert.deepEqual(liveJob.permissions, { contents: 'read' });
   assert.equal(liveJob['runs-on'], 'ubuntu-24.04');
@@ -185,6 +192,20 @@ test('D1 installer size and cold-start baseline is enforced as a CI budget', () 
   const checker = read('scripts/check-d1-budget.mjs');
   assert.ok(checker.includes('installerBytes'), 'budget checker must validate installer size');
   assert.ok(checker.includes('coldStartMs'), 'budget checker must validate cold-start phases');
+
+  // The default report in docs is a checked-in baseline; CI must measure a fresh
+  // report after the build and gate THAT report, otherwise startup regressions
+  // could hide behind a stale baseline file.
+  const qualitySteps = ci.jobs.quality.steps;
+  const verifyIndex = qualitySteps.findIndex((step) => typeof step.run === 'string' && step.run.includes('npm run verify:ci'));
+  const measureIndex = qualitySteps.findIndex((step) => typeof step.run === 'string' && step.run.includes('scripts/measure-startup.mjs'));
+  const measureStep = qualitySteps[measureIndex];
+  assert.ok(verifyIndex >= 0 && measureIndex > verifyIndex, 'CI must run the cold-start measurement after verify:ci (which builds gateway dist)');
+  assert.ok(measureStep, 'CI quality job must run the cold-start measurement script');
+  assert.match(measureStep.run, /measure-startup\.mjs --out \"?\$?\{?\w*D1_STARTUP_REPORT\}?\"?/);
+  assert.match(measureStep.run, /check-d1-budget\.mjs --report \"?\$?\{?\w*D1_STARTUP_REPORT\}?\"?/);
+  assert.equal(measureStep.env?.D1_STARTUP_REPORT, '${{ runner.temp }}/d1-startup-report.json');
+  assert.doesNotMatch(measureStep.run, /d1-startup-report-default\.json/, 'CI must not gate a stale checked-in report');
 });
 
 test('commercial governance policies exist without invented contacts or guarantees', () => {  const security = read('SECURITY.md');
@@ -222,4 +243,26 @@ test('glossary and terminology checker agree on every term', () => {  const glos
   for (const gate of ['verify', 'verify:ci']) {
     assert.ok(scripts[gate].includes('npm run verify:terms &&'), `${gate} must run the terminology gate`);
   }
+});
+
+test('D1 budget checker accepts measured flat/nested reports and fails closed on missing fields', async () => {
+  const { checkBudget } = await import('./check-d1-budget.mjs');
+  const budget = json('docs/d1-budget.json');
+  const measured = json('docs/d1-startup-report-default.json');
+  assert.deepEqual(checkBudget(budget, measured).failures, [], 'the checked-in measured report must pass the budget');
+  const nested = { coldStartMs: { ...measured } };
+  assert.deepEqual(checkBudget(budget, nested).failures, [], 'nested coldStartMs shape remains supported');
+  const over = checkBudget(budget, { ...measured, totalMs: budget.coldStartMs.totalMs + 1 }).failures;
+  assert.ok(over.some((line) => /cold start total/.test(line)), 'an over-budget total must fail');
+  const overPhase = checkBudget(budget, { ...measured, spawnToLivenessMs: budget.coldStartMs.phases.spawnToLivenessMs + 1 }).failures;
+  assert.ok(overPhase.some((line) => /phase spawnToLivenessMs/.test(line)), 'an over-budget phase must fail');
+  const missingTotal = { ...measured };
+  delete missingTotal.totalMs;
+  assert.ok(checkBudget(budget, missingTotal).failures.some((line) => /totalMs/.test(line)), 'a missing total must fail instead of passing silently');
+  const missingPhase = { ...measured };
+  delete missingPhase.readyToBootstrapMs;
+  assert.ok(checkBudget(budget, missingPhase).failures.some((line) => /readyToBootstrapMs/.test(line)), 'a missing phase must fail instead of passing silently');
+  assert.ok(checkBudget(budget, undefined).failures.length > 0, 'a missing report must fail');
+  const conflicting = { ...measured, coldStartMs: { ...measured, totalMs: measured.totalMs + 1000 } };
+  assert.ok(checkBudget(budget, conflicting).failures.some((line) => /disagrees/.test(line)), 'shapes that disagree must fail');
 });

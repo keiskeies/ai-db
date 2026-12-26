@@ -148,7 +148,7 @@ test('device bootstrap returns only ACL-scoped data and read-only initialization
   assert.equal(response.headers.get('cache-control'), 'no-store');
 });
 
-test('device artifacts are filtered by source connection and memories keep working', async () => {
+test('device artifacts and memories are filtered by source connection (P1-13)', async () => {
   const allowedArtifact = gateway.store.createArtifact({
     type: 'report',
     title: 'allowed-report',
@@ -177,15 +177,121 @@ test('device artifacts are filtered by source connection and memories keep worki
   assert.equal((await api(`/artifacts/${allowedArtifact.id}`, {}, DEVICE_TOKEN)).status, 200);
   assert.equal((await api(`/artifacts/${deniedArtifact.id}`, {}, DEVICE_TOKEN)).status, 404);
 
-  const created = await api('/agent/memories', post({
-    title: '设备记忆', content: '移动端可维护 Agent 记忆', kind: 'fact', scopeType: 'global',
-  }), DEVICE_TOKEN);
-  assert.equal(created.status, 201, JSON.stringify(created.body));
-  const memories = await api('/agent/memories', {}, DEVICE_TOKEN);
+  const allowedDbMemory = gateway.store.createMemory(
+    { kind: 'fact', title: 'allowed-db', content: '属于授权连接', scopeType: 'database' },
+    { connectionId: allowed.id, database: 'main' },
+  );
+  const allowedTableMemory = gateway.store.createMemory(
+    { kind: 'fact', title: 'allowed-table', content: '属于授权连接的表', scopeType: 'table', scopeKey: `${allowed.id}/items` },
+  );
+  const deniedConnectionMemory = gateway.store.createMemory(
+    { kind: 'fact', title: 'denied-connection', content: '属于未授权连接', scopeType: 'connection', scopeKey: denied.id },
+  );
+  const deniedDbMemory = gateway.store.createMemory(
+    { kind: 'fact', title: 'denied-db', content: '属于未授权连接的库', scopeType: 'database', scopeKey: `${denied.id}/main` },
+  );
+  const deniedTableMemory = gateway.store.createMemory(
+    { kind: 'fact', title: 'denied-table', content: '属于未授权连接的表', scopeType: 'table', scopeKey: `${denied.id}/items` },
+  );
+  const globalMemory = gateway.store.createMemory(
+    { kind: 'fact', title: 'global-memory', content: '全局共享记忆' },
+  );
+
+  const memories = await api('/agent/memories?limit=500', {}, DEVICE_TOKEN);
   assert.equal(memories.status, 200);
-  assert.ok(memories.body.memories.some((item: { id: string }) => item.id === created.body.memory.id));
-  const removed = await api(`/agent/memories/${created.body.memory.id}`, { method: 'DELETE' }, DEVICE_TOKEN);
-  assert.equal(removed.status, 204);
+  const memoryIds = memories.body.memories.map((item: { id: string }) => item.id);
+  assert.ok(memoryIds.includes(allowedDbMemory.id), '授权连接的库级记忆应可见');
+  assert.ok(memoryIds.includes(allowedTableMemory.id), '授权连接的表级记忆应可见');
+  assert.ok(memoryIds.includes(globalMemory.id), 'global 记忆是共享作用域');
+  assert.ok(!memoryIds.includes(deniedConnectionMemory.id), '不得暴露其他连接级别的记忆');
+  assert.ok(!memoryIds.includes(deniedDbMemory.id), '不得暴露其他连接库级记忆');
+  assert.ok(!memoryIds.includes(deniedTableMemory.id), '不得暴露其他连接表级记忆');
+
+  const adminList = await api('/agent/memories?limit=500', {});
+  assert.ok(adminList.body.memories.some((item: { id: string }) => item.id === deniedConnectionMemory.id));
+  const adminDeviceList = await api('/agent/memories?limit=500', {}, ADMIN_DEVICE_TOKEN);
+  assert.equal(adminDeviceList.status, 200);
+  assert.ok(adminDeviceList.body.memories.some((item: { id: string }) => item.id === deniedConnectionMemory.id));
+
+  // 写路径同样必须按连接 ACL 校验，且不能被 body.scopeKey 绕过。
+  const allowedCreate = await api('/agent/memories', post({
+    kind: 'fact', title: 'allowed-created', content: '授权连接上的新记忆', connectionId: allowed.id,
+  }), DEVICE_TOKEN);
+  assert.equal(allowedCreate.status, 201, JSON.stringify(allowedCreate.body));
+  assert.equal(allowedCreate.body.memory.scopeType, 'connection');
+  assert.equal(allowedCreate.body.memory.scopeKey, allowed.id);
+
+  const deniedCreate = await api('/agent/memories', post({
+    kind: 'fact', title: 'denied-created', content: '未授权连接', connectionId: denied.id,
+  }), DEVICE_TOKEN);
+  assert.equal(deniedCreate.status, 403, JSON.stringify(deniedCreate.body));
+  assert.equal(deniedCreate.body.error?.code, 'CONNECTION_FORBIDDEN');
+
+  const spoofedCreate = await api('/agent/memories', post({
+    kind: 'fact', title: 'spoofed', content: '伪造作用域', scopeType: 'connection', scopeKey: denied.id,
+  }), DEVICE_TOKEN);
+  assert.equal(spoofedCreate.status, 403, JSON.stringify(spoofedCreate.body));
+  assert.equal(spoofedCreate.body.error?.code, 'CONNECTION_FORBIDDEN');
+
+  const denyPut = await api(`/agent/memories/${deniedConnectionMemory.id}`, {
+    method: 'PUT', body: JSON.stringify({ title: 'hijacked' }),
+  }, DEVICE_TOKEN);
+  assert.equal(denyPut.status, 403, JSON.stringify(denyPut.body));
+  assert.equal(denyPut.body.error?.code, 'CONNECTION_FORBIDDEN');
+  const denyDelete = await api(`/agent/memories/${deniedConnectionMemory.id}`, { method: 'DELETE' }, DEVICE_TOKEN);
+  assert.equal(denyDelete.status, 403, JSON.stringify(denyDelete.body));
+  assert.equal(gateway.store.getMemory(deniedConnectionMemory.id)?.title, 'denied-connection');
+
+  const allowPut = await api(`/agent/memories/${allowedDbMemory.id}`, {
+    method: 'PUT', body: JSON.stringify({ pinned: true }),
+  }, DEVICE_TOKEN);
+  assert.equal(allowPut.status, 200, JSON.stringify(allowPut.body));
+  assert.equal(allowPut.body.memory.pinned, true);
+  const allowDelete = await api(`/agent/memories/${allowedCreate.body.memory.id}`, { method: 'DELETE' }, DEVICE_TOKEN);
+  assert.equal(allowDelete.status, 204);
+
+  // 移动端 MemoryDraftSheet 的 createMemory({kind,title,content}) 没有 connectionId：global 仍可写。
+  const globalCreate = await api('/agent/memories', post({
+    title: '设备记忆', content: '移动端可维护共享记忆', kind: 'fact',
+  }), DEVICE_TOKEN);
+  assert.equal(globalCreate.status, 201, JSON.stringify(globalCreate.body));
+  assert.equal(globalCreate.body.memory.scopeType, 'global');
+
+  // 列表先过滤再 LIMIT：未授权记忆不能把授权记忆挤出 limit=1 的结果。
+  const limited = await api('/agent/memories?limit=1', {}, DEVICE_TOKEN);
+  assert.equal(limited.status, 200);
+  assert.equal(limited.body.memories.length, 1);
+  assert.ok(![deniedConnectionMemory.id, deniedDbMemory.id, deniedTableMemory.id].includes(limited.body.memories[0].id));
+});
+
+test('device artifact list applies the connection ACL before limit and offset (P1-13)', async () => {
+  const deniedMany = Array.from({ length: 5 }, (_, i) => gateway.store.createArtifact({
+    type: 'report',
+    title: `denied-page-${i}`,
+    status: 'ready',
+    spec: { version: 1, type: 'report', title: `denied-page-${i}`, sources: [{ connectionId: denied.id }] },
+  }));
+  const allowedLatest = gateway.store.createArtifact({
+    type: 'report',
+    title: 'allowed-after-denied',
+    status: 'ready',
+    spec: { version: 1, type: 'report', title: 'allowed-after-denied', sources: [{ connectionId: allowed.id }] },
+  });
+  for (const artifact of deniedMany) assert.ok(artifact.id);
+
+  const limited = await api('/artifacts?limit=1', {}, DEVICE_TOKEN);
+  assert.equal(limited.status, 200, JSON.stringify(limited.body));
+  assert.equal(limited.body.artifacts.length, 1);
+  assert.equal(limited.body.artifacts[0].id, allowedLatest.id, '被过滤的未授权产物不能把授权产物挤出 limit');
+
+  const all = await api('/artifacts?limit=500', {}, DEVICE_TOKEN);
+  assert.ok(all.body.artifacts.every((item: { id: string }) => item.id !== deniedMany[0].id));
+
+  const asAdmin = await api('/artifacts?limit=500', {});
+  assert.ok(asAdmin.body.artifacts.some((item: { id: string }) => item.id === deniedMany[0].id));
+  const asAdminDevice = await api('/artifacts?limit=500', {}, ADMIN_DEVICE_TOKEN);
+  assert.equal(asAdminDevice.status, 200);
+  assert.ok(asAdminDevice.body.artifacts.some((item: { id: string }) => item.id === deniedMany[0].id));
 });
 
 test('revoked and readonly MCP devices cannot bootstrap', async () => {

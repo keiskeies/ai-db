@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { networkInterfaces } from 'node:os';
 import type { NextFunction, Request, Response } from 'express';
-import { classifySql, engineMeta, engineUsesSchema, isSqlEngine, type ConnectionConfig } from '@aidb/core';
+import { classifySql, engineMeta, engineUsesSchema, isSqlEngine, type ConnectionConfig, type Engine } from '@aidb/core';
 import type { GatewayEvents } from '../events';
 import type { GatewayConfig } from '../config';
 import type { ConnectionManager } from '../manager';
@@ -289,9 +289,10 @@ export function assertSqlEngine(conn: ConnectionConfig): void {
   });
 }
 
-export function classifyForAudit(sql: string) {
+/** 审计记录的风险分级；必须传入连接的 engine：方言可执行注释（MySQL 的 `/*!` 注释）等语法依赖方言。 */
+export function classifyForAudit(sql: string, engine?: Engine) {
   try {
-    return classifySql(sql).risk;
+    return classifySql(sql, engine).risk;
   } catch {
     return undefined;
   }

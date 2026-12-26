@@ -13,7 +13,7 @@ import { api } from '../lib/api';
 import { deliverExport } from '../lib/exportDelivery';
 import { formatDuration } from '../lib/format';
 import { formatSql } from '../lib/sqlFormat';
-import { useApp, type Tab } from '../store';
+import { useApp, cancelSqlDraft, flushSqlDraft, scheduleSqlDraft, type Tab } from '../store';
 import { askPrompt } from './AskDialog';
 import { ChartView, type ChartSpec } from './ChartView';
 import type { ChartType } from './ChartToolbar';
@@ -110,7 +110,10 @@ export function QueryView({ tab }: { tab: QueryTab }) {
   const canEditRecords = conn ? editsRecords(conn.engine) : false;
   const canLineProtocol = conn ? writesLineProtocol(conn.engine) : false;
   const canTransaction = conn ? supportsTransactions(conn.engine) : false;
-  const [txSession, setTxSession] = useState<string | null>(null);
+  // P1-5：事务会话提升到 store（按连接），切标签再回来不会丢；同连接的所有查询页共享。
+  const tx = useApp((s) => s.txByConnection[tab.connectionId]);
+  const beginTransaction = useApp((s) => s.beginTransaction);
+  const finishTransaction = useApp((s) => s.finishTransaction);
   const [queryLimit, setQueryLimit] = useState(settings.defaultLimit || 100);
   const schemasForTab = useApp((s) => s.schemas[tab.connectionId]);
   const sqlSchema = useMemo(() => buildSqlSchema(schemasForTab, tab.database), [schemasForTab, tab.database]);
@@ -163,8 +166,6 @@ export function QueryView({ tab }: { tab: QueryTab }) {
   const runSeq = useRef(0);
   // 运行/脚本执行共用一个中止句柄：取消按钮 abort 它，网关靠连接 close 终止服务端查询（WP2 G1）。
   const runAbortRef = useRef<AbortController | null>(null);
-  // 上次已持久化到 tab 的 SQL（仅在真正写库时更新），用于卸载/切 tab 时去重，避免 updateTab 自我触发放大。
-  const savedSqlRef = useRef(tab.sql);
   const runRef = useRef<() => void>(() => undefined);
   const isDark = settings.theme === 'dark' || (settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
 
@@ -221,6 +222,8 @@ export function QueryView({ tab }: { tab: QueryTab }) {
             const next = update.state.doc.toString();
             sqlRef.current = next;
             setSql(next);
+            // P1-4：草稿防抖写回 store（tab.sql 就是持久化字段），不再只在卸载时兜底。
+            scheduleSqlDraft(tab.id, next);
           }
         }),
       ],
@@ -228,32 +231,12 @@ export function QueryView({ tab }: { tab: QueryTab }) {
     const view = new EditorView({ state, parent: host });
     viewRef.current = view;
     return () => {
-      // 卸载（切 tab / 切连接 / 组件销毁）前把编辑器里的最新 doc 存回 tab，
-      // 避免扔到 updateList listener 之外的未提交改动。若与上次已持久化的值相同则跳过，
-      // 防止 updateTab → tabs 更新 → 重渲染 → 再次触发卸载的自我循环。
-      const live = view.state.doc.toString();
-      if (savedSqlRef.current !== live) {
-        sqlRef.current = live;
-        savedSqlRef.current = live;
-        updateTab(tab.id, { sql: live });
-      }
+      // 卸载（切 tab / 切连接 / 组件销毁）前立刻 flush 尚未落盘的防抖草稿。
+      flushSqlDraft(tab.id);
       view.destroy();
       viewRef.current = null;
     };
   }, [tab.id, conn?.engine, isDark]);
-
-  useEffect(() => {
-    return () => {
-      const live = viewRef.current?.state.doc.toString();
-      if (live !== undefined && savedSqlRef.current !== live) {
-        sqlRef.current = live;
-        savedSqlRef.current = live;
-        updateTab(tab.id, { sql: live });
-      }
-    };
-    // 卸载时读取 viewRef 当前引用拿到最新 doc（不依赖可能陈旧的 sqlRef 快照）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, updateTab]);
 
   useEffect(() => {
     let active = true;
@@ -282,27 +265,11 @@ export function QueryView({ tab }: { tab: QueryTab }) {
 
   const startTx = async () => {
     if (!conn) return;
-    const sessionId = `${conn.id}:${Date.now()}`;
-    try {
-      await api.beginTransaction({ connectionId: conn.id, sessionId, database: tab.database });
-      setTxSession(sessionId);
-      notify('info', tr("事务已开启"), tr("提交前数据不会落库"));
-    } catch (err: any) {
-      notify('error', tr("开启事务失败"), err?.message);
-    }
+    await beginTransaction(conn.id, tab.database);
   };
 
   const finishTx = async (mode: 'commit' | 'rollback') => {
-    if (!txSession) return;
-    try {
-      if (mode === 'commit') await api.commitTransaction({ sessionId: txSession });
-      else await api.rollbackTransaction({ sessionId: txSession });
-      setTxSession(null);
-      notify('success', mode === 'commit' ? tr("事务已提交") : tr("事务已回滚"), '');
-      void loadSchema(tab.connectionId, true, tab.database).catch(() => undefined);
-    } catch (err: any) {
-      notify('error', mode === 'commit' ? tr("提交失败") : tr("回滚失败"), err?.message);
-    }
+    await finishTransaction(tab.connectionId, mode);
   };
 
   const run = async (override?: string) => {
@@ -316,6 +283,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
     runAbortRef.current = controller;
     setRunning(true);
     setError(null);
+    cancelSqlDraft(tab.id);
     updateTab(tab.id, { sql: text });
     try {
       const { batch: result } = await api.query({
@@ -323,9 +291,11 @@ export function QueryView({ tab }: { tab: QueryTab }) {
         database: tab.database,
         sql: text,
         limit: queryLimit,
-        sessionId: txSession ?? undefined,
+        sessionId: tx?.sessionId ?? undefined,
       }, controller.signal);
       if (seq !== runSeq.current) return;
+      // 执行成功 = 这份 SQL 已生效，把它记为「已保存」基线；之后继续编辑才算 dirty。
+      updateTab(tab.id, { sql: text, savedSql: text });
       setBatch(result);
       setActiveSet(0);
       setResultTab('results');
@@ -393,6 +363,8 @@ export function QueryView({ tab }: { tab: QueryTab }) {
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      // P2-2：确认框/审批等模态弹层打开时，窗口级快捷键（Ctrl+S / Ctrl+Shift+F 等）不生效。
+      if (document.querySelector('[aria-modal="true"]')) return;
       const mod = event.metaKey || event.ctrlKey;
       if (!mod) return;
       const key = event.key.toLowerCase();
@@ -441,6 +413,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
     runAbortRef.current = controller;
     setRunning(true);
     setError(null);
+    cancelSqlDraft(tab.id);
     updateTab(tab.id, { sql: text });
     try {
       const { batch: result } = await api.query({
@@ -451,6 +424,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
         allowMulti: true,
       }, controller.signal);
       if (seq !== runSeq.current) return;
+      updateTab(tab.id, { sql: text, savedSql: text });
       setBatch(result);
       setActiveSet(0);
       setResultTab('results');
@@ -474,6 +448,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
     const text = await file.text();
     const view = viewRef.current;
     if (view) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+    cancelSqlDraft(tab.id);
     sqlRef.current = text;
     setSql(text);
     updateTab(tab.id, { sql: text });
@@ -639,6 +614,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
   const applyHistory = (text: string) => {
     const view = viewRef.current;
     if (!view) return;
+    cancelSqlDraft(tab.id);
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
     sqlRef.current = text;
     setSql(text);
@@ -658,6 +634,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
           className="select query-select"
           value={tab.connectionId}
           onChange={(e) => {
+            flushSqlDraft(tab.id);
             const next = connections.find((item) => item.id === e.target.value);
             updateTab(tab.id, { connectionId: e.target.value, database: next?.database });
             setActiveConnection(e.target.value);
@@ -752,7 +729,7 @@ export function QueryView({ tab }: { tab: QueryTab }) {
             <FilePlus size={12} /> <span className="btn-text">{tr(" 写入行协议 ")}</span></button>
         ) : null}
         {canTransaction && conn && !conn.readonly ? (
-          txSession ? (
+          tx ? (
             <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }} data-testid="tx-active">
               <span className="badge">{tr("事务中")}</span>
               <button className="btn small" onClick={() => void finishTx('commit')} title={tr("提交事务")} data-testid="tx-commit">

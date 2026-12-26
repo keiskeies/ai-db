@@ -57,6 +57,7 @@ export function Workspace({
   const setAgentWidth = useApp((s) => s.setAgentWidth);
   const openContextMenu = useApp((s) => s.openContextMenu);
   const t = useApp((s) => s.t);
+  const txByConnection = useApp((s) => s.txByConnection);
 
   const active = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
@@ -85,6 +86,14 @@ export function Workspace({
               data-testid={`tab-${tab.kind}`}
             >
               <TabIcon kind={tab.kind} />
+              {'connectionId' in tab && txByConnection[tab.connectionId] ? (
+                <span
+                  data-testid="tab-tx-indicator"
+                  aria-label={tr("事务中")}
+                  title={tr("事务中")}
+                  style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: 'var(--warning, var(--accent))', flex: 'none' }}
+                />
+              ) : null}
               <button
                 type="button"
                 className="tab-label"

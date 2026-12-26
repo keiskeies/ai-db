@@ -334,6 +334,8 @@ export class Store {
       excludeKinds?: MemoryKind[];
       /** 作用域下推到 SQL：先过滤再取 top-N，避免全库前 500 条把本作用域的记忆挤出去。 */
       scope?: { connectionId?: string; database?: string };
+      /** 设备凭据的连接 ACL（P1-13）：只返回 global 与这些连接下的记忆。 */
+      connectionIds?: string[];
     } = {},
   ): Memory[] {
     return this.agent.listMemories(opts);
@@ -674,7 +676,7 @@ export class Store {
     this.dashboards.removeDashboardSchedule(connectionId, database);
   }
 
-  listArtifacts(opts: { type?: ArtifactType; limit?: number; offset?: number } = {}): ArtifactInfo[] {
+  listArtifacts(opts: { type?: ArtifactType; limit?: number; offset?: number; connectionIds?: string[] } = {}): ArtifactInfo[] {
     return this.artifacts.listArtifacts(opts);
   }
 

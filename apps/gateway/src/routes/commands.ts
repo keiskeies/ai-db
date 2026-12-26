@@ -136,10 +136,12 @@ export function createCommandsRouter(deps: ApiDeps): Router {
   });
 
   router.get('/artifacts', (req, res) => {
+    const access = res.locals.agentAccess as { connectionIds: string[] } | undefined;
     res.json({
       artifacts: store.listArtifacts({
         type: str(req.query.type) as ArtifactType | undefined,
         limit: num(req.query.limit, 100, 1, 500),
+        ...(access ? { connectionIds: access.connectionIds } : {}),
       }).filter((artifact) => deviceCanReadArtifact(res, artifact)),
     });
   });

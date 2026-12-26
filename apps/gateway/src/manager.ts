@@ -1558,9 +1558,11 @@ export class ConnectionManager {
    * 取消一次仍在执行的查询（G1：客户端提前断开）。返回是否命中活动执行。
    *
    * 事务内不能销毁连接——那会中止用户整个事务，只标记放弃结果，查询在超时
-   * 看门狗约束下跑完，结果由路由层丢弃。同连接还挂着别的事务会话时同理，
-   * 避免连带回滚别人的事务。其余情况销毁该连接的缓存驱动：MySQL/PG 连接
-   * 断开即终止服务端查询；其他引擎按驱动能力尽力而为。驱动会在下次查询时重建。
+   * 看门狗约束下跑完，结果由路由层丢弃。非事务查询优先按 executionId 点名取消
+   * （驱动 destroyExecutionConnections，如 MySQL 只登记普通池路径的连接）；命中
+   * 即止住该查询，不触碰事务固定连接。仅当该连接上没有其它事务会话时，点名
+   * 落空才回落整池 destroy + close；有事务会话时整池销毁会连带回滚别人的事务，
+   * 此情况下驱动不支持点名取消就只能标记放弃，交给查询超时看门狗兜底（P2-4）。
    */
   releaseExecution(executionId: string): void {
     // 已取消但底层写仍未结束时，追踪必须保留到写真正完成，重试停止才找得到连接。
@@ -1573,12 +1575,11 @@ export class ConnectionManager {
     this.abandonedExecutions.add(executionId);
     if (!active) return false;
     active.abandoned = true;
-    const txOnConnection = [...this.txSessions.values()].some((s) => s.connectionId === active.connectionId);
-    if (active.inTx || txOnConnection) return true;
+    if (active.inTx) return true;
     const cached = this.clients.get(active.connectionId);
     // 点名销毁优先（T14）：驱动能只断开本次执行的连接时，同连接上其它会话的
-    // 查询不该被连坐。0/未实现（pg 等本期未实现）/抛错一律回落整池销毁——
-    // fail-safe：宁可误伤也不留挂死查询，回落路径与不实现该方法时的行为逐字一致。
+    // 查询不该被连坐。MySQL 的登记表只登记普通池路径，事务固定连接不参与，
+    // 因此即使同连接挂着事务会话，这里点名销毁的也只会是本次查询自己的连接。
     let destroyed = 0;
     if (cached) {
       try {
@@ -1587,12 +1588,17 @@ export class ConnectionManager {
         destroyed = 0;
       }
     }
-    if (destroyed === 0) {
-      if (cached) this.destroyDriverConnections(cached.driver);
-      // close() 负责摘缓存与清事务会话；单独 pool.end() 是温和关闭（mysql2 会等
-      // 当前命令跑完），杀不掉正在执行的查询，所以先 destroy 再 close。
-      void this.close(active.connectionId).catch(() => undefined);
-    }
+    if (destroyed > 0) return true;
+    // 同连接仍有事务会话时绝不能回落整池 destroy/close：那会杀掉事务固定连接、
+    // 连带回滚别人的事务。0/未实现（pg 等本期未实现）/抛错且无事务会话时才
+    // 回落整池销毁（fail-safe：宁可误伤也不留挂死查询）；有事务会话只能放弃
+    // 结果，由查询超时看门狗兜底（P2-4 的驱动缺口）。
+    const txOnConnection = [...this.txSessions.values()].some((s) => s.connectionId === active.connectionId);
+    if (txOnConnection) return true;
+    if (cached) this.destroyDriverConnections(cached.driver);
+    // close() 负责摘缓存与清事务会话；单独 pool.end() 是温和关闭（mysql2 会等
+    // 当前命令跑完），杀不掉正在执行的查询，所以先 destroy 再 close。
+    void this.close(active.connectionId).catch(() => undefined);
     return true;
   }
 

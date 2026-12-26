@@ -956,5 +956,6 @@
   "关闭后以明文协商登录，仅用于实例要求非默认加密配置的场景": "Turns off encrypted login negotiation; use only when the instance requires a non-default encryption configuration",
   "仅当实例要求非默认的通信加密配置时才关闭；关闭会降低口令传输保护。": "Turn this off only when the instance requires a non-default communication encryption configuration; turning it off weakens the protection of your password in transit.",
   "正在取消…": "Canceling…",
-  "重新扫码配对": "Re-scan to pair"
+  "重新扫码配对": "Re-scan to pair",
+  "将修改 {0} 行。": "{0} row(s) will be modified."
 }

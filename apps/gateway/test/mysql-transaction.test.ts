@@ -175,3 +175,78 @@ test('PostgreSQL 跨请求事务：提交保留、回滚撤销', { skip: !PG_POR
 
   await run('DROP TABLE IF EXISTS tx_probe');
 });
+
+test('MySQL 事务内超时 → 会话中毒只能 ROLLBACK，且部分写入不落盘', { skip: !PORT }, async () => {
+  const env = await harness();
+  after(env.close);
+  const created = await env.api<{ connection: { id: string } }>('/connections', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'mysql-tx-timeout', engine: 'mysql', host: '127.0.0.1', port: PORT, user: 'root', password: PASSWORD,
+      database: DB, groupName: 'live', color: 'blue', environment: 'dev', readonly: false,
+    }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const connectionId = created.body.connection.id;
+  const q = (sql: string, sessionId?: string) =>
+    env.api<any>('/query', { method: 'POST', body: JSON.stringify({ connectionId, database: DB, sql, sessionId }) });
+  assert.equal((await env.api('/settings', { method: 'PUT', body: JSON.stringify({ queryTimeoutMs: 400 }) })).status, 200);
+  assert.equal((await q('DROP TABLE IF EXISTS tx_timeout_probe')).status, 200);
+  assert.equal((await q('CREATE TABLE tx_timeout_probe (id INT PRIMARY KEY, v INT) ENGINE=InnoDB')).status, 200);
+  assert.equal((await q('INSERT INTO tx_timeout_probe VALUES (1, 0)')).status, 200);
+
+  assert.equal((await env.api('/tx/begin', { method: 'POST', body: JSON.stringify({ connectionId, database: DB, sessionId: 'my-timeout' }) })).status, 200);
+  const slow = await q('UPDATE tx_timeout_probe SET v = 1 WHERE SLEEP(1) = 0', 'my-timeout');
+  assert.equal(slow.status, 504);
+  assert.equal(slow.body.error.code, 'MYSQL_TIMEOUT');
+  const afterTimeout = await q('SELECT 1 AS x', 'my-timeout');
+  assert.equal(afterTimeout.status, 400);
+  assert.equal(afterTimeout.body.error.code, 'TX_ABORTED');
+  const commit = await env.api<any>('/tx/commit', { method: 'POST', body: JSON.stringify({ sessionId: 'my-timeout' }) });
+  assert.equal(commit.status, 400);
+  assert.equal(commit.body.error.code, 'TX_ABORTED');
+  assert.equal((await env.api('/tx/rollback', { method: 'POST', body: JSON.stringify({ sessionId: 'my-timeout' }) })).status, 200);
+  const fresh = await q('SELECT v FROM tx_timeout_probe WHERE id = 1');
+  assert.equal(fresh.status, 200);
+  assert.deepEqual(fresh.body.batch.sets[0].rows, [[0]], '超时事务的部分写入必须已回滚');
+  assert.equal((await env.api('/tx/commit', { method: 'POST', body: JSON.stringify({ sessionId: 'my-timeout' }) })).status, 404);
+  await q('DROP TABLE IF EXISTS tx_timeout_probe');
+});
+
+test('PostgreSQL 事务内超时 → 会话中毒只能 ROLLBACK，且部分写入不落盘', { skip: !PG_PORT }, async () => {
+  const env = await harness();
+  after(env.close);
+  const created = await env.api<{ connection: { id: string } }>('/connections', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'pg-tx-timeout', engine: 'postgresql', host: '127.0.0.1', port: PG_PORT, user: 'postgres', password: PG_PASSWORD,
+      database: 'aidb_tx', groupName: 'live', color: 'blue', environment: 'dev', readonly: false,
+    }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const connectionId = created.body.connection.id;
+  const q = (sql: string, sessionId?: string) =>
+    env.api<any>('/query', { method: 'POST', body: JSON.stringify({ connectionId, database: 'aidb_tx', sql, sessionId }) });
+  assert.equal((await env.api('/settings', { method: 'PUT', body: JSON.stringify({ queryTimeoutMs: 400 }) })).status, 200);
+  assert.equal((await q('DROP TABLE IF EXISTS tx_timeout_probe')).status, 200);
+  assert.equal((await q('CREATE TABLE tx_timeout_probe (id INT PRIMARY KEY, v INT)')).status, 200);
+  assert.equal((await q('INSERT INTO tx_timeout_probe VALUES (1, 0)')).status, 200);
+
+  assert.equal((await env.api('/tx/begin', { method: 'POST', body: JSON.stringify({ connectionId, database: 'aidb_tx', sessionId: 'pg-timeout' }) })).status, 200);
+  assert.equal((await q('UPDATE tx_timeout_probe SET v = 1 WHERE id = 1', 'pg-timeout')).status, 200);
+  const slow = await q('SELECT pg_sleep(5)', 'pg-timeout');
+  assert.equal(slow.status, 504);
+  assert.equal(slow.body.error.code, 'PG_TIMEOUT');
+  const afterTimeout = await q('SELECT 1 AS x', 'pg-timeout');
+  assert.equal(afterTimeout.status, 400);
+  assert.equal(afterTimeout.body.error.code, 'TX_ABORTED');
+  const commit = await env.api<any>('/tx/commit', { method: 'POST', body: JSON.stringify({ sessionId: 'pg-timeout' }) });
+  assert.equal(commit.status, 400);
+  assert.equal(commit.body.error.code, 'TX_ABORTED');
+  assert.equal((await env.api('/tx/rollback', { method: 'POST', body: JSON.stringify({ sessionId: 'pg-timeout' }) })).status, 200);
+  const fresh = await q('SELECT v FROM tx_timeout_probe WHERE id = 1');
+  assert.equal(fresh.status, 200);
+  assert.deepEqual(fresh.body.batch.sets[0].rows, [[0]], '超时事务的部分写入必须已回滚');
+  assert.equal((await env.api('/tx/commit', { method: 'POST', body: JSON.stringify({ sessionId: 'pg-timeout' }) })).status, 404);
+  await q('DROP TABLE IF EXISTS tx_timeout_probe');
+});

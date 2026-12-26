@@ -340,6 +340,12 @@ export function createApiRouter(deps: ApiDeps): Router {
       return;
     }
 
+    if (method === 'PUT') {
+      // 记忆更新：路由处理器按目标记忆的 scopeKey 做连接 ACL 校验（P1-13），
+      // 矩阵层只放行该路径，不凭 body 授权。
+      if (/^\/agent\/memories\/[^/]+$/.test(p)) return next();
+    }
+
     if (method === 'PATCH') {
       const memoryPatch = /^\/agent\/memories\/([^/]+)$/.exec(p);
       if (memoryPatch) return next();

@@ -31,6 +31,7 @@ import { DbError, type Driver } from './drivers';
 import { throwIfAborted } from './drivers/timeout';
 import { estimateRowBytes, supportsRowStream, supportsTransaction } from './drivers/types';
 import { toCsv, toSqlInserts, type ExportFormat } from './exportFormat';
+import { insertBatchSize } from './features/transfer';
 import type { ConnectionManager } from './manager';
 
 import type { Store } from './store';
@@ -147,16 +148,25 @@ export interface ImportOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * 整型列的文本归一：仅 JS 安全整数（±(2^53-1)）转 number，超界保留原字符串。
+ * Number() 会把 9007199254740993 静默舍入成 9007199254740992——BIGINT 主键经
+ * coerceValue 进入 update/delete 的 WHERE 时会改错/删错行（P2-6）。
+ * 非整数文本（如 "1.5"）维持原有 Number() 行为，避免改变既有宽松导入。
+ */
+function coerceIntegerText(value: string): unknown {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return value;
+  return Number.isInteger(n) && !Number.isSafeInteger(n) ? value : n;
+}
+
 export function coerceValue(value: unknown, type: string): unknown {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'string') return value;
   const t = type.toLowerCase();
   if (value === '') return /char|text|json|uuid|blob/.test(t) ? '' : null;
   if (/bool/.test(t)) return /^(1|true|yes|y)$/i.test(value);
-  if (/int|serial/.test(t)) {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : value;
-  }
+  if (/int|serial/.test(t)) return coerceIntegerText(value);
   if (/numeric|decimal|real|double|float/.test(t)) {
     const n = Number(value);
     return Number.isFinite(n) ? n : value;
@@ -175,10 +185,7 @@ function coerce(value: string, type: string): unknown {
   const t = type.toLowerCase();
   if (value === '') return /char|text|json/.test(t) ? '' : null;
   if (/bool/.test(t)) return /^(1|true|yes|y)$/i.test(value);
-  if (/int|serial/.test(t)) {
-    const n = Number(value);
-    return Number.isFinite(n) ? n : value;
-  }
+  if (/int|serial/.test(t)) return coerceIntegerText(value);
   if (/numeric|decimal|real|double|float/.test(t)) {
     const n = Number(value);
     return Number.isFinite(n) ? n : value;
@@ -384,20 +391,106 @@ export async function importCsv(
   }
   if (errors.length) return { inserted: 0, skipped: dataRows.length, errors, columns };
 
-  const sql = buildInsert(conn.engine, table.name, columns, dataRows.length, engineUsesSchema(conn.engine) ? table.schema : undefined);
-  throwIfAborted(opts.signal);
-  try {
-    const result = await manager.runParams(connectionId, sql, params, {
-      database: opts.database ?? conn.database,
-      actor: 'user',
-      executionId: opts.executionId,
-      signal: opts.signal,
+  // 整个导入必须是一个事务：分批 INSERT 共用同一事务会话，任何一批失败都回滚全部批次。
+  // 不支持事务的引擎不再退化为逐批自动提交（会留下半份数据），直接拒绝写入。
+  if (!supportsTransactionalWrites(conn.engine)) {
+    throw new DbError(`${engineMeta(conn.engine).label} 不支持事务，无法保证 CSV 导入的原子性，已拒绝写入`, {
+      code: 'IMPORT_ATOMIC_UNSUPPORTED',
+      hint: '该数据库引擎不支持事务；请改用支持事务的目标表，或手工导入文件',
     });
-    throwIfAborted(opts.signal);
-    return { inserted: result.affected ?? dataRows.length, skipped: 0, errors: [], columns };
+  }
+  let transactionDriver: Driver;
+  try {
+    transactionDriver = await manager.rawDriver(connectionId);
   } catch (err: any) {
-    if (err?.code === 'ABORTED') throw err;
-    throw new DbError(`导入失败，已回滚：${err.message}`, { code: 'IMPORT_FAILED', hint: '检查列类型与 CSV 内容是否匹配' });
+    throw new DbError(`导入失败，无法确认事务能力，未执行任何 INSERT：${err?.message ?? err}`, {
+      code: 'IMPORT_FAILED',
+      hint: '检查数据库连接是否可用',
+    });
+  }
+  if (!supportsTransaction(transactionDriver)) {
+    throw new DbError('当前数据库驱动不支持事务，无法保证 CSV 导入的原子性，已拒绝写入', {
+      code: 'IMPORT_ATOMIC_UNSUPPORTED',
+      hint: '当前数据库驱动未实现事务；请检查连接配置或改用支持事务的引擎',
+    });
+  }
+
+  const txId = `import-csv-${randomUUID()}`;
+  const database = opts.database ?? conn.database;
+  const txOptions = {
+    database,
+    actor: 'user' as const,
+    executionId: opts.executionId,
+    signal: opts.signal,
+    sessionId: txId,
+    requireTransaction: true,
+    atomicWrite: true as const,
+  };
+  let began = false;
+  let committing = false;
+  let committed = false;
+  try {
+    await manager.beginTransaction(txId, connectionId, { database, actor: 'user', executionId: opts.executionId, signal: opts.signal, atomicWrite: true });
+    began = true;
+    const batchSize = insertBatchSize(conn.engine, columns.length);
+    let inserted = 0;
+    for (let start = 0; start < dataRows.length; start += batchSize) {
+      throwIfAborted(opts.signal);
+      const chunkSize = Math.min(batchSize, dataRows.length - start);
+      const sql = buildInsert(conn.engine, table.name, columns, chunkSize, engineUsesSchema(conn.engine) ? table.schema : undefined);
+      const result = await manager.runParams(connectionId, sql, params.slice(start * columns.length, (start + chunkSize) * columns.length), txOptions);
+      inserted += result.affected ?? chunkSize;
+    }
+    throwIfAborted(opts.signal);
+    committing = true;
+    await manager.commitTransaction(txId, 'user');
+    committed = true;
+    return { inserted, skipped: 0, errors: [], columns };
+  } catch (err: any) {
+    if (err?.code === 'ABORTED' && !committing) {
+      if (began && !committed) {
+        try {
+          await manager.rollbackTransaction(txId, 'user');
+        } catch (rollbackErr: any) {
+          throw new DbError(`导入已取消，但回滚失败，数据可能已部分写入：${rollbackErr?.message ?? rollbackErr}`, {
+            code: 'ABORTED',
+            hint: '检查目标表，确认是否有本应被取消的行',
+          });
+        }
+      }
+      throw err;
+    }
+    if (!began) {
+      // beginTransaction 抛错时还没有执行过本导入的任何 INSERT。
+      throw new DbError(`导入失败，事务未能开始，未执行任何 INSERT：${err?.message ?? err}`, {
+        code: 'IMPORT_FAILED',
+        hint: '检查数据库连接与目标表是否可用',
+      });
+    }
+    let rollbackError: string | undefined;
+    if (!committed) {
+      try {
+        await manager.rollbackTransaction(txId, 'user');
+      } catch (rollbackErr: any) {
+        rollbackError = rollbackErr?.message ?? String(rollbackErr);
+      }
+    }
+    if (committing) {
+      // COMMIT 已发出后失败：提交可能已生效，不能声称「已回滚」或「未写入」。
+      throw new DbError(
+        rollbackError
+          ? `导入提交事务失败，导入结果未确认：${err?.message ?? err}；回滚也失败：${rollbackError}。提交确认丢失时数据库可能已经生效，请先检查目标表再决定是否重试`
+          : `导入提交事务失败，导入结果未确认：${err?.message ?? err}。提交确认丢失时数据库可能已经生效，请先检查目标表再决定是否重试`,
+        { code: 'IMPORT_COMMIT_UNKNOWN', hint: '检查目标表现有行，避免重复导入' },
+      );
+    }
+    if (rollbackError) {
+      throw new DbError(`导入失败，回滚也失败：${err?.message ?? err}；回滚错误：${rollbackError}。数据可能已部分写入，请检查目标表`, {
+        code: 'IMPORT_FAILED',
+        hint: '检查目标表后手动清理已写入的行，再重试导入',
+      });
+    }
+    throw new DbError(`导入失败，已回滚：${err?.message ?? err}`, { code: 'IMPORT_FAILED', hint: '检查列类型与 CSV 内容是否匹配' });
   }
 }
 

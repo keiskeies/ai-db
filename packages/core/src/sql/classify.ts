@@ -321,6 +321,114 @@ function parseExplainPrefix(code: string): ExplainPrefix {
   return { target: rest, analyze, valid: Boolean(rest) };
 }
 
+/** 从 `open` 处的 `(` 找到与之配对的 `)`；找不到时返回 -1。 */
+function closingParen(code: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < code.length; i += 1) {
+    if (code[i] === '(') depth += 1;
+    else if (code[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** 去掉整句最外层成对包裹的括号，如 `(SELECT ... INTO ...)`。 */
+function stripOuterParens(code: string): string {
+  let out = code.trim();
+  while (out.startsWith('(')) {
+    const close = closingParen(out, 0);
+    if (close !== out.length - 1) break;
+    out = out.slice(1, close).trim();
+  }
+  return out;
+}
+
+/** `WITH ...` 的 CTE 体与主查询。仅用于已 mask 并折叠空白的 code。 */
+interface WithClauseParts {
+  cteBodies: string[];
+  main: string;
+}
+
+/**
+ * 按括号配对拆出 `WITH [RECURSIVE] cte [(cols)] AS [[NOT] MATERIALIZED] (...)` 的
+ * CTE 体与主查询。语法不符合预期时返回 null，由调用方保守处理。
+ */
+function splitWithClause(code: string): WithClauseParts | null {
+  const withMatch = /^WITH\b/.exec(code);
+  if (!withMatch) return null;
+  let i = withMatch[0].length;
+  const skip = () => {
+    while (i < code.length && /\s/.test(code[i])) i += 1;
+  };
+  skip();
+  if (/^RECURSIVE\b/.test(code.slice(i))) i += 'RECURSIVE'.length;
+  const bodies: string[] = [];
+  for (;;) {
+    skip();
+    const nameStart = i;
+    if (code[i] === '"' || code[i] === '`' || code[i] === '[') {
+      const closeQuote = code[i] === '[' ? ']' : code[i];
+      const end = code.indexOf(closeQuote, i + 1);
+      if (end < 0) return null;
+      i = end + 1;
+    } else {
+      while (i < code.length && /[A-Z0-9_$#]/.test(code[i])) i += 1;
+      if (i === nameStart) return null;
+    }
+    skip();
+    // CTE 的列名清单，如 `WITH cte(a, b) AS ...`；按括号配对整个跳过。
+    if (code[i] === '(') {
+      const colsEnd = closingParen(code, i);
+      if (colsEnd < 0) return null;
+      i = colsEnd + 1;
+      skip();
+    }
+    if (!/^AS\b/.test(code.slice(i))) return null;
+    i += 'AS'.length;
+    skip();
+    if (/^NOT\s+MATERIALIZED\b/.test(code.slice(i))) i += 'NOT MATERIALIZED'.length;
+    else if (/^MATERIALIZED\b/.test(code.slice(i))) i += 'MATERIALIZED'.length;
+    skip();
+    if (code[i] !== '(') return null;
+    const bodyEnd = closingParen(code, i);
+    if (bodyEnd < 0) return null;
+    bodies.push(code.slice(i + 1, bodyEnd));
+    i = bodyEnd + 1;
+    skip();
+    if (code[i] === ',') {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  const main = code.slice(i).trim();
+  if (!main || bodies.length === 0) return null;
+  return { cteBodies: bodies, main };
+}
+
+/**
+ * SELECT ... INTO 会写入表/文件（MySQL 还可能是会话变量），不能因为 SELECT 开头就放行。
+ * 只对 mask 后的 code 调用：注释和字符串里的 INTO 已被空格替换。WITH 需要拆出 CTE
+ * 体（体内也可能有 SELECT INTO）与主查询分别判断，不能用整句正则猜。
+ */
+function hasSelectInto(code: string): boolean {
+  const rest = stripOuterParens(code);
+  if (/^WITH\b/.test(rest)) {
+    const parts = splitWithClause(rest);
+    // 不认识的 WITH 变体（例如 SEARCH/CYCLE）：无法逐段判断时，只要出现 INTO 就保守判写。
+    if (!parts) return /\bINTO\b/.test(rest);
+    if (parts.cteBodies.some(hasSelectInto)) return true;
+    const main = stripOuterParens(parts.main);
+    if (/^SELECT\b/.test(main)) return /\bINTO\b/.test(main);
+    // WITH 的主查询只可能是 SELECT/VALUES/TABLE（写关键字在上层已经拦截）；
+    // 其余方言扩展（SEARCH/CYCLE 等）里若出现 INTO，同样保守按写处理。
+    return /\bINTO\b/.test(main);
+  }
+  return /^SELECT\b/.test(rest) && /\bINTO\b/.test(rest);
+}
+
 export function classifyStatement(sql: string, engine?: Engine): StatementInfo {
   const scan = scanSql(sql, engine);
   const code = scan.masked.replace(/\s+/g, ' ').trim().toUpperCase();
@@ -339,7 +447,7 @@ export function classifyStatement(sql: string, engine?: Engine): StatementInfo {
     if (/\bFOR\s+(NO\s+KEY\s+)?UPDATE\b/.test(code) || /\bFOR\s+SHARE\b/.test(code)) {
       return { sql, kind: 'write', verb, reason: 'SELECT 带行锁' };
     }
-    if (/^SELECT\b/.test(code) && /\bINTO\b/.test(code)) {
+    if (hasSelectInto(code)) {
       return { sql, kind: 'write', verb, reason: 'SELECT INTO 会写入表' };
     }
     return { sql, kind: 'read', verb };

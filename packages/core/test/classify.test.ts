@@ -131,3 +131,51 @@ test('未知语法保留 unknown，只读边界与最高风险分类都不会放
   assert.match(readonlyViolation('SELEC 1', 'sqlite') ?? '', /只读/);
   assert.equal(classifySql('SELECT 1; EXEC usp_rebuild_indexes', 'sqlserver').statements[1]?.kind, 'unknown');
 });
+
+// 回归：WITH 开头的 SELECT ... INTO 曾被当 read 放行（只查了 /^SELECT\b/）。
+// 主查询、CTE 体内、嵌套 WITH 都可能是 SELECT INTO，必须逐段判断。
+test('WITH/CTE 主查询里的 SELECT INTO 仍判为 write', () => {
+  const writes = [
+    ['postgresql', 'WITH cte AS (SELECT 1 AS x) SELECT * INTO newtable FROM cte'],
+    ['sqlserver', 'WITH cte AS (SELECT 1 AS x) SELECT * INTO #newtable FROM cte'],
+    ['mysql', "WITH cte AS (SELECT 1 AS x) SELECT * INTO OUTFILE '/tmp/x' FROM cte"],
+    ['sqlite', 'WITH cte AS (SELECT 1 AS x) SELECT * INTO newtable FROM cte'],
+    ['postgresql', 'WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y) SELECT * INTO t FROM a'],
+    ['postgresql', 'WITH a(x), b(y) AS (SELECT 1) SELECT * INTO t FROM a'],
+    ['postgresql', 'WITH RECURSIVE cte(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte WHERE n < 5) SELECT * INTO t FROM cte'],
+    ['postgresql', 'WITH cte AS MATERIALIZED (SELECT 1) SELECT * INTO t FROM cte'],
+    ['postgresql', 'WITH cte AS NOT MATERIALIZED (SELECT 1) SELECT * INTO t FROM cte'],
+    ['postgresql', 'WITH cte AS (SELECT 1) (SELECT * INTO t FROM cte)'],
+    ['postgresql', 'WITH cte AS (WITH a AS (SELECT 1 AS x) SELECT x FROM a) SELECT * INTO t FROM cte'],
+  ] as const;
+  for (const [engine, sql] of writes) {
+    assert.equal(classifyStatement(sql, engine).kind, 'write', sql);
+    assert.equal(classifySql(sql, engine).risk, 'write', sql);
+    assert.match(readonlyViolation(sql, engine) ?? '', /只读/, sql);
+  }
+});
+
+test('CTE 体内的 SELECT INTO 也判为 write', () => {
+  assert.equal(classifyStatement('WITH cte AS (SELECT * INTO newtable FROM t) SELECT * FROM cte', 'postgresql').kind, 'write');
+  assert.equal(classifyStatement('WITH cte AS (WITH a AS (SELECT 1) SELECT * INTO t FROM a) SELECT * FROM cte', 'postgresql').kind, 'write');
+});
+
+test('只读 WITH/CTE 不被 INTO 误判', () => {
+  const reads = [
+    ['postgresql', 'WITH cte AS (SELECT 1 AS x) SELECT * FROM cte'],
+    ['mysql', "WITH cte AS (SELECT 'INTO OUTFILE' AS note) SELECT * FROM cte"],
+    ['postgresql', 'WITH cte AS (SELECT 1 AS x) SELECT * FROM cte /* INTO OUTFILE */'],
+    ['postgresql', 'WITH cte AS (SELECT 1 AS x) SELECT * FROM cte -- INTO t'],
+    ['postgresql', 'WITH cte AS (WITH a AS (SELECT 1 AS x) SELECT x FROM a) SELECT * FROM cte'],
+    ['postgresql', 'WITH a(x), b(y) AS (SELECT 1) SELECT * FROM a'],
+    ['postgresql', 'WITH cte AS MATERIALIZED (SELECT 1) SELECT * FROM cte'],
+  ] as const;
+  for (const [engine, sql] of reads) assert.equal(classifyStatement(sql, engine).kind, 'read', sql);
+  assert.equal(classifyStatement("SELECT 'INTO' AS note FROM t").kind, 'read');
+});
+
+test('WITH 内的写语句与行锁判定保持不变', () => {
+  assert.equal(classifyStatement('WITH x AS (SELECT 1) UPDATE t SET a = 1 WHERE id = 2').kind, 'write');
+  assert.equal(classifyStatement('WITH x AS (SELECT 1) DELETE FROM t').kind, 'destructive');
+  assert.equal(classifyStatement('WITH x AS (SELECT 1) SELECT * FROM t FOR SHARE').kind, 'write');
+});

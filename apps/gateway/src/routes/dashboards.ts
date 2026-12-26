@@ -209,7 +209,7 @@ export function createDashboardsRouter(deps: ApiDeps): Router {
         database,
         tool: 'dashboard_preview',
         sql,
-        risk: classifyForAudit(sql),
+        risk: classifyForAudit(sql, conn.engine),
         approval: 'manual',
         status: preview.error ? 'error' : 'ok',
         durationMs: Date.now() - started,

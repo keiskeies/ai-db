@@ -265,7 +265,8 @@ async function importPrivateKeyFile(sourcePath, userData) {
 }
 
 // 渲染层生成菜单树后经 IPC 下发；语言变更时重发一次即可整体重建。
-ipcMain.handle('menu:set', (_event, spec) => {
+ipcMain.handle('menu:set', (event, spec) => {
+  if (!isTrustedRenderer(event)) return false;
   try {
     return installMenu(spec);
   } catch (err) {
@@ -278,6 +279,18 @@ function sshImportDialogText(value, fallback) {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, 120) : fallback;
 }
 
+// IPC 只接受主窗口主 frame 的请求：同进程里的其它 webContents（webview guest / 弹窗 / 意外加载的页面）
+// 以及子 iframe 都不允许触发主进程的写操作与设置读写。mainWindow 为空或已销毁时一律拒绝。
+function isTrustedRenderer(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  const contents = mainWindow.webContents;
+  if (!contents || event?.sender !== contents) return false;
+  // 真实 IPC 事件都带 senderFrame（frame 导航/销毁后可能读到 null，此时一律拒绝，只放行主 frame）。
+  // 单测里的 fake event 只有 sender、没有该字段，按 sender 相等判定即可。
+  if (!event || !('senderFrame' in event)) return true;
+  return Boolean(event.senderFrame && contents.mainFrame && event.senderFrame === contents.mainFrame);
+}
+
 function sshKeyImportFailure(err) {
   const code = err instanceof SshKeyImportError ? err.code : 'SSH_KEY_IMPORT_FAILED';
   // 只记错误码：绝不把所选路径、私钥内容或任何密码写进日志。
@@ -287,7 +300,7 @@ function sshKeyImportFailure(err) {
 
 // 渲染层只能请求“打开选择器并导入”，不能指定要读取的路径。选择结果只留在主进程。
 ipcMain.handle('ssh:import-private-key', async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'SSH_KEY_IMPORT_UNAVAILABLE' };
   }
   const ui = payload?.ui;
@@ -321,7 +334,7 @@ ipcMain.handle('ssh:import-private-key', async (event, payload) => {
 // Bridge 的监听范围：读取当前模式 / 切换模式。改绑定必须重启 Bridge，且它会放开本机网络，
 // 所以只接受主窗口的请求，并且只在界面确认后执行。
 ipcMain.handle('bridge:get-lan', async (event) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'BRIDGE_LAN_UNAVAILABLE' };
   }
   const lan = bridgeLan.resolveBridgeHost(app.getPath('userData'), process.env.AIDB_HOST);
@@ -353,7 +366,7 @@ ipcMain.handle('bridge:get-lan', async (event) => {
 });
 
 ipcMain.handle('bridge:set-lan', async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'BRIDGE_LAN_UNAVAILABLE' };
   }
   const mode = payload?.mode === bridgeLan.LAN ? bridgeLan.LAN : bridgeLan.LOOPBACK;
@@ -414,7 +427,7 @@ ipcMain.handle('bridge:set-lan', async (event, payload) => {
 // 只保存、不原地重启 —— 应用页面本身就由 Bridge 提供，换端口等于换掉当前窗口的
 // origin（origin 守卫会拦掉同源请求），所以端口变更统一按「下次启动生效」处理。
 ipcMain.handle('bridge:set-port', async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'BRIDGE_PORT_UNAVAILABLE' };
   }
   if (gatewayPort.isExplicitZero(process.env.AIDB_PORT) || gatewayPort.normalizePort(process.env.AIDB_PORT)) {
@@ -442,7 +455,7 @@ ipcMain.handle('bridge:set-port', async (event, payload) => {
 // 只做格式/策略校验，不试连——用户的反代链路可能从本机测不通，试连失败不应阻断保存。
 // 写入/重启必须由主窗口发起——改地址等于改变配对二维码指向的地址，不能让任意子窗口改。
 ipcMain.handle('remote-access:get', async (event) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
   }
   const { publicUrl, persisted, env } = remoteAccessWizard.readWizardConfig(app.getPath('userData'), process.env.AIDB_PUBLIC_URL);
@@ -450,7 +463,7 @@ ipcMain.handle('remote-access:get', async (event) => {
 });
 
 ipcMain.handle('remote-access:set', async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
   }
   const value = String(payload?.publicUrl ?? '').trim();
@@ -475,7 +488,7 @@ ipcMain.handle('remote-access:set', async (event, payload) => {
 });
 
 ipcMain.handle('remote-access:clear', async (event) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'REMOTE_ACCESS_UNAVAILABLE' };
   }
   remoteAccessWizard.clearWizardConfig(app.getPath('userData'));
@@ -484,7 +497,7 @@ ipcMain.handle('remote-access:clear', async (event) => {
 
 // 重启 Bridge（自定义地址保存/撤销后让新 env 生效）：端口与令牌沿用，代价是正在跑的 Agent 回合中断。
 ipcMain.handle('bridge:restart', async (event) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'BRIDGE_RESTART_UNAVAILABLE' };
   }
   try {
@@ -507,7 +520,7 @@ function resolveMcpEntryPath() {
 // 本机 MCP 一键接入：主进程用自身 admin 主令牌直建设备、落盘凭据、返回客户端配置。
 // 重新生成时先吊销旧 MCP 设备，避免设备堆积。凭据写入走 credentials.cjs 的 0600 原子写。
 ipcMain.handle('mcp:enable-local', async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) {
+  if (!isTrustedRenderer(event)) {
     return { ok: false, code: 'MCP_UNAVAILABLE' };
   }
   if (!gatewayInfo) return { ok: false, code: 'MCP_BRIDGE_NOT_READY' };
@@ -554,7 +567,7 @@ ipcMain.handle('mcp:enable-local', async (event, payload) => {
 });
 
 ipcMain.handle('mcp:disable-local', async (event) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event?.sender !== mainWindow.webContents) return { ok: false };
+  if (!isTrustedRenderer(event)) return { ok: false };
   let old;
   try {
     old = mcpCredentials.readCredentials(app.getPath('userData'));
@@ -580,16 +593,27 @@ ipcMain.handle('mcp:disable-local', async (event) => {
 
 // 更新：检查 / 下载 / 安装都由主进程执行，进度通过 update:event 推给渲染层。
 // 通道判定（能不能自动装）在 updater.cjs 里按平台决定，渲染层只显示结果。
-ipcMain.handle('update:status', () => updater.status());
-ipcMain.handle('update:check', () => updater.check());
-ipcMain.handle('update:download', () => updater.download());
-ipcMain.handle('update:install', () => updater.install());
-ipcMain.handle('update:open-download', (_event, url) => updater.openDownload(url));
+ipcMain.handle('update:status', (event) => {
+  if (!isTrustedRenderer(event)) {
+    return { mode: 'manual', reason: 'fallback', currentVersion: '', platform: process.platform, arch: process.arch };
+  }
+  return updater.status();
+});
+ipcMain.handle('update:check', (event) => {
+  if (!isTrustedRenderer(event)) {
+    return { status: 'error', code: 'unauthorized', detail: 'IPC request rejected: untrusted sender', mode: 'manual', reason: 'fallback', currentVersion: '' };
+  }
+  return updater.check();
+});
+ipcMain.handle('update:download', (event) => (isTrustedRenderer(event) ? updater.download() : { ok: false, code: 'unauthorized' }));
+ipcMain.handle('update:install', (event) => (isTrustedRenderer(event) ? updater.install() : { ok: false, code: 'unauthorized' }));
+ipcMain.handle('update:open-download', (event, url) => (isTrustedRenderer(event) ? updater.openDownload(url) : { ok: false }));
 updater.onEvent((event) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:event', event);
 });
 
-ipcMain.handle('create-table-shortcut', async (_event, payload) => {
+ipcMain.handle('create-table-shortcut', async (event, payload) => {
+  if (!isTrustedRenderer(event)) return { ok: false, error: 'UNAUTHORIZED_IPC_SENDER' };
   const errors = payload?.ui?.errors ?? {};
   if (process.platform !== 'win32') return { ok: false, error: errors.shortcutWindows ?? '仅 Windows 支持 .lnk 快捷方式' };
   const connectionId = String(payload?.connectionId ?? '');
@@ -626,7 +650,8 @@ const EXPORT_FILTERS = {
 
 // 数据导出由网关直接写进 userData/exports，Skill Worker 产物在 userData/skill-runs；
 // 桌面端在这里补系统「另存为」：只允许搬运这两个目录内的文件，用户取消时原文件保留。
-ipcMain.handle('save-export-file', async (_event, payload) => {
+ipcMain.handle('save-export-file', async (event, payload) => {
+  if (!isTrustedRenderer(event)) return { ok: false, error: 'UNAUTHORIZED_IPC_SENDER' };
   const ui = payload?.ui ?? {};
   const errors = ui.errors ?? {};
   const labels = ui.filters ?? {};
@@ -671,7 +696,8 @@ ipcMain.handle('save-export-file', async (_event, payload) => {
 // 因此整体限时 60s，到期销毁窗口并 reject；HTML 超过 5MB 直接拒绝，避免 data URL 撑爆渲染进程。
 const PDF_HTML_MAX_BYTES = 5 * 1024 * 1024;
 const PDF_TIMEOUT_MS = 60_000;
-ipcMain.handle('export-pdf', async (_event, payload) => {
+ipcMain.handle('export-pdf', async (event, payload) => {
+  if (!isTrustedRenderer(event)) return { ok: false, error: 'UNAUTHORIZED_IPC_SENDER' };
   const ui = payload?.ui ?? {};
   const errors = ui.errors ?? {};
   const labels = ui.filters ?? {};
@@ -717,7 +743,8 @@ ipcMain.handle('export-pdf', async (_event, payload) => {
 
 // 首屏连接列表缓存：主进程从 userData 读取上一轮启动由 gateway 落盘的脱敏连接列表。
 // 渲染层在 gateway 尚未就绪时即可先画出骨架与连接列表；缓存不含主机/账号/密钥。
-ipcMain.handle('connections:cache:read', () => {
+ipcMain.handle('connections:cache:read', (event) => {
+  if (!isTrustedRenderer(event)) return { connections: [] };
   try {
     const raw = fs.readFileSync(path.join(app.getPath('userData'), 'connections-cache.json'), 'utf8');
     const parsed = JSON.parse(raw);
@@ -730,7 +757,8 @@ ipcMain.handle('connections:cache:read', () => {
 
 // 审批可见性（docs/36 §6.6）：渲染层审批队列长度变化时上报；主进程决定是否闪烁
 // 任务栏与设置徽标数。窗口聚焦且未最小化视为「用户在场」，不打扰。
-ipcMain.on('agent:approval-attention', (_event, payload) => {
+ipcMain.on('agent:approval-attention', (event, payload) => {
+  if (!isTrustedRenderer(event)) return;
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const raw = Number((payload && payload.count) ?? 0);
   const focused = mainWindow.isFocused() && !mainWindow.isMinimized();

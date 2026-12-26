@@ -31,7 +31,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { bridgeStatusView, pendingApprovalCount, useApp } from './store';
+import { bridgeStatusView, flushAllSqlDrafts, flushPersistTabs, isTabDirty, pendingApprovalCount, useApp } from './store';
 import { AskHost } from './components/AskDialog';
 import { ContextMenuHost } from './components/ContextMenu';
 import { PaneSplitter } from './components/PaneSplitter';
@@ -373,6 +373,8 @@ export default function App() {
       else void useApp.getState().refreshAllSchemas();
     };
     const handler = (event: KeyboardEvent) => {
+      // P2-2：onboarding/审批/确认框等 aria-modal 弹层打开时，窗口级快捷键不得穿透到后面的界面。
+      if (document.querySelector('[aria-modal="true"]')) return;
       const mod = event.metaKey || event.ctrlKey;
       const typing = !!(event.target as HTMLElement)?.closest?.('input,textarea,select,[contenteditable="true"]');
       if (!mod) {
@@ -417,6 +419,21 @@ export default function App() {
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, [loadSchema, openQuery, openConnectionEditor, setAgentOpen, setPaletteOpen, setSettingsOpen]);
+
+  useEffect(() => {
+    // P1-3/P1-4：Electron/浏览器关闭窗口前，先落盘防抖中的 SQL 草稿与标签页，
+    // 有未保存更改时让浏览器弹出原生确认，避免静默丢失。
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      flushAllSqlDrafts();
+      flushPersistTabs();
+      if (useApp.getState().tabs.some(isTabDirty)) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   if (!booted) {
     return (
@@ -707,7 +724,7 @@ export default function App() {
         <span className="item">{activeTab?.title ?? ''}</span>
         <div className="spacer" />
         <span className="item model">{tr("AI: {0}", [settings.agent.provider === 'local' ? tr("离线演示模型") : settings.agent.model])}</span>
-        <span className="item count">{useApp.getState().connections.length}{tr(" 连接")}</span>
+        <span className="item count">{useApp.getState().connections.length} {tr("连接")}</span>
         <span className="item version">v{__APP_VERSION__}</span>
       </div>
 

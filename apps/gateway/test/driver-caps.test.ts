@@ -57,13 +57,13 @@ test('MySQL 看门狗：到期 reject MYSQL_TIMEOUT 并销毁连接（非事务�
   assert.equal(fake.conn.destroyed, 1);
 });
 
-test('MySQL 看门狗：事务内到期不销毁连接（沿用事务约束）', async () => {
+test('MySQL 看门狗：事务内到期也销毁连接（P2-8 事务已不可继续）', async () => {
   const fake = stalledFake();
   await assert.rejects(
     collect(new MysqlDriver(mysqlOpts), fake.conn, { timeoutMs: 60 }, true),
     (err: unknown) => (err as DbError).code === 'MYSQL_TIMEOUT',
   );
-  assert.equal(fake.conn.destroyed, 0);
+  assert.equal(fake.conn.destroyed, 1, '事务内超时说明事务已不可信，必须断开连接');
 });
 
 test('MySQL 看门狗：正常 settle 后定时器被清理，不会迟到销毁连接', async () => {
@@ -272,7 +272,7 @@ test('PG：多语句/非 SELECT 不下推；重复列名（42701）回落原句'
   assert.ok(dup.calls.includes('SELECT a.id, b.id FROM a JOIN b ON a.id = b.id'), '42701 后必须用原句重试');
 });
 
-test('PG 事务：SET LOCAL 自动还原，不 RESET 不归还；看门狗到期不销毁', async () => {
+test('PG 事务：SET LOCAL 自动还原，不 RESET 不归还；看门狗到期销毁并标记 TX_ABORTED', async () => {
   const { driver, client, calls } = fakePg((text) => (text.startsWith('SELECT') ? pgRow : { rows: [] }));
   (driver as unknown as { txClients: Map<string, unknown> }).txClients.set('s', client);
   await driver.runInTransaction('s', 'SELECT * FROM t', [], { timeoutMs: 500 });
@@ -287,7 +287,13 @@ test('PG 事务：SET LOCAL 自动还原，不 RESET 不归还；看门狗到期
     stalled.driver.runInTransaction('s', 'SELECT * FROM t', [], { timeoutMs: 60 }),
     (err: unknown) => (err as DbError).code === 'PG_TIMEOUT',
   );
-  assert.equal(stalled.client.destroyed, 0, '事务内看门狗到期不销毁连接');
+  assert.equal(stalled.client.destroyed, 1, '事务内看门狗到期必须销毁连接（事务不可继续）');
+  await assert.rejects(
+    stalled.driver.commitTransaction('s'),
+    (err: unknown) => (err as DbError).code === 'TX_ABORTED',
+    '超时后 commit 必须先报 TX_ABORTED，不能静默退化成回滚',
+  );
+  assert.deepEqual(stalled.calls.slice(-2), ['SET LOCAL statement_timeout = 60', 'SELECT * FROM t'], 'commit 不向连接发 COMMIT');
 });
 
 /* ---------------- SQLite 逐行双上限 / describe ---------------- */

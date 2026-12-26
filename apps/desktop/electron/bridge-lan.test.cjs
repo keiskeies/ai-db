@@ -126,7 +126,7 @@ test('主进程接线：spawn 用解析结果，IPC 只接受主窗口且重启�
   assert.doesNotMatch(main, /AIDB_HOST: '127\.0\.0\.1'/);
   const setAt = main.indexOf("ipcMain.handle('bridge:set-lan'");
   const block = main.slice(setAt, main.indexOf("ipcMain.handle('update:status'"));
-  assert.ok(setAt > 0 && block.includes('event?.sender !== mainWindow.webContents'), '切换绑定必须由主窗口发起');
+  assert.ok(setAt > 0 && block.includes('isTrustedRenderer(event)'), '切换绑定必须由主窗口发起');
   const failAt = block.indexOf('BRIDGE_LAN_RESTART_FAILED');
   assert.ok(block.lastIndexOf('writeMode(userData, current.mode)') < failAt, '重启失败要先写回原模式再报错');
   // 端口与令牌沿用上一次：换了端口窗口 origin 守卫会拦同源请求。
@@ -169,7 +169,7 @@ test('端口接线：keep > AIDB_PORT > 界面设置 > 默认，被占回退随�
   const portAt = main.indexOf("ipcMain.handle('bridge:set-port'");
   const portBlock = main.slice(portAt, main.indexOf("ipcMain.handle('remote-access:get'"));
   assert.ok(portAt > 0 && portBlock.length > 100, '缺少 bridge:set-port 处理器');
-  assert.ok(portBlock.includes('event?.sender !== mainWindow.webContents'), '端口设置必须由主窗口发起');
+  assert.ok(portBlock.includes('isTrustedRenderer(event)'), '端口设置必须由主窗口发起');
   assert.match(portBlock, /code: 'BRIDGE_PORT_MANAGED_BY_ENV'/);
   assert.match(portBlock, /next < 1024/);
   assert.match(portBlock, /bridgeLan\.writePort\(userData, next\)/);

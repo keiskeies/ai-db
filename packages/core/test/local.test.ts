@@ -871,3 +871,46 @@ test('口径与这轮查的表对不上时，回答不提口径', async () => {
   }));
   assert.equal(textOf(final).includes('口径'), false, '没影响 SQL 的口径不能拿来给数字背书');
 });
+
+// ---- P2-13：离线演示模型的边界 —— 认不出的分组明说，标量聚合不再带废话 ORDER BY ----
+
+const shelf: TableInfo = {
+  name: 'products',
+  type: 'table',
+  columns: [
+    { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true },
+    { name: 'name', type: 'TEXT', nullable: false, primaryKey: false },
+    { name: 'category', type: 'TEXT', nullable: false, primaryKey: false },
+    { name: 'price_cents', type: 'INTEGER', nullable: false, primaryKey: false },
+    { name: 'stock', type: 'INTEGER', nullable: false, primaryKey: false },
+  ],
+};
+const shelfContext: AgentContextData = { connection, databases: [{ name: 'main', tables: [shelf] }] };
+
+test('离线演示模型把「品类」落到 category，并把认不出的分组词明说成 gap', async () => {
+  const provider = new LocalProvider();
+  const grouped = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: '统计 products 各品类 price_cents 总和' }], tools: [], context: shelfContext }));
+  const call = grouped.find((e) => e.type === 'tool_call');
+  assert.ok(call && call.type === 'tool_call');
+  if (call?.type !== 'tool_call') return;
+  assert.match(String(call.call.args.sql), /GROUP BY "category"/);
+  assert.match(String(call.call.args.sql), /SUM\("price_cents"\)/);
+
+  const unknown = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: '按品牌统计 products 的 price_cents 总和' }], tools: [], context: shelfContext }));
+  assert.equal(unknown.some((e) => e.type === 'tool_call'), false, '认不出的分组维度不该发 SQL');
+  const text = textOf(unknown);
+  assert.match(text, /品牌/);
+  assert.match(text, /不能按它分组/);
+  assert.match(text, /整表合计/);
+  assert.equal(text.includes('SUM('), false);
+});
+
+test('离线演示模型的标量计数不带 ORDER BY', async () => {
+  const provider = new LocalProvider();
+  const events = await collect(provider.stream({ system: '', messages: [{ role: 'user', content: 'products 有多少行' }], tools: [], context: shelfContext }));
+  const call = events.find((e) => e.type === 'tool_call');
+  assert.ok(call && call.type === 'tool_call');
+  if (call?.type !== 'tool_call') return;
+  assert.match(String(call.call.args.sql), /^SELECT COUNT\(\*\) AS "value" FROM "products"/);
+  assert.equal(String(call.call.args.sql).includes('ORDER BY'), false);
+});

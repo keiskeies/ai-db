@@ -406,6 +406,11 @@ export class AgentRepo {
       excludeKinds?: MemoryKind[];
       /** 作用域下推到 SQL：先过滤再取 top-N，避免全库前 500 条把本作用域的记忆挤出去。 */
       scope?: { connectionId?: string; database?: string };
+      /**
+       * 设备凭据的连接 ACL：只返回 global 与这些连接下的 connection / database / table 记忆。
+       * 下推到 SQL，避免先 LIMIT 再过滤时把授权内的记忆挤出列表（P1-13）。
+       */
+      connectionIds?: string[];
     } = {},
   ): Memory[] {
     const clauses: string[] = [];
@@ -438,6 +443,18 @@ export class AgentRepo {
           ors.push("(scope_type = 'database' AND scope_key = ?)");
           params.push(`${connectionId}/${database}`);
         }
+      }
+      clauses.push(`(${ors.join(' OR ')})`);
+    }
+    if (opts.connectionIds) {
+      // 与 opts.scope 的语义一致（global ∪ 本连接 ∪ 本连接下的库/表），但把白名单扩到多个连接。
+      // 用 substr 而不是 LIKE：连接 id 里若含 % 或 _ 不会被当作通配符。
+      const ors = ["scope_type = 'global'"];
+      for (const connectionId of opts.connectionIds) {
+        ors.push("(scope_type = 'connection' AND scope_key = ?)");
+        params.push(connectionId);
+        ors.push("(scope_type IN ('database','table') AND substr(scope_key, 1, ?) = ?)");
+        params.push(connectionId.length + 1, `${connectionId}/`);
       }
       clauses.push(`(${ors.join(' OR ')})`);
     }

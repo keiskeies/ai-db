@@ -39,7 +39,9 @@ export function sanitizeRestoredTabs(stored: unknown, liveConnectionIds: Set<str
     // 判别联合按 kind 逐支构造，TS 才能确认每支的必填字段（table/sql）齐了。
     tabs.push(
       t.kind === 'data' ? { ...base, kind: 'data', table: t.table as string }
-        : t.kind === 'query' ? { ...base, kind: 'query', sql: t.sql as string }
+        : t.kind === 'query'
+          // P1-4：savedSql 是「已保存基线」，只有字符串才带回内存；旧存档没有这个字段就由 boot 用 sql 补齐。
+          ? { ...base, kind: 'query', sql: t.sql as string, ...(typeof t.savedSql === 'string' ? { savedSql: t.savedSql } : {}) }
         : t.kind === 'design' ? { ...base, kind: 'design', ...(typeof t.table === 'string' ? { table: t.table as string } : {}) }
         : t.kind === 'relations' ? { ...base, kind: 'relations' }
         : { ...base, kind: 'dashboard' },

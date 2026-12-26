@@ -160,6 +160,15 @@ export class MysqlDriver implements RowStreamDriver {
   private pools = new Map<string, Pool>();
   /** 跨请求事务：会话 id → 被固定的连接。 */
   private txConnections = new Map<string, PoolConnection>();
+  /**
+   * 事务内超时后的中毒会话（P2-8）：有值 = 该事务只能 ROLLBACK。
+   * MySQL 的事务并不像 PG 那样因语句失败自动 aborted——同一事务里继续跑 DML 仍会
+   * 成功，但这会让用户误以为超时没发生、结果已完整。因此由驱动显式标记：
+   * 后续 run/commit 报 TX_ABORTED，只放行 ROLLBACK 清理。
+   * connectionGone=true 表示超时看门狗已销毁连接（服务端事务随断开回滚），
+   * ROLLBACK 无需发包，直接清理墓碑即可。
+   */
+  private txPoisoned = new Map<string, { connectionGone: boolean }>();
   /** 取消点名销毁登记表：只登记普通池路径（事务固定连接不参与，见 registry 注释）。 */
   private execConnections = new ExecutionConnectionRegistry();
 
@@ -196,13 +205,16 @@ export class MysqlDriver implements RowStreamDriver {
       const stream = query.stream({ highWaterMark: 16 });
 
       // 客户端看门狗：到期 reject 并销毁连接（服务端查询随连接终止）。
-      // 事务内不能销毁连接（会中止事务），DML 锁等待靠会话级 innodb_lock_wait_timeout。
+      // 事务内也一样销毁（P2-8）：只 reject 而留着连接，在途结果不再有人接收、后续
+      // 语句还可能在它的结果之后排队，事务状态已不可信；断开即让服务端回滚并触发
+      // 连接摘除。runInTransaction 捕获 MYSQL_TIMEOUT 后把会话标记为 TX_ABORTED，
+      // 后续 run/commit 明确报错，ROLLBACK 走清理路径。
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         stream.destroy();
         query.on('error', () => {});
-        if (!inTx) connection.destroy();
+        connection.destroy();
         reject(new DbError(`MySQL 查询超时（${timeoutMs}ms）`, { code: 'MYSQL_TIMEOUT', status: 504 }));
       }, timeoutMs);
 
@@ -239,7 +251,10 @@ export class MysqlDriver implements RowStreamDriver {
         });
       };
 
-      stream.on('fields', (fields: FieldPacket[]) => {
+      // mysql2 3.27 的 query.stream 对无结果集语句（INSERT/UPDATE/DDL）会先 emit('fields', undefined)。
+      // 不判空会在流里抛 TypeError，promise 既不 resolve 也不 reject，直到 30s 看门狗误报超时。
+      stream.on('fields', (fields: FieldPacket[] | undefined) => {
+        if (!fields) return;
         for (const f of fields) columns.push({ name: f.name, type: MYSQL_TYPES[f.type ?? -1] ?? String(f.type ?? '') });
       });
       stream.on('data', (row: unknown) => {
@@ -594,7 +609,8 @@ export class MysqlDriver implements RowStreamDriver {
     const query = rawConnection(connection).query({ sql, values: params });
     const stream = query.stream({ highWaterMark: 8 });
     let columns: Array<{ name: string; type: string }> = [];
-    stream.on('fields', (fields: FieldPacket[]) => {
+    stream.on('fields', (fields: FieldPacket[] | undefined) => {
+      if (!fields) return;
       columns = fields.map((f) => ({ name: f.name, type: MYSQL_TYPES[f.type ?? -1] ?? String(f.type ?? '') }));
     });
     const maxRows = opts.maxRows && opts.maxRows > 0 ? opts.maxRows : Number.POSITIVE_INFINITY;
@@ -666,20 +682,29 @@ export class MysqlDriver implements RowStreamDriver {
     try {
       await connection.beginTransaction();
     } catch (err: any) {
-      connection.release();
+      // BEGIN/START TRANSACTION 失败时连接状态未知，销毁不回池。
+      connection.destroy();
       throw new DbError(err?.message ?? '开启事务失败', { code: 'TX_BEGIN' });
     }
     this.txConnections.set(sessionId, connection);
+    this.txPoisoned.delete(sessionId);
   }
 
   /** 事务内执行：复用固定连接，结果映射与普通查询一致。 */
   async runInTransaction(sessionId: string, sql: string, params: unknown[], opts: RunOptions = {}): Promise<QueryResult> {
     const connection = this.txConnections.get(sessionId);
     if (!connection) throw new DbError('事务会话不存在或已结束', { code: 'TX_NOT_FOUND', status: 404 });
+    this.assertTxUsable(sessionId);
     const started = Date.now();
     try {
       return await this.streamCollect(connection, sql, params, opts, started, true);
     } catch (err: any) {
+      // 超时（看门狗或服务端 MAX_EXECUTION_TIME）后事务不可信：标记中毒，禁止继续
+      // 执行/提交。看门狗已 destroy 连接（connectionGone=true）；服务端 3024 只掐
+      // 语句、连接仍在，标记为 alive，ROLLBACK 仍对它发包并在成功后销毁。
+      if (err instanceof DbError && (err.code === 'MYSQL_TIMEOUT' || err.code === 'ER_QUERY_TIMEOUT')) {
+        this.markTxAborted(sessionId, err.code === 'MYSQL_TIMEOUT');
+      }
       throw err instanceof DbError ? err : new DbError(err?.message ?? 'MySQL 事务执行失败', { code: err?.code ?? 'MYSQL_ERROR' });
     }
   }
@@ -695,14 +720,26 @@ export class MysqlDriver implements RowStreamDriver {
   private async finishTransaction(sessionId: string, mode: 'commit' | 'rollback'): Promise<void> {
     const connection = this.txConnections.get(sessionId);
     if (!connection) throw new DbError('事务会话不存在或已结束', { code: 'TX_NOT_FOUND', status: 404 });
+    // 中毒后禁止提交：MySQL 的 COMMIT 仍可能成功把「超时前已执行的部分」落盘，
+    // 调用方会误以为事务完整。报 TX_ABORTED 并保留会话，等显式 ROLLBACK 清理。
+    if (mode === 'commit') this.assertTxUsable(sessionId);
+    const poison = this.txPoisoned.get(sessionId);
     this.txConnections.delete(sessionId);
+    this.txPoisoned.delete(sessionId);
+    if (mode === 'rollback' && poison?.connectionGone) return;
+    let ok = false;
     try {
       if (mode === 'commit') await connection.commit();
       else await connection.rollback();
+      ok = true;
     } catch (err: any) {
       throw new DbError(err?.message ?? `${mode === 'commit' ? '提交' : '回滚'}事务失败`, { code: mode === 'commit' ? 'TX_COMMIT' : 'TX_ROLLBACK' });
     } finally {
-      connection.release();
+      // P2-7：提交/回滚失败说明连接/事务状态不可信，destroy() 会先 _removeFromPool()
+      // 摘除再关闭 socket，不会把坏连接还给池；成功且未中毒才正常 release()。
+      // 中毒会话即使回滚成功也销毁（防在途结果/被取消的语句状态影响下一个借用者）。
+      if (ok && !poison) connection.release();
+      else connection.destroy();
     }
   }
 
@@ -746,5 +783,21 @@ export class MysqlDriver implements RowStreamDriver {
     }
     await Promise.all([...this.pools.values()].map((p) => p.end().catch(() => undefined)));
     this.pools.clear();
+  }
+
+  /** 事务内超时 → 会话中毒（P2-8）。保留 txConnections 让 ROLLBACK 能清理墓碑。 */
+  private markTxAborted(sessionId: string, connectionGone: boolean): void {
+    if (!this.txConnections.has(sessionId)) return;
+    const prev = this.txPoisoned.get(sessionId);
+    this.txPoisoned.set(sessionId, { connectionGone: (prev?.connectionGone ?? false) || connectionGone });
+  }
+
+  /** 中毒会话的后续执行/提交一律拒绝，并明确指向唯一出口 ROLLBACK。 */
+  private assertTxUsable(sessionId: string): void {
+    if (!this.txPoisoned.has(sessionId)) return;
+    throw new DbError('MySQL 事务已因超时中止，不能继续执行或提交', {
+      code: 'TX_ABORTED',
+      hint: '该事务已被超时取消；请执行 ROLLBACK 结束事务后再重新开启。',
+    });
   }
 }

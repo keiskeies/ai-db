@@ -375,15 +375,23 @@ export function buildCount(engine: Engine, table: string, schema?: string, where
  *
  * columns 为主键列名（按序），directions 为每列排序方向，lastValues 为上一页最后一行
  * 各键值（按同序）。单列：`col > v` / `col < v`；多列按行值展开成 (c1=v1 AND c2>v2) OR ...
- * 值统一按字面量内联（本场景是只读浏览，不做参数化绑定），NULL 用 IS NULL。
+ * 值统一按字面量内联（本场景是只读浏览，不做参数化绑定）。P1-9：键值含 NULL（或缺失）
+ * 时返回 null，由调用方回退 offset 分页。SQL 的三值逻辑
+ * 下 `col > NULL` 恒为 UNKNOWN，且各引擎 NULL 排序位置不同，无法用比较式稳定定位
+ * NULL 行；宁可退回 OFFSET，也不能生成必定漏行/提前终止的游标条件。
  */
 export function buildKeysetWhere(
   engine: Engine,
   columns: string[],
   directions: Array<'asc' | 'desc'>,
   lastValues: Array<string | number | null>,
-): string {
+): string | null {
   const n = columns.length;
+  if (n === 0) return null;
+  if (lastValues.length < n) return null;
+  for (let i = 0; i < n; i++) {
+    if (lastValues[i] === null || lastValues[i] === undefined) return null;
+  }
   const literal = (value: string | number | null): string =>
     value === null ? 'NULL' : typeof value === 'number' ? String(value) : quoteLiteral(String(value), engine);
   const term = (upTo: number): string => {

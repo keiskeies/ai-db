@@ -2241,7 +2241,7 @@
   "导出文件不存在，请重试": "Export File Does Not Exist, Please Try Again",
   "导出结果": "Export results",
   "导出结果缺少文件路径": "Export result is missing file path",
-  "将修改 {0} 行。": "Row {0} will be modified.",
+  "将修改 {0} 行。": "{0} row(s) will be modified.",
   "将执行 {0} 条变更语句到目标库。": "{0} change statements will be executed to the target library.",
   "将用源数据替换目标中 {0} 张表。": "{0} tables in the target will be replaced with source data.",
   "小数": "Decimal",

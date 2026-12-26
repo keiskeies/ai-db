@@ -91,7 +91,7 @@ test('主进程接线：spawn 注入 AIDB_PUBLIC_URL；仅保留 get/set/clear �
   assert.doesNotMatch(main, /ipcMain\.handle\('remote-access:tailscale'/);
   const setAt = main.indexOf("ipcMain.handle('remote-access:set'");
   const block = main.slice(setAt, main.indexOf("ipcMain.handle('remote-access:clear'"));
-  assert.ok(setAt > 0 && block.includes('event?.sender !== mainWindow.webContents'), '写配置必须由主窗口发起');
+  assert.ok(setAt > 0 && block.includes('isTrustedRenderer(event)'), '写配置必须由主窗口发起');
   // 保存只做格式校验，不发起连通性探测（反代链路可能从本机测不通）。
   assert.match(block, /validatePublicUrlPattern/);
   assert.doesNotMatch(block, /testPublicReachability|http\.get|https\.get/);

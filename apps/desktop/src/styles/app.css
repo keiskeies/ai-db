@@ -1723,7 +1723,7 @@ details[open] > summary::before { transform: rotate(45deg); opacity: .7; }
 
 .popover-hint { padding: 5px 10px 2px; border-top: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 9.5px; }
 
-.answer-actions { display: flex; gap: 6px; margin-top: 8px; }
+.answer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; min-width: 0; max-width: 100%; }
 
 /* C9 报告问题弹层：贴在按钮下方展开，会话流里窄一点才不会盖住整条回答。 */
 .fb-anchor { position: relative; }
